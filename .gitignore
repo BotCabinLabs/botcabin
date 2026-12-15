@@ -1,0 +1,41 @@
+# ===== 凭据与运行时数据(绝不入库) =====
+config.json
+config.json.bak-*
+config.local.json
+/store.url
+/store.backup
+data/
+*.log
+
+# 官网源码与部署配置不进入公开仓库
+site/
+
+# ===== 构建产物(只挡根目录 dist 与 node_modules; console/dist 需随仓库) =====
+/dist/
+/build/
+site/update/*.exe
+console/node_modules/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ===== 三方源码包(MIT, 按需单独获取; 见 docs/RELEASE-READINESS-v1.0.md) =====
+vendor/
+bench/
+
+# ===== 本机扫描导入的插件模板(含本机路径; doubaox 为公开示例) =====
+/scripts/plugins/*.plugin.json
+!/scripts/plugins/doubaox.plugin.json
+
+# ===== 本机/编辑器 =====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# ===== 安装器生成的启动入口(不入库;源码用 configure_token.bat) =====
+/启动 BotCabin 守护*.bat
+/启动小智守护*.bat

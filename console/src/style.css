@@ -1,0 +1,912 @@
+/* ============================================================================
+   控制台 · 设计系统  v2(品牌名单一来源见 src/brand.js)
+   ---------------------------------------------------------------------------
+   视觉基准:T3 Code(t3.codes / pingdotgg/t3code)客户端
+     · 纯黑画布 + 近黑面板,层级只靠 1px 发丝线与近乎无感的底色差
+     · 单一强调色 oklch(.68 .17 264),不做多色霓虹
+     · 微大写等宽标签 + 紧凑字号,密度换信息量
+     · 无模糊玻璃、无渐变光雾、无投影堆叠 —— 扁平但不单薄
+   强调色以 --accent-h 单一色相驱动,改一个数字即可换品牌色(35 ≈ Cabin 铜橙)
+   Tailwind v4 仅启用 theme + utilities(跳过 preflight,避免重置原生控件)
+   ========================================================================== */
+@import "tailwindcss/theme" layer(theme);
+@import "tailwindcss/utilities" layer(utilities);
+
+/* ----------------------------------------------------------------------------
+   1. 设计令牌
+   v3(2026-12-05): ①深色从纯黑改分层蓝黑(有层次); ②新增白亮主题;
+   ③--ink/--shade 基色对 —— 全站 rgba(白)写作 rgb(var(--ink)/a),
+   主题切换时所有 tint/边线/文字自动翻转, 页面零改动。
+   -------------------------------------------------------------------------- */
+:root {
+  color-scheme: dark;
+
+  /* 墨色基对: 白主题下翻成深墨(见 html[data-theme=light]) */
+  --ink: 255 255 255;      /* 文字/tint/边线的基色(深色=白) */
+  --shade: 0 0 0;          /* 阴影/深色遮罩(两主题都保持黑) */
+
+  /* 底: 分层石墨 —— 画布 < 抬升层 < 卡片, 三层可见的深度 */
+  --bg: #0c0a09;
+  --bg-glow: radial-gradient(1100px 700px at 72% -12%,
+    #231912 0%, transparent 62%);
+  --bg-elev: #17130f;
+  --bg-card: #1b1612;
+  --bg-hover: rgb(var(--ink) / 0.04);
+  --bg-active: rgb(var(--ink) / 0.07);
+
+  /* 文字四级衰减 */
+  --fg: #f2ede4;
+  --fg-muted: #b7aa9c;
+  --fg-dim: #8e8175;
+  --fg-faint: #6a5d52;
+
+  /* 线:全部 1px,只分两档 */
+  --border: rgb(var(--ink) / 0.09);
+  --border-strong: rgb(var(--ink) / 0.16);
+  --border-faint: rgb(var(--ink) / 0.055);
+
+  /* 强调色(OKLCH 单一色相驱动)
+     v3 降噪(2026-12-05): 0.17→0.09 —— 高级感=灰阶为主+点缀极少,
+     accent 只出现在 当前项指示/主按钮 两处, 其余一律灰阶 */
+  --accent-h: 35;
+  --accent: oklch(69% 0.12 var(--accent-h));
+  --accent-strong: oklch(57% 0.14 var(--accent-h));
+  --accent-hover: oklch(63% 0.13 var(--accent-h));
+  --accent-soft: oklch(69% 0.12 var(--accent-h) / 0.1);
+  --accent-fill: oklch(69% 0.12 var(--accent-h) / 0.07);
+  --accent-line: oklch(69% 0.12 var(--accent-h) / 0.22);
+  --on-accent: #1b1208;      /* 深色主题 accent 偏亮 → 深墨字 */
+
+  /* 语义色 */
+  --ok: oklch(67% 0.055 155);
+  --warn: oklch(76% 0.15 75);
+  --bad: oklch(63% 0.2 25);
+  --ok-soft: oklch(67% 0.055 155 / 0.12);
+  --warn-soft: oklch(76% 0.15 75 / 0.12);
+  --bad-soft: oklch(63% 0.2 25 / 0.12);
+
+  /* 字体:Inter 系正文 + 系统等宽;中文回退保持 400 不虚 */
+  --sans: "Inter", "Inter Variable", -apple-system, BlinkMacSystemFont,
+    "Segoe UI Variable Text", "Segoe UI", system-ui, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", "Cascadia Mono", Menlo,
+    Consolas, "Liberation Mono", monospace;
+
+  /* 尺寸 */
+  --r-sm: 8px;
+  --r: 12px;
+  --r-lg: 16px;
+  --row: 38px;
+  --side-w: 236px;
+
+  /* 节奏:只保留两档,UI 一律 0.15s 线性偏缓 */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --t: 0.15s var(--ease);
+
+  /* 投影:浮层 + 面板微投影(分层感来源之一) */
+  --shadow-pop: 0 12px 32px -16px rgb(var(--shade) / 0.65);
+  --shadow-panel: 0 1px 0 rgb(var(--ink) / 0.035) inset,
+    0 8px 24px -20px rgb(var(--shade) / 0.5);
+}
+
+/* ---- 白亮主题(自适应: 跟随系统, 可手动切换) ---- */
+html[data-theme="light"] {
+  color-scheme: light;
+  --ink: 44 34 26;         /* 深墨: 所有白基 tint/文字翻成深色 */
+  --bg: #f4f0e9;
+  --bg-glow: radial-gradient(1100px 700px at 72% -12%,
+    #fffaf2 0%, transparent 62%);
+  --bg-elev: #fbf7f0;
+  --bg-card: #fffdf9;
+  --fg: #241c16;
+  --fg-muted: #6b5b4d;
+  --fg-dim: #7d6a5a;
+  --fg-faint: #a49180;
+  --border: rgb(var(--ink) / 0.1);
+  --border-strong: rgb(var(--ink) / 0.18);
+  --border-faint: rgb(var(--ink) / 0.06);
+  --accent: oklch(56% 0.11 var(--accent-h));
+  --accent-strong: oklch(46% 0.13 var(--accent-h));
+  --accent-hover: oklch(50% 0.12 var(--accent-h));
+  --accent-soft: oklch(56% 0.11 var(--accent-h) / 0.08);
+  --accent-fill: oklch(56% 0.11 var(--accent-h) / 0.06);
+  --accent-line: oklch(56% 0.11 var(--accent-h) / 0.2);
+  --on-accent: #fffaf2;      /* 浅色主题 accent 偏深 → 象牙白字 */
+  --shadow-pop: 0 12px 32px -16px rgba(44, 30, 20, 0.18);
+  --shadow-panel: 0 1px 2px rgba(44, 30, 20, 0.05),
+    0 8px 24px -20px rgba(44, 30, 20, 0.16);
+}
+
+/* ----------------------------------------------------------------------------
+   3. 基础层
+   -------------------------------------------------------------------------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  background:
+    var(--bg-glow),
+    var(--bg);
+  background-attachment: fixed;
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.55;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--ink) / 0.18);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ink) / 0.3);
+  background-clip: padding-box;
+}
+
+/* ----------------------------------------------------------------------------
+   4. 排版原子
+   -------------------------------------------------------------------------- */
+.mono,
+.num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+/* 微大写标签:表头 / 分组 / 元信息 */
+.micro {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+.micro.mid {
+  color: var(--fg-dim);
+}
+.micro.acc {
+  color: var(--accent);
+}
+
+/* 主标题:收紧字距,只有大字号才负字距 */
+.display {
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+}
+
+/* 次级说明 */
+.dim {
+  color: var(--fg-dim);
+}
+.muted {
+  color: var(--fg-muted);
+}
+
+/* 分行分隔符 */
+.sep {
+  width: 3px;
+  height: 3px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--fg-faint);
+  display: inline-block;
+}
+
+/* 键帽 */
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elev);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+}
+
+/* ----------------------------------------------------------------------------
+   5. 徽标 / 芯片 / 状态点
+   -------------------------------------------------------------------------- */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.pill.ok {
+  color: var(--ok);
+  border-color: oklch(72% 0.16 150 / 0.28);
+  background: var(--ok-soft);
+}
+.pill.warn {
+  color: var(--warn);
+  border-color: oklch(76% 0.15 75 / 0.28);
+  background: var(--warn-soft);
+}
+.pill.bad {
+  color: var(--bad);
+  border-color: oklch(63% 0.2 25 / 0.28);
+  background: var(--bad-soft);
+}
+.pill .live {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  animation: live-pulse 2.6s ease-in-out infinite;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: rgb(var(--ink) / 0.02);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  transition: border-color var(--t), color var(--t), background var(--t);
+}
+.chip-acc {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+.chip-ok {
+  color: var(--ok);
+  border-color: oklch(72% 0.16 150 / 0.26);
+  background: var(--ok-soft);
+}
+.chip-warn {
+  color: var(--warn);
+  border-color: oklch(76% 0.15 75 / 0.26);
+  background: var(--warn-soft);
+}
+.chip-off {
+  color: var(--fg-faint);
+  border-color: var(--border-faint);
+  background: transparent;
+}
+.chip .x {
+  color: var(--fg-faint);
+}
+
+/* 模型芯片:等宽 + 可 hover,像标注而不是装饰 */
+.mchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elev);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.01em;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  transition: border-color var(--t), background var(--t), color var(--t);
+}
+.mchip b {
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--fg);
+}
+.mchip em {
+  font-style: normal;
+  color: var(--fg-faint);
+}
+.mchip:hover {
+  border-color: var(--border-strong);
+  background: rgb(var(--ink) / 0.04);
+  color: var(--fg);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--fg-faint);
+}
+.dot.g {
+  background: var(--ok);
+  box-shadow: 0 0 8px oklch(72% 0.16 150 / 0.7);
+}
+.dot.r {
+  background: var(--bad);
+  box-shadow: 0 0 8px oklch(63% 0.2 25 / 0.6);
+}
+.dot.a {
+  background: var(--warn);
+  box-shadow: 0 0 8px oklch(76% 0.15 75 / 0.6);
+}
+
+/* 细进度条:2px,不加发光 */
+.meter {
+  display: block;
+  width: 44px;
+  height: 2px;
+  border-radius: 1px;
+  background: rgb(var(--ink) / 0.1);
+  overflow: hidden;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  border-radius: 1px;
+  background: var(--fg-muted);
+  transition: width 0.4s var(--ease);
+}
+.meter.is-ok i {
+  background: var(--ok);
+}
+.meter.is-warn i {
+  background: var(--warn);
+}
+.meter.is-bad i {
+  background: var(--bad);
+}
+
+/* ----------------------------------------------------------------------------
+   6. 面板:1px 线 + 近黑底,没有任何模糊与渐变
+   -------------------------------------------------------------------------- */
+.panel,
+.page-card,
+.glass {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.page-card {
+  padding: 16px;
+  margin-bottom: 12px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.panel-head > .ph-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.panel-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.panel-head .count {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+}
+.panel-title .micro {
+  display: block;
+  margin-bottom: 1px;
+}
+.panel-body {
+  padding: 12px 14px;
+}
+.panel-body.flush {
+  padding: 0;
+}
+.panel-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+  transition: color var(--t);
+}
+.panel-link:hover {
+  color: var(--accent);
+}
+
+/* 面板内的图标按钮 */
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--fg-dim);
+  transition: color var(--t), background var(--t), border-color var(--t);
+}
+.icon-btn:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+/* ----------------------------------------------------------------------------
+   7. 统计条:四格共用一条外框,内部靠发丝线切分(T3 harness-grid 手法)
+   -------------------------------------------------------------------------- */
+.stat-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg-card);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.stat {
+  position: relative;
+  min-width: 0;
+  padding: 13px 16px 14px;
+  border-left: 1px solid var(--border);
+  transition: background var(--t);
+}
+.stat:first-child {
+  border-left: 0;
+}
+.stat:hover {
+  background: var(--bg-hover);
+}
+.stat-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 16px;
+}
+/* 中文标签不用等宽大写:字距收到 0.01em,避免中文被拉散 */
+.stat-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--sans);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stat-lbl .ic {
+  color: var(--fg-faint);
+  display: inline-flex;
+}
+.stat-val {
+  margin-top: 9px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  color: var(--fg);
+  display: flex;
+  align-items: baseline;
+  gap: 1px;
+}
+.stat-val .unit {
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--fg-faint);
+}
+.stat-val.is-ok {
+  color: var(--ok);
+}
+.stat-hint {
+  margin-top: 5px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+  color: var(--fg-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ----------------------------------------------------------------------------
+   8. 数据表:微大写表头 / 38px 行 / hover 左缘强调线
+   -------------------------------------------------------------------------- */
+.tbl {
+  width: 100%;
+  font-size: 12.5px;
+}
+.tbl-head,
+.tbl-row {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+}
+.tbl-head {
+  height: 28px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #6b6b6b;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.tbl-head .r,
+.tbl-row .r {
+  text-align: right;
+  justify-self: end;
+}
+.tbl-row {
+  height: var(--row);
+  border-bottom: 1px solid var(--border-faint);
+  color: var(--fg-muted);
+  transition: background var(--t), box-shadow var(--t), color var(--t);
+}
+.tbl-row:last-child {
+  border-bottom: 0;
+}
+.tbl-row:hover {
+  background: var(--bg-hover);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--fg);
+}
+.tbl-row.is-on {
+  background: var(--bg-active);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--fg);
+}
+.cell-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cell-num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--fg);
+  justify-self: end;
+}
+.cell-sub {
+  color: var(--fg-faint);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.cell-ok {
+  color: var(--ok);
+}
+.cell-bad {
+  color: var(--bad);
+}
+.cell-dash {
+  color: var(--fg-faint);
+  font-family: var(--mono);
+}
+
+/* 表脚注 */
+.table-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+  color: var(--fg-faint);
+}
+.table-note .sep {
+  background: var(--fg-faint);
+  opacity: 0.6;
+}
+
+/* ----------------------------------------------------------------------------
+   9. 状态:骨架 / 空态
+   -------------------------------------------------------------------------- */
+.sk {
+  display: block;
+  height: 9px;
+  border-radius: 3px;
+  background: linear-gradient(
+    90deg,
+    rgb(var(--ink) / 0.035),
+    rgb(var(--ink) / 0.08),
+    rgb(var(--ink) / 0.035)
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.5s linear infinite;
+}
+.sk-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--row);
+}
+@keyframes shimmer {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+
+.empty {
+  padding: 28px 14px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--fg-faint);
+}
+.empty b {
+  display: block;
+  margin-bottom: 2px;
+  font-weight: 500;
+  color: var(--fg-dim);
+}
+
+@keyframes live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+/* ----------------------------------------------------------------------------
+   10. 页面头部:标题 + 说明 + 右侧元信息,一条底线收口
+   -------------------------------------------------------------------------- */
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.page-head .head-main {
+  min-width: 0;
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.eyebrow .eb-lat {
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.eyebrow .eb-dot {
+  color: var(--fg-faint);
+  letter-spacing: 0;
+}
+.eyebrow .eb-cjk {
+  font-family: var(--sans);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--fg-dim);
+}
+.eyebrow::before {
+  content: "";
+  width: 14px;
+  height: 1px;
+  background: var(--accent);
+  opacity: 0.75;
+}
+.page-head h1 {
+  margin: 6px 0 4px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--fg);
+}
+.page-sub {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--fg-dim);
+  max-width: 66em;
+}
+.head-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+/* 兼容旧类 */
+.page-title {
+  margin: 0 0 14px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  color: var(--fg);
+}
+
+.clock {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--fg-dim);
+}
+.clock .d {
+  color: var(--fg-faint);
+}
+
+/* ----------------------------------------------------------------------------
+   12. 路由切换:位移只有 6px,时长压到 0.18s
+   -------------------------------------------------------------------------- */
+.page-enter-active,
+.page-leave-active {
+  transition: opacity 0.18s var(--ease), transform 0.18s var(--ease);
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+.page-leave-to {
+  opacity: 0;
+  transform: translateY(-3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001s !important;
+  }
+}
+
+/* 旧页面的 Tailwind 语义色统一到 Cabin 品牌令牌。
+   新页面优先直接用 --accent / --ok / --warn / --bad, 不再写死青色。 */
+.text-cyan-400, .text-cyan-400\/50, .text-cyan-200\/90 { color: var(--accent) !important; }
+.bg-cyan-500\/10, .bg-cyan-500\/15, .bg-cyan-500\/20 { background: var(--accent-fill) !important; }
+.border-cyan-500\/25, .border-cyan-500\/30, .border-cyan-500\/40 { border-color: var(--accent-line) !important; }
+.accent-cyan-500 { accent-color: var(--accent); }
+.text-emerald-400 { color: var(--ok) !important; }
+.text-amber-400, .text-amber-400\/60 { color: var(--warn) !important; }
+.text-red-400 { color: var(--bad) !important; }
+
+/* 旧页面把深色主题的 white/black 直接写进 class；统一映射到 --ink，
+   浅色主题会自动翻成暖墨色，避免白字白底。 */
+.text-white\/90, .text-white\/85, .text-white\/80, .text-white\/75,
+.text-white\/70, .text-white\/50, .text-white\/40, .text-white\/35,
+.text-white\/30 { color: rgb(var(--ink) / 0.72) !important; }
+.text-white\/90 { color: rgb(var(--ink) / 0.90) !important; }
+.text-white\/80, .text-white\/75 { color: rgb(var(--ink) / 0.80) !important; }
+.text-white\/70 { color: rgb(var(--ink) / 0.70) !important; }
+.text-white\/50 { color: rgb(var(--ink) / 0.50) !important; }
+.text-white\/40 { color: rgb(var(--ink) / 0.40) !important; }
+.text-white\/35 { color: rgb(var(--ink) / 0.35) !important; }
+.text-white\/30 { color: rgb(var(--ink) / 0.30) !important; }
+.bg-white\/10 { background: rgb(var(--ink) / 0.10) !important; }
+.bg-white\/5 { background: rgb(var(--ink) / 0.05) !important; }
+.border-white\/10 { border-color: rgb(var(--ink) / 0.10) !important; }
+.placeholder-white\/25::placeholder { color: rgb(var(--ink) / 0.25) !important; }
+.bg-black\/40 { background: rgb(var(--ink) / 0.07) !important; }
+.bg-black\/20 { background: rgb(var(--ink) / 0.04) !important; }
+
+/* ?????:?????,??????? outline:none */
+button:focus-visible, a:focus-visible, summary:focus-visible, [role='button']:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+

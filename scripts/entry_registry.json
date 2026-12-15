@@ -1,0 +1,52 @@
+{
+  "_doc": "入口注册表(IN 侧插排·骨架版, 2026-12-05)。背景: 四个入口(语音/控制台/MCP/定时)此前各自手写接线直奔 agent_router.deliver, 无注册表、无统一安全闸、任务不记来源。本表让每个入口显式声明: kind(传输形态) / gate(安全闸策略) / enabled。gate.deny: 'all'=全量危险词(语音/定时/远程等无人值守入口); 'core'=只拒系统级/资金级不可逆操作(控制台/MCP 等本机交互入口, '删除文件/重启服务'属开发任务常规语义)。未知入口一律按 all 处理。加载器/manifest 热加载/启停端点见 RELEASE-READINESS 与 ARCH-REVIEW 规划(IN-2)。",
+  "version": 1,
+  "entries": {
+    "xiaozhi": {
+      "kind": "tunnel",
+      "title": "小智语音",
+      "enabled": true,
+      "gate": {"deny": "all", "confirm": true},
+      "note": "入口之一(非产品锚点); 另有队列级 confirm 闸(task_queue.add_task)"
+    },
+    "console": {
+      "kind": "http",
+      "title": "Web 控制台",
+      "enabled": true,
+      "gate": {"deny": "core", "confirm": false}
+    },
+    "mcp": {
+      "kind": "stdio",
+      "title": "MCP 控制面",
+      "enabled": true,
+      "gate": {"deny": "core", "confirm": false}
+    },
+    "recurring": {
+      "kind": "cron",
+      "title": "定时任务",
+      "enabled": true,
+      "gate": {"deny": "all", "confirm": false}
+    },
+    "hotkey": {
+      "kind": "hotkey",
+      "title": "全局热键",
+      "enabled": false,
+      "gate": {"deny": "all", "confirm": true},
+      "note": "规划中(SRS FR-I03, v1.3)"
+    },
+    "mobile": {
+      "kind": "http",
+      "title": "手机伴侣",
+      "enabled": false,
+      "gate": {"deny": "all", "confirm": true},
+      "note": "规划中(SRS FR-I04, v1.4)"
+    },
+    "webhook": {
+      "kind": "http",
+      "title": "Webhook",
+      "enabled": false,
+      "gate": {"deny": "all", "confirm": true},
+      "note": "预留给第三方硬件/服务接入"
+    }
+  }
+}

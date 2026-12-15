@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install runtime deps
+        run: pip install websockets==12.0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Build console
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Syntax check
+        run: python -m compileall scripts
+      - name: Import smoke (runtime closure)
+        run: >
+          python -c "import sys; sys.path.insert(0,'scripts');
+          import model_catalog, task_state, task_queue, agent_router,
+          quota_windows, agent_sessions, telemetry, recurring, ui_checkin;
+          assert model_catalog.catalog_for('trae')[0]['efforts'] == [];
+          print('imports ok')"
+      - name: Brand boundary
+        run: python scripts/verify_brand.py
+      - name: Contract tests
+        run: python -m unittest discover -s tests -v
+      - name: Secret/personal-data scan
+        shell: pwsh
+        run: |
+          if (Test-Path "tools/scan_release_secrets.py") {
+            python tools/scan_release_secrets.py
+          } else {
+            Write-Host "internal scanner not shipped; skipped"
+          }
+      - name: No tracked secrets
+        shell: pwsh
+        run: |
+          $bad = git ls-files | Select-String -Pattern '^config\.json$|^config\.json\.bak-|^data/|^dist/'
+          if ($bad) { Write-Error "tracked secret/build files: $bad"; exit 1 }

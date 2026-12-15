@@ -1,0 +1,61 @@
+name: Join request / 申请加入协作
+description: Apply for Triager access or a maintainer-sponsored collaboration role
+title: "[Join] "
+labels: ["join-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for wanting to help. Please read `GOVERNANCE.md`,
+        `CODE_OF_CONDUCT.md`, and `docs/DEVELOPMENT.md` first.
+        Do **not** include tokens, passwords, or private customer data.
+  - type: input
+    id: github
+    attributes:
+      label: GitHub username
+      placeholder: "@your-handle"
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Requested role
+      options:
+        - Triager (triage issues, reproduce, label)
+        - Contributor (PR-only, no extra access)
+        - Maintainer (long-term, release/security responsibility)
+    validations:
+      required: true
+  - type: textarea
+    id: contributions
+    attributes:
+      label: Contributions so far
+      description: Link 2+ merged PRs, issues you triaged, or a substantial contribution.
+      placeholder: |
+        - PR #...
+        - Issue #...
+    validations:
+      required: true
+  - type: textarea
+    id: focus
+    attributes:
+      label: What do you want to work on?
+      description: Executor driver, entry, console, installer, docs, testing, security...
+    validations:
+      required: true
+  - type: input
+    id: availability
+    attributes:
+      label: Availability
+      placeholder: "e.g. 2-4 hours/week, UTC+8"
+  - type: checkboxes
+    id: agreement
+    attributes:
+      label: Agreement
+      options:
+        - label: I agree to follow the Code of Conduct.
+          required: true
+        - label: I understand `main` is protected and all changes go through PR + CI.
+          required: true
+        - label: I will not request or share other users' tokens or private data.
+          required: true

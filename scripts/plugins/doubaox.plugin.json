@@ -1,0 +1,68 @@
+{
+  "name": "doubaox",
+  "driver": "generic_cdp",
+  "enabled": false,
+  "timeout": 180,
+  "default": false,
+  "description": "插件机制示例:豆包桌面版经通用驱动接入(真鼠标选档;与内置 doubao 同应用,二选一启用;默认关闭)",
+  "match": {
+    "en": [
+      "doubaox"
+    ],
+    "zh": [
+      "豆宝插",
+      "豆宝X"
+    ],
+    "asr": [
+      "都宝插",
+      "豆宝艾克斯"
+    ]
+  },
+  "cdp": {
+    "port": 9227,
+    "process_name": "Doubao.exe",
+    "page_url_pattern": "doubao-chat/chat",
+    "input_selector": ".tiptap.ProseMirror, div[contenteditable=true]",
+    "send_mode": "enter",
+    "real_mouse": true,
+    "subscribe_wall_text": "升级豆包订阅",
+    "chip": {
+      "text_pattern": "(\\u8c46\\u5305|DeepSeek|GLM|Kimi|Qwen)\\s*[A-Za-z]?\\s*\\d",
+      "max_text_len": 40
+    },
+    "panel": {
+      "multiplier_pattern": "\\d\\.\\d{1,2}x",
+      "row_width": [
+        150,
+        600
+      ],
+      "row_height": [
+        20,
+        90
+      ]
+    }
+  },
+  "models": {
+    "named": {
+      "ds flash": "DeepSeek V4.1 Flash",
+      "kimi": "Kimi K3.1 Pro",
+      "qwen": "Qwen 4 Max",
+      "glm flash": "GLM 5.3 Flash"
+    },
+    "tiers": {
+      "simple": [
+        "豆包 2.1 Lite",
+        "DeepSeek V4.1 Flash"
+      ],
+      "medium": [
+        "DeepSeek V4.1 Flash",
+        "GLM 5.3 Flash"
+      ],
+      "complex": [
+        "Qwen 4 Max",
+        "Kimi K3.1 Pro",
+        "DeepSeek V4.1 Flash"
+      ]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "opencode",
+  "driver": "module:opencode_driver",
+  "enabled": false,
+  "default": false,
+  "timeout": 600,
+  "description": "可选：OpenCode CLI + magpie-community provider 插件（WorkBuddy/Trae/Qoder/豆包等云端 API 通道）。需要用户自行安装 opencode 并登录 provider；默认关闭，本地文件任务仍走桌面驱动。",
+  "match": {
+    "en": [
+      "opencode",
+      "open-code"
+    ],
+    "zh": [
+      "OpenCode",
+      "开源代码代理"
+    ],
+    "asr": [
+      "欧朋代码",
+      "open code"
+    ]
+  },
+  "models": {
+    "named": {
+      "workbuddy": "workbuddy",
+      "trae": "trae",
+      "qoder": "qoder",
+      "doubao": "doubao-work"
+    }
+  }
+}

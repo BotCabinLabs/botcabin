@@ -1,0 +1,1281 @@
+# -*- coding: utf-8 -*-
+"""qwenwork_gui_driver.py —— QwenWorkCN 已登录客户端的基础 GUI 驱动。
+
+2026-12-11 实测可行路径：
+  窗口坐标点击 composer → 剪贴板粘贴任务 → 点击发送
+  → 轮询“任务已完成” → Ctrl+A/Ctrl+C 读聊天区文本 → 解析回复
+
+不依赖 CDP / CLI 登录；使用已登录的客户端与 GUI 积分/模型。
+只做基础文本任务；附件/技能/模型选择后续在同一窗口上扩展。
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as w
+import functools
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+# pywin32 是开发机上的便利库; 离线完整包只内置 websockets, 没有 pywin32。
+# 打包运行时走 win32_compat(纯 ctypes, 覆盖本驱动用到的窗口/键鼠/剪贴板子集)。
+try:
+    import win32api
+    import win32clipboard
+    import win32con
+    import win32gui
+    import win32process
+except ImportError:  # pragma: no cover - 取决于运行环境是否装了 pywin32
+    from win32_compat import (win32api, win32clipboard, win32con, win32gui,
+                              win32process)
+
+try:
+    from PIL import Image, ImageGrab
+except Exception:  # Pillow 是可选依赖；无它时跳过芯片像素检测
+    Image = None
+    ImageGrab = None
+
+import win_ocr
+
+# Pillow 9.1+ 在 Image.Resampling 下, 旧版直接挂在 Image 上
+_RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1) if Image else 1
+
+_u = ctypes.windll.user32
+# 64 位下必须声明 HWND 参数类型: 不声明时 HWND_TOPMOST(-1) 按 32 位传递,
+# SetWindowPos 直接失败(返回 0) —— 2026-12-14 实测, Trae 最大化挡住千问办公时
+# 置前永远失败, 根因就在这里。
+_u.SetWindowPos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+_u.SetWindowPos.restype = w.BOOL
+
+
+def _set_topmost(hwnd: int, on: bool = True) -> bool:
+    """临时把窗口抬到 topmost 带(或恢复); 失败返回 False, 不抛。"""
+    try:
+        return bool(_u.SetWindowPos(hwnd, -1 if on else -2, 0, 0, 0, 0,
+                                    0x0001 | 0x0002))
+    except Exception:
+        return False
+
+
+class QwenWorkGuiError(RuntimeError):
+    pass
+
+
+class QwenWorkGuiTimeout(QwenWorkGuiError):
+    pass
+
+
+def _pid_image(pid: int) -> str:
+    try:
+        h = win32api.OpenProcess(0x0400 | 0x0010, False, pid)
+        try:
+            return win32process.GetModuleFileNameEx(h, 0)
+        finally:
+            win32api.CloseHandle(h)
+    except Exception:
+        return ""
+
+
+_MIN_W, _MIN_H = 800, 500
+
+
+def _is_qwenwork_window(title: str, cls: str, size: tuple[int, int],
+                        iconic: bool, image: str) -> bool:
+    """纯判定(不碰 Win32, 可单测): 这个顶层窗口是不是 QwenWork 的主窗口。
+
+    最小化的窗口 GetWindowRect 返回 160x28(位于 -32000,-32000), 按尺寸过滤会把它
+    误当成小窗口丢掉, 于是客户端一最小化就报「未找到窗口」(2026-12-13 实测)。
+    最小化时跳过尺寸判断 —— 后面 _focus() 本来就会把它恢复出来。
+    """
+    if cls != "Chrome_WidgetWin_1":
+        return False
+    w, h = size
+    if not iconic and (w < _MIN_W or h < _MIN_H):
+        return False
+    by_title = bool(title) and ("QwenWork" in title or "千问" in title)
+    return by_title or image.lower().endswith("qwenworkcn.exe")
+
+
+def _find_window() -> int:
+    found = []
+
+    def cb(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        try:
+            _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            return True
+        title = win32gui.GetWindowText(hwnd)
+        cls = win32gui.GetClassName(hwnd)
+        if cls != "Chrome_WidgetWin_1":
+            return True
+        iconic = bool(win32gui.IsIconic(hwnd))
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        if _is_qwenwork_window(title, cls, (r - l, b - t), iconic, _pid_image(pid)):
+            found.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(cb, 0)
+    if not found:
+        raise QwenWorkGuiError("未找到 QwenWork 客户端窗口（是否已启动/登录？）")
+    return found[-1]
+
+
+def _rect(hwnd: int) -> tuple[int, int, int, int]:
+    l, t, r, b = win32gui.GetWindowRect(hwnd)
+    return l, t, r - l, b - t
+
+
+def _focus(hwnd: int) -> None:
+    """可靠前置；失败必须抛错，绝不把键鼠发到别的窗口。"""
+    if win32gui.GetForegroundWindow() == hwnd:
+        return
+    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    time.sleep(0.3)
+    try:
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    time.sleep(0.5)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # 最小化→恢复会重建 z-order，往往能绕开前台锁
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+            time.sleep(0.5)
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.5)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        time.sleep(0.5)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # 被其他 IDE 最大化挡住时，临时 TOPMOST 抢前台；_click 会做点击点命中检查
+        try:
+            _set_topmost(hwnd, True)
+            time.sleep(0.25)
+            # Windows 前台锁：按一下 Alt 解锁，再 AttachThreadInput 强抢
+            win32api.keybd_event(0x12, 0, 0, 0)
+            win32api.keybd_event(0x12, 0, 2, 0)
+            fg = win32gui.GetForegroundWindow()
+            ft = win32process.GetWindowThreadProcessId(fg)[0]
+            tt = win32process.GetWindowThreadProcessId(hwnd)[0]
+            attached = bool(_u.AttachThreadInput(ft, tt, True)) if ft and tt and ft != tt else False
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+                _u.SetFocus(hwnd)
+            finally:
+                if attached:
+                    _u.AttachThreadInput(ft, tt, False)
+        except Exception:
+            pass
+        time.sleep(0.5)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # 最后手段：TOPMOST 后真实点标题栏激活（仍先验证点击点属于 QwenWork）
+        try:
+            _set_topmost(hwnd, True)
+            time.sleep(0.2)
+            l, t, wd, _ht = _rect(hwnd)
+            px, py = l + wd // 2, t + 12
+            if _point_is_qwenwork(hwnd, px, py):
+                _u.SetCursorPos(px, py)
+                _u.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                _u.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.4)
+        except Exception:
+            pass
+    if win32gui.GetForegroundWindow() != hwnd:
+        raise QwenWorkGuiError(
+            "无法将 QwenWork 窗口置前；已中止，避免键鼠误操作其他程序")
+    # 置前成功: 立刻撤掉 topmost, 不让它长期压住用户其他窗口
+    _set_topmost(hwnd, False)
+
+
+def _window_pid(hwnd: int) -> int:
+    return win32process.GetWindowThreadProcessId(hwnd)[1]
+
+
+# 键鼠/剪贴板操作串行化(2026-12-12): 采集线程每 3 秒点一次聊天区做 Ctrl+A/Ctrl+C,
+# 停止是从另一个线程发起的 —— 两个线程同时点界面、抢剪贴板时, 一方读到空文本
+# 就会误判「任务没在生成」, 停止按钮永远点不下去。RLock: 操作之间会嵌套调用。
+_gui_lock = threading.RLock()
+
+
+def _gui(fn):
+    @functools.wraps(fn)
+    def _wrap(*a, **k):
+        with _gui_lock:
+            return fn(*a, **k)
+    return _wrap
+
+
+def _hit_test_is_qwenwork(hwnd: int) -> bool:
+    """窗口中心上方实际命中的 root 窗口是否属于 QwenWork 进程。"""
+    l, t, wd, ht = _rect(hwnd)
+    return _point_is_qwenwork(hwnd, l + wd // 2, t + 16)
+
+
+def _point_is_qwenwork(hwnd: int, x: int, y: int) -> bool:
+    hit = _u.WindowFromPoint(w.POINT(int(x), int(y)))
+    if not hit:
+        return False
+    root = _u.GetAncestor(hit, 2) or hit  # GA_ROOT
+    return _window_pid(root) == _window_pid(hwnd)
+
+
+def _assert_qwen_focus() -> int:
+    """任何键盘/剪贴板输入前的硬检查；返回当前窗口句柄。"""
+    hwnd = _find_window()
+    if win32gui.GetForegroundWindow() != hwnd or not _hit_test_is_qwenwork(hwnd):
+        raise QwenWorkGuiError(
+            "QwenWork 不在前台或被遮挡；已中止键盘输入，避免误删其他窗口内容")
+    return hwnd
+
+
+@_gui
+def _click_point(hwnd: int, px: int, py: int) -> None:
+    if win32gui.GetForegroundWindow() != hwnd:
+        _focus(hwnd)
+    raised = False
+    if not _point_is_qwenwork(hwnd, px, py):
+        raised = _set_topmost(hwnd, True)  # TOPMOST
+        time.sleep(0.25)
+        if not _point_is_qwenwork(hwnd, px, py):
+            raise QwenWorkGuiError(
+                "QwenWork 点击点被其他窗口遮挡；已中止，避免误点")
+    try:
+        win32api.SetCursorPos((int(px), int(py)))
+        time.sleep(0.12)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        time.sleep(0.35)
+    finally:
+        if raised:
+            _set_topmost(hwnd, False)
+
+
+def _click(hwnd: int, rx: float, ry: float) -> None:
+    l, t, wd, ht = _rect(hwnd)
+    _click_point(hwnd, int(l + wd * rx), int(t + ht * ry))
+
+
+@_gui
+def _paste(text: str) -> None:
+    _assert_qwen_focus()
+    win32clipboard.OpenClipboard()
+    win32clipboard.EmptyClipboard()
+    win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
+    win32clipboard.CloseClipboard()
+    time.sleep(0.15)
+    for vk, up in ((0x11, False), (0x56, False), (0x56, True), (0x11, True)):
+        win32api.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(0.04)
+    time.sleep(0.45)
+
+
+@_gui
+def _copy_chat() -> str:
+    hwnd = _find_window()
+    _click(hwnd, 0.53, 0.29)  # 聊天区
+    _assert_qwen_focus()
+    for vk, up in ((0x11, False), (0x41, False), (0x41, True),
+                   (0x11, True), (0x11, False), (0x43, False),
+                   (0x43, True), (0x11, True)):
+        win32api.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(0.04)
+    time.sleep(0.4)
+    try:
+        win32clipboard.OpenClipboard()
+        data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+        win32clipboard.CloseClipboard()
+        return data or ""
+    except Exception:
+        return ""
+
+
+def _read_clipboard() -> str:
+    try:
+        win32clipboard.OpenClipboard()
+        data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+        win32clipboard.CloseClipboard()
+        return data or ""
+    except Exception:
+        return ""
+
+
+@_gui
+def _copy_region(rx: float, ry: float) -> str:
+    """点按页面区域后 Ctrl+A / Ctrl+C，读取可选中文本。"""
+    hwnd = _find_window()
+    _focus(hwnd)
+    _click(hwnd, rx, ry)
+    _assert_qwen_focus()
+    for vk, up in ((0x11, False), (0x41, False), (0x41, True),
+                   (0x11, True), (0x11, False), (0x43, False),
+                   (0x43, True), (0x11, True)):
+        win32api.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(0.04)
+    time.sleep(0.45)
+    return _read_clipboard()
+
+
+def quota() -> dict:
+    """账户 → 积分余额 → 订阅与用量：复制页面文本并解析积分/套餐。"""
+    hwnd = _find_window()
+    _focus(hwnd)
+    _dismiss_overlays()
+    _click(hwnd, 0.53, 0.10)  # 关闭可能残留的菜单
+    time.sleep(0.3)
+    _click(hwnd, 0.026, 0.96)  # 头像
+    time.sleep(0.9)
+    _click(hwnd, 0.08, 0.60)  # 积分余额
+    time.sleep(1.2)
+    text = _copy_region(0.60, 0.25)
+    _dismiss_overlays()
+    if "订阅与用量" not in text and "我的积分" not in text:
+        return {"ok": False, "error": "未能读取订阅与用量页面",
+                "raw": text[-500:]}
+    plan = re.search(r"套餐[:：]\s*([^\r\n]+)", text)
+    credits = re.search(r"剩余可用\s*[\r\n]+\s*([\d.]+)", text)
+    expires = re.search(r"下次到期[:：]\s*([^\r\n]+)", text)
+    refresh = re.search(r"下次套餐积分刷新时间[:：]\s*([^\r\n]+)", text)
+    buckets = []
+    lines = [x.strip() for x in text.splitlines()]
+    i = 0
+    names = ("每月赠送积分", "赠送积分", "注册赠送积分", "每月订阅积分")
+    while i < len(lines):
+        if lines[i] in names:
+            name = lines[i]
+            remaining = None
+            valid = ""
+            for j in range(i + 1, min(i + 5, len(lines))):
+                m = re.search(r"剩余\s*([\d.]+)", lines[j])
+                if m:
+                    remaining = float(m.group(1))
+                m2 = re.search(r"有效期[:：]\s*(.+)", lines[j])
+                if m2:
+                    valid = m2.group(1).strip()
+            if remaining is not None:
+                buckets.append({"name": name, "remaining": remaining,
+                                "validity": valid})
+            i += 1
+        else:
+            i += 1
+    return {
+        "ok": True,
+        "plan": plan.group(1).strip() if plan else "",
+        "credits": float(credits.group(1)) if credits else None,
+        "unit": "积分",
+        "expires": expires.group(1).strip() if expires else "",
+        "refresh_at": refresh.group(1).strip() if refresh else "",
+        "buckets": buckets,
+        "source": "gui_settings_subscription",
+    }
+
+
+def _parse_reply(text: str, prompt: str) -> str:
+    # 只去行尾空白: 代码块的 4 空格缩进必须保留(2026-12-12 实测 code 阶段
+    # 缩进全丢, 就是这里 strip() 把行首空格吃掉了)。过滤判断统一用 strip 后的值。
+    lines = [x.rstrip() for x in (text or "").splitlines()]
+    idx = -1
+    for i, x in enumerate(lines):
+        s = x.strip()
+        if re.match(r"^任务已完成", s) or re.match(r"^已完成\s*\d+", s):
+            idx = i
+    if idx >= 0:
+        body = []
+        for x in lines[idx + 1:]:
+            s = x.strip()
+            if not s:
+                continue
+            if s in ("复制", "分享", "点赞", "点踩", "重试", "更多操作"):
+                continue
+            body.append(x)
+        if body and prompt.strip() and body[0] == prompt.strip():
+            body = body[1:]
+        return "\n".join(body).strip()
+    # 有些任务没有「任务已完成」行：以本次 prompt 为锚，取后面的非空内容
+    p = (prompt or "").strip()
+    if not p:
+        return ""
+    joined = "\n".join(lines)
+    pos = joined.rfind(p)
+    if pos < 0:
+        return ""
+    after = joined[pos + len(p):]
+    body = []
+    for x in after.splitlines():
+        x = x.rstrip()
+        s = x.strip()
+        if not s:
+            continue
+        if re.match(r"^\d{1,2}:\d{2}$", s):
+            continue
+        if s in ("复制", "分享", "点赞", "点踩", "重试", "更多操作"):
+            continue
+        body.append(x)
+    return "\n".join(body).strip()
+
+
+def status() -> dict:
+    hwnd = _find_window()
+    l, t, wd, ht = _rect(hwnd)
+    return {"ok": True, "hwnd": hwnd, "running": True,
+            "visible": True, "rect": [l, t, wd, ht],
+            # 最小化时 rect 是占位值(-32000,-32000,160,28), 如实标出来
+            "minimized": bool(win32gui.IsIconic(hwnd))}
+
+
+@_gui
+def _dismiss_overlays() -> None:
+    """ESC 关闭设置弹窗/下拉；不清空当前草稿。"""
+    _assert_qwen_focus()
+    for _ in range(2):
+        win32api.keybd_event(0x1B, 0, 0, 0)
+        win32api.keybd_event(0x1B, 0, 2, 0)
+        time.sleep(0.25)
+
+
+@_gui
+def _ctrl_a_delete() -> None:
+    _assert_qwen_focus()
+    for vk, up in ((0x11, False), (0x41, False), (0x41, True),
+                   (0x11, True), (0x2E, False), (0x2E, True)):
+        win32api.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(0.04)
+
+
+def _has_chip(hwnd: int) -> bool:
+    """composer 左上是否还有附件/技能芯片（采样文件图标位置）。"""
+    if ImageGrab is None:
+        return False
+    l, t, wd, ht = _rect(hwnd)
+    x, y = int(l + wd * 0.364), int(t + ht * 0.519)
+    try:
+        r, g, b = ImageGrab.grab(bbox=(x, y, x + 1, y + 1)).getpixel((0, 0))[:3]
+    except Exception:
+        return False
+    return not (r > 248 and g > 248 and b > 248)
+
+
+def _find_chip_close_button(hwnd: int):
+    """芯片右上角的黑色 X 圆点；返回绝对坐标或 None。"""
+    if ImageGrab is None:
+        return None
+    l, t, wd, ht = _rect(hwnd)
+    box = (l + int(wd * 0.33), t + int(ht * 0.465),
+           l + int(wd * 0.67), t + int(ht * 0.525))
+    try:
+        im = ImageGrab.grab(bbox=box).convert("RGB")
+    except Exception:
+        return None
+    xs, ys = [], []
+    for yy in range(im.height):
+        for xx in range(im.width):
+            r, g, b = im.getpixel((xx, yy))
+            if r < 90 and g < 90 and b < 90:
+                xs.append(xx)
+                ys.append(yy)
+    if not xs:
+        return None
+    return (box[0] + sum(xs) // len(xs), box[1] + sum(ys) // len(ys))
+
+
+@_gui
+def _right_click(hwnd: int, rx: float, ry: float) -> None:
+    l, t, wd, ht = _rect(hwnd)
+    px, py = int(l + wd * rx), int(t + ht * ry)
+    if win32gui.GetForegroundWindow() != hwnd:
+        _focus(hwnd)
+    if not _point_is_qwenwork(hwnd, px, py):
+        raise QwenWorkGuiError("QwenWork 芯片位置被遮挡；已中止")
+    win32api.SetCursorPos((px, py))
+    time.sleep(0.12)
+    win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+    win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+    time.sleep(0.3)
+
+
+def clear_draft() -> None:
+    """清空当前草稿文本与已挂附件/技能芯片。"""
+    hwnd = _find_window()
+    _focus(hwnd)
+    for _ in range(6):
+        if not _has_chip(hwnd):
+            break
+        _right_click(hwnd, 0.42, 0.52)
+        pt = _find_chip_close_button(hwnd)
+        if not pt:
+            raise QwenWorkGuiError("检测到附件芯片，但未找到移除按钮")
+        _click_point(hwnd, pt[0], pt[1])
+        time.sleep(0.3)
+    # 芯片清空后再清文本
+    _click(hwnd, 0.53, 0.555)
+    _ctrl_a_delete()
+    _dismiss_overlays()
+
+
+def new_task() -> None:
+    hwnd = _find_window()
+    _focus(hwnd)
+    _dismiss_overlays()
+    # 两次点击：第一次可能只关闭菜单/切换视图，第二次确保进入空白新任务
+    _click(hwnd, 0.155, 0.094)
+    time.sleep(1.0)
+    _click(hwnd, 0.155, 0.094)
+    time.sleep(1.0)
+    clear_draft()
+
+
+_GUI_MODELS = [
+    "标准", "高级", "Qwen4-Max", "Qwen3.8-Max", "Qwen3.8-Flash",
+    "MiniMax-M4", "Step-5", "GLM-5.4", "Ling-3.1-Flash",
+    "DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro", "GLM-5.3",
+    "GLM-5.3-Flash", "Kimi-K3.1-Pro", "MiniMax-M3.1-Flash",
+]
+_MODEL_INDEX = {m: i for i, m in enumerate(_GUI_MODELS)}
+_ALIASES = {
+    "MiniMax M4": "MiniMax-M4",
+    "MiniMax-M4": "MiniMax-M4",
+    "MiniMax M3.1 Flash": "MiniMax-M3.1-Flash",
+    "Qwen 4 Max": "Qwen4-Max",
+    "Qwen 3.8 Max": "Qwen3.8-Max",
+    "Qwen 3.8 Flash": "Qwen3.8-Flash",
+    "DeepSeek V4.1 Flash": "DeepSeek-V4.1-Flash",
+    "DeepSeek V4 Pro": "DeepSeek-V4-Pro",
+}
+
+
+def _normalize_model(name: str) -> str:
+    n = (name or "").strip()
+    return _ALIASES.get(n, n)
+
+
+def _key(vk: int) -> None:
+    _assert_qwen_focus()
+    win32api.keybd_event(vk, 0, 0, 0)
+    win32api.keybd_event(vk, 0, 2, 0)
+
+
+def _read_model_chip(hwnd: int) -> str | None:
+    """OCR 读空态 composer 右下角的模型芯片文字; 截不到/读不到返回 None。"""
+    if ImageGrab is None:
+        return None
+    _l, _t, wd, ht = _rect(hwnd)
+    img = _shot(hwnd)
+    if img is None:
+        return None
+    crop = img.crop((int(wd * 0.66), int(ht * 0.555),
+                     int(wd * 0.93), int(ht * 0.63)))
+    crop = crop.resize((crop.width * 2, crop.height * 2), _RESAMPLE)
+    words = win_ocr.read_image(crop)
+    if not words:
+        return None
+    return " ".join(" ".join(ln["parts"]) for ln in win_ocr.lines(words))
+
+
+def _chip_has(chip: str, name: str) -> bool:
+    """芯片读数里是否包含目标模型名(忽略大小写/标点; 逐个词都要出现)。"""
+    c = _norm_name(chip)
+    return bool(c) and all(_norm_name(p) in c for p in name.split() if p)
+
+
+def _menu_rows(hwnd: int):
+    """截图 + OCR 读模型菜单的行, 返回 [(x, y, w, h, text)]（窗口坐标）。
+
+    只按横向位置过滤: 菜单在窗口右侧; 侧栏任务名在 x<0.55w。纵向不能卡 0.25h
+    ——「标准/高级」就在菜单顶部(2026-12-12 实测: 卡了 y 过滤后这两个永远
+    找不到, 每个模型白跑 3 次 OCR)。
+    """
+    img = _shot(hwnd)
+    if img is None:
+        return None
+    words = win_ocr.read_image(img)
+    if not words:
+        return None
+    _, _, wd, _ht = _rect(hwnd)
+    rows = []
+    for ln in win_ocr.lines(words):
+        if ln["x"] < wd * 0.55:
+            continue
+        rows.append((ln["x"], ln["y"], ln["w"], ln["h"], ln["text"]))
+    return rows
+
+
+def _select_model_inline(name: str) -> str:
+    """在空态 composer 上打开模型菜单, **按名字 OCR 定位行**并点击。
+
+    2026-12-12 实测: 之前按「Home + 序号 Down + Enter」选, 以为选了「标准」,
+    回读发现芯片还是别的模型 —— Home 在这个下拉里不回到首项, 序号法静默选错
+    (旧代码只返回 selected:名字, 没人发现)。现在按名字定位; OCR 找不到才退回
+    序号法, 并且如实标 unverified。
+    """
+    n = _normalize_model(name)
+    if n not in _MODEL_INDEX:
+        raise QwenWorkGuiError(
+            "GUI 模型菜单无此模型: %s（可用: %s）" %
+            (n, ", ".join(_GUI_MODELS)))
+    hwnd = _find_window()
+    _focus(hwnd)
+    _click(hwnd, 0.835, 0.5875)
+    time.sleep(0.9)
+
+    hit = None
+    for attempt in range(3):
+        rows = _menu_rows(hwnd) or []
+        # 逐行做「整串相等」匹配(OCR 可能把名字拆成多段)
+        for x, y, w, h, text in rows:
+            if win_ocr.find_text([{"text": text, "x": x, "y": y, "w": w, "h": h}], n):
+                hit = (x, y, w, h, text)
+                break
+        if hit:
+            break
+        # 没找到: 先把菜单滚到顶再找一遍, 再往下翻
+        if attempt == 0:
+            _key(0x24)  # HOME
+        else:
+            _key(0x22)  # PAGEDOWN
+        time.sleep(0.6)
+
+    if hit:
+        l, t, _wd, _ht = _rect(hwnd)
+        cx = l + hit[0] + hit[2] // 2
+        cy = t + hit[1] + hit[3] // 2
+        _click_point(hwnd, cx, cy)
+        time.sleep(0.9)
+        way = "ocr-row"
+    else:
+        # 兜底: 序号法(不可靠, 结果标 unverified)
+        _key(0x24)
+        time.sleep(0.25)
+        for _ in range(_MODEL_INDEX[n]):
+            _key(0x28)
+            time.sleep(0.16)
+        _key(0x0D)
+        wait = 0.9
+        time.sleep(wait)
+        way = "index-fallback"
+
+    _key(0x1B)  # 收起菜单(Enter/点击后列表可能还开着)
+    time.sleep(0.6)
+    hwnd = _find_window()
+    _focus(hwnd)
+    chip = _read_model_chip(hwnd)
+    if chip is None:
+        return "selected:" + n
+    for _ in range(3):
+        if _chip_has(chip, n):
+            return "verified:" + chip.strip()
+        time.sleep(0.8)
+        chip = _read_model_chip(hwnd) or chip
+    # 序号兜底且回读不符: 如实说未验证, 不阻断发送
+    return "selected:%s;readback:%s;via=%s" % (
+        n, (chip or "").strip()[:30], way)
+
+
+def select_model(name: str) -> str:
+    """在空态模型菜单里选择任意模型（键盘序号，不依赖滚动位置），并 OCR 回读。"""
+    n = _normalize_model(name)
+    if n not in _MODEL_INDEX:
+        raise QwenWorkGuiError(
+            "GUI 模型菜单无此模型: %s（可用: %s）" %
+            (n, ", ".join(_GUI_MODELS)))
+    hwnd = _find_window()
+    _focus(hwnd)
+    new_task()
+    hwnd = _find_window()
+    _focus(hwnd)
+    return _select_model_inline(n)
+
+
+# 「+ → 技能」菜单项的顺序会变(2026-12-12 实测: find-skills 从第 1 行挪到
+# 第 3 行), 固定坐标把 find-skills 点成了 web-search, 而旧实现没有任何校验,
+# 回复非空就报 PASS。现在用 OCR 读「名称列」按名定位行, 不再依赖顺序与坐标。
+# 这里只保留菜单里见过的技能名(能力上报 + 排除法用)。
+_SKILL_NAMES = [
+    "find-skills", "xlsx", "web-search", "qw-pages-supabase",
+    "qw-pages", "qw-app", "pptx",
+]
+_SKILL_LIST = list(_SKILL_NAMES)
+
+# 子菜单在窗口里的位置(相对窗口宽高), 随「+」按钮锚定; composer 首行是
+# 技能芯片所在的位置
+_SKILL_MENU_BOX = (0.535, 0.33, 0.74, 0.83)
+_SKILL_CHIP_BOX = (0.34, 0.46, 0.72, 0.545)
+# 技能名 token: 纯 ASCII(字母/数字开头)。行首连续的这类 token 就是技能名,
+# 遇到中文说明即停 —— 说明文字里也有英文(Prepare Supabase…), 不能混进来。
+_ASCII_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-|]*$")
+# 多遍识别: 放大倍数 + 二值化阈值(None 不处理)。同一行在不同遍里读数不同,
+# 一遍读不出的名字另一遍可能读得出(实测 xlsx 只有 1 倍读得准,
+# qw-pages-supabase 只有 2 倍读得准)。
+_OCR_PASSES = ((1, None), (2, None), (3, 150), (4, 150))
+# 最近一次技能派发的标签证据(探针/诊断读取): pre=发送前 OCR 读到的芯片名,
+# post=发出后从消息文本里读到的标签名; rows=菜单行定位方式
+_LAST_SKILL = {"skill": None, "pre": None, "post": None, "rows": None}
+
+
+def last_skill_evidence() -> dict:
+    return dict(_LAST_SKILL)
+
+
+def _norm_name(s: str) -> str:
+    # OCR 常把「标准」读成「标 准」、把连字符读成各种符号: 空格也要去掉。
+    # 另外 OCR 会把小写 l 认成大写 I(实测 "Flash"→"FIash"), 统一成 l 再比。
+    s = (s or "").replace("I", "l")
+    return "".join(ch for ch in s
+                   if ch not in win_ocr._PUNCT and not ch.isspace()).lower()
+
+
+def _shot(hwnd: int):
+    """整窗截图; Pillow 缺失时返回 None(调用方降级)。"""
+    if ImageGrab is None:
+        return None
+    l, t, wd, ht = _rect(hwnd)
+    return ImageGrab.grab(bbox=(l, t, l + wd, t + ht))
+
+
+def _lead_tokens(row):
+    """一行开头连续的 ASCII token(技能名可能被拆成多段)。"""
+    out = []
+    for t in sorted(row, key=lambda x: x["x"]):
+        if not _ASCII_TOKEN.match(t["text"]):
+            break
+        out.append(t)
+    return out
+
+
+def _assign(lead, names: dict) -> str:
+    """把行首 token 依次拼接, 在 token 边界上匹配最长的目录名(返回目录原名)。
+
+    'qw-pages-supabase' 在 1 倍下被读成 'qw-pages supabase': 只认第 1 段会
+    把它误判成 'qw-pages', 所以要取能匹配上的最长名字。
+    """
+    acc = ""
+    best = ""
+    for t in lead[:4]:
+        acc += _norm_name(t["text"])
+        if acc in names and len(acc) > len(_norm_name(best)):
+            best = names[acc]
+    return best
+
+
+def _read_skill_menu(hwnd: int, want: str | None = None):
+    """OCR「+ → 技能」子菜单, 返回 (found, merged, origin)。
+
+    found = {目录名: (x, y, "ocr")}(窗口像素坐标); merged = 菜单行(含未识别行,
+    供排除法); origin = 裁剪区左上角。OCR 不可用返回 None。
+    want: 目标技能名; 它已在两遍里读到(结果一致)就提前结束, 省掉后面的遍。
+    """
+    img = _shot(hwnd)
+    if img is None:
+        return None
+    l, t, wd, ht = _rect(hwnd)
+    bx0, by0, bx1, by1 = _SKILL_MENU_BOX
+    crop = img.crop((int(bx0 * wd), int(by0 * ht), int(bx1 * wd), int(by1 * ht)))
+    names = {_norm_name(n): n for n in _SKILL_NAMES}
+    merged = []  # [{"cy", "cx", "names": set()}]
+    hits = {}    # 目录名 -> 读到它的遍数
+    unavailable = False
+    for scale, th in _OCR_PASSES:
+        if want and hits.get(want, 0) >= 2:
+            break
+        if len(hits) >= len(_SKILL_NAMES):
+            break  # 目录里的名字已全部读到, 不必再跑后面的遍
+        im = crop.resize((crop.width * scale, crop.height * scale), _RESAMPLE)
+        if th:
+            im = im.convert("L").point(
+                lambda v, th=th: 0 if v < th else 255).convert("RGB")
+        words = win_ocr.read_image(im)
+        if words is None:
+            if not merged:
+                return None  # 一个词都没读到 = OCR 用不了
+            unavailable = True
+            continue
+        seen = set()
+        for row in win_ocr._rows(words):
+            lead = _lead_tokens(row)
+            if not lead:
+                continue  # 标题「可用技能」/页脚「添加技能」等中文行
+            cy = sum(x["y"] + x["h"] / 2 for x in lead) / len(lead) / scale
+            cx = (lead[0]["x"] + lead[0]["w"] / 2) / scale
+            hit = None
+            for m in merged:
+                if abs(m["cy"] - cy) <= 6:
+                    hit = m
+                    break
+            if hit is None:
+                hit = {"cy": cy, "cx": cx, "names": set()}
+                merged.append(hit)
+            got = _assign(lead, names)
+            if got:
+                hit["names"].add(got)
+                seen.add(got)
+        for n in seen:
+            hits[n] = hits.get(n, 0) + 1
+        # 前两遍一个名字都没读到 = 菜单没展开/还没淡入完成, 再跑后面的遍没意义
+        if not hits and scale >= 2:
+            break
+    if unavailable and not merged:
+        return None
+    merged.sort(key=lambda m: m["cy"])
+    # 返回屏幕坐标: 截图里的位置 + 窗口左上角(点击函数用的是屏幕坐标)
+    ox, oy = l + int(bx0 * wd), t + int(by0 * ht)
+    out = {}
+    for m in merged:
+        if len(m["names"]) != 1:
+            continue
+        n = next(iter(m["names"]))
+        # 两行都读成同一个名字: 分不清是哪一行, 不采用
+        out[n] = None if n in out else (ox + m["cx"], oy + m["cy"], "ocr")
+    found = {k: v for k, v in out.items() if v}
+    return found, merged, (ox, oy)
+
+
+def _locate_skill_row(hwnd: int, n: str):
+    """返回点击点 (x, y, how) 或抛错; 绝不猜坐标。
+
+    子菜单有淡入动画, 偶尔第一次截图时还没显示出来(实测 7 轮里 2 轮):
+    一个名字都没读到就等一下重截, 最多 3 次。
+    """
+    res = None
+    for attempt in range(3):
+        res = _read_skill_menu(hwnd, want=n)
+        if res is None:
+            break
+        found = res[0]
+        if n in found:
+            return found[n]
+        if len(found) >= 2:
+            break  # 菜单读到了, 确实没有这个名字 → 排除法 / 报错
+        time.sleep(0.6)
+    if res is None:
+        raise QwenWorkGuiError(
+            "QwenWork 技能菜单无法识别(需要 Pillow 与系统 OCR), 不猜测坐标; 已中止")
+    found, merged, origin = res
+    if n in found:
+        return found[n]
+    # 排除法: 目标行读不出(实测 pptx 总被读成 00t), 只有当菜单里其余行全部
+    # 精确对上目录名、且目标行只剩一行未识别时才敢用。
+    ox, oy = origin
+    named = [m for m in merged if len(m["names"]) == 1]
+    if len(named) < 2:
+        raise QwenWorkGuiError(
+            "QwenWork 技能菜单里找不到「%s」(识别到 %d 行, 不足以定位)" % (
+                n, len(merged)))
+    ys = sorted(m["cy"] for m in named)
+    gaps = sorted(b - a for a, b in zip(ys, ys[1:]))
+    pitch = gaps[len(gaps) // 2]
+    lo, hi = ys[0] - pitch * 1.1, ys[-1] + pitch * 1.1
+    rest = [m for m in merged if not m["names"] and lo <= m["cy"] <= hi]
+    got = set()
+    for m in named:
+        got |= m["names"]
+    if len(rest) != 1 or got != set(_SKILL_NAMES) - {n}:
+        raise QwenWorkGuiError(
+            "QwenWork 技能菜单里找不到「%s」(已识别: %s; 未识别行 %d 个, "
+            "无法用排除法)" % (n, ", ".join(sorted(got)), len(rest)))
+    return ox + rest[0]["cx"], oy + rest[0]["cy"], "eliminated"
+
+
+def _read_skill_chip(hwnd: int):
+    """OCR composer 首行的技能芯片名。
+
+    返回目录里的技能名(某一遍读对了); 读不准时返回原始读数(可能只是个图标
+    乱码, 如 'O'); 一个词都没有返回 ''; OCR 不可用返回 None。
+    """
+    img = _shot(hwnd)
+    if img is None:
+        return None
+    _l, _t, wd, ht = _rect(hwnd)
+    bx0, by0, bx1, by1 = _SKILL_CHIP_BOX
+    crop = img.crop((int(bx0 * wd), int(by0 * ht), int(bx1 * wd), int(by1 * ht)))
+    names = {_norm_name(n) for n in _SKILL_NAMES}
+    raw = ""
+    # 芯片字号小: 1 倍会把 find-skills 读成 find-sklllS, 放大后才稳定
+    for scale in (3, 2, 4):
+        im = crop.resize((crop.width * scale, crop.height * scale), _RESAMPLE)
+        words = win_ocr.read_image(im)
+        if words is None:
+            return None
+        for row in win_ocr._rows(words):
+            lead = _lead_tokens(row)
+            if not lead:
+                continue
+            got = _join_lead(lead)
+            if _norm_name(got) in names:
+                return got
+            raw = raw or got
+            break
+    return raw
+
+
+def _join_lead(lead) -> str:
+    """把行首 token 还原成名字: 'find' + '-skills' → 'find-skills'。"""
+    out = ""
+    for t in lead:
+        s = t["text"]
+        if out and not out.endswith("-") and not s.startswith("-"):
+            out += "-"
+        out += s
+    return out
+
+
+def _select_skill_inline(name: str) -> str:
+    """+ → 技能 → 按名定位行并点击; 返回 'ocr'(发送前已核对芯片) 或 'unverified'。
+
+    定位不到、或发送前读到的是别的技能: 清草稿并抛错, 不带着错技能发出去。
+    """
+    n = (name or "").strip().lstrip("/")
+    if not n:
+        raise QwenWorkGuiError("skill 不能为空")
+    if n not in _SKILL_NAMES:
+        raise QwenWorkGuiError(
+            "GUI 技能菜单暂无此技能: %s（可用: %s）" %
+            (n, ", ".join(_SKILL_LIST)))
+    hwnd = _find_window()
+    _focus(hwnd)
+    _click(hwnd, 0.35, 0.5875)  # +
+    time.sleep(0.8)
+    _click(hwnd, 0.40, 0.396)  # 技能
+    time.sleep(1.0)
+    try:
+        x, y, how = _locate_skill_row(hwnd, n)
+    except QwenWorkGuiError:
+        _dismiss_overlays()
+        raise
+    _click_point(hwnd, x, y)
+    time.sleep(0.9)
+    chip = _read_skill_chip(hwnd)
+    _LAST_SKILL.update(skill=n, pre=chip, post=None, rows=how)
+    other = (chip or "").strip().lstrip("/")
+    if other in _SKILL_NAMES and other != n:
+        # 读到的是另一个确定的技能名 = 点错了行; 读数只是乱码时不下结论,
+        # 交给发送后的消息标签核对
+        new_task()  # 清掉选错的芯片
+        raise QwenWorkGuiError(
+            "QwenWork 技能标签不匹配: 输入框里是「%s」, 不是「%s」(定位方式 %s); 已中止"
+            % (chip, n, how))
+    return "ocr" if other == n else "unverified"
+
+
+def chip_in_text(text: str, prompt: str) -> str | None:
+    """发出的那条消息里, 提示词上一行就是技能标签; 返回标签名。
+
+    GUI 没有标签计数器, 但 Ctrl+A/Ctrl+C 读出的消息文本形如
+    'web-search\\r\\n 只回答 SKILL-OK…\\r\\n13:15'。只认目录里的技能名: 没带
+    技能时上一行是空行/时间/别的文本, 一律返回 None(= 没有证据)。
+    """
+    lines = [x.strip() for x in (text or "").splitlines()]
+    first = (prompt or "").strip().splitlines()[0].strip() if (prompt or "").strip() else ""
+    if not first:
+        return None
+    idx = -1
+    for i, x in enumerate(lines):
+        if x == first or x.startswith(first):
+            idx = i
+    if idx <= 0:
+        return None
+    j = idx - 1
+    while j >= 0 and not lines[j]:
+        j -= 1
+    if j < 0:
+        return None
+    tag = lines[j].lstrip("/")
+    return tag if tag in _SKILL_NAMES else None
+
+
+def _verify_skill_chip(skill, pre, text: str, prompt: str) -> None:
+    """发送后的最终核对: 消息上的技能标签必须是要求的那个。
+
+    发送前 OCR 已核对过(pre == 'ocr')就不再重复; 否则以消息文本里的标签行
+    为准 —— 对不上说明技能没真正选中, 宁可报失败也不把普通回答当技能结果。
+    """
+    if not skill:
+        return
+    n = (skill or "").strip().lstrip("/")
+    tag = chip_in_text(text, prompt)
+    _LAST_SKILL["post"] = tag
+    if pre == "ocr" or tag is None:
+        return
+    if tag != n:
+        raise QwenWorkGuiError(
+            "QwenWork 技能标签不匹配: 消息上的标签是「%s」, 不是「%s」; "
+            "技能未被真正选中" % (tag, n))
+
+
+def list_skills() -> list[str]:
+    """GUI「+ → 技能」当前列出的可用技能。"""
+    return list(_SKILL_LIST)
+
+
+def add_mcp_stdio(name: str, command: str, timeout_s: int = 60) -> dict:
+    """在客户端「连接器 → 添加 → 手动填写配置」添加一个 STDIO MCP。"""
+    n = (name or "").strip()
+    c = (command or "").strip()
+    if not n or not c:
+        raise QwenWorkGuiError("MCP name/command 不能为空")
+    hwnd = _find_window()
+    _focus(hwnd)
+    new_task()
+    hwnd = _find_window()
+    _focus(hwnd)
+    _click(hwnd, 0.35, 0.5875)  # +
+    time.sleep(0.6)
+    _click(hwnd, 0.40, 0.421)  # 连接器
+    time.sleep(0.7)
+    _click(hwnd, 0.584, 0.625)  # 管理连接器
+    time.sleep(1.0)
+    _click(hwnd, 0.917, 0.121)  # + 添加
+    time.sleep(0.7)
+    _click(hwnd, 0.86, 0.1825)  # 手动填写配置
+    time.sleep(0.9)
+    _click(hwnd, 0.50, 0.33875)  # 名称
+    _paste(n)
+    _click(hwnd, 0.50, 0.4625)  # 命令
+    _paste(c)
+    if timeout_s:
+        _click(hwnd, 0.50, 0.7975)  # 超时时间
+        _paste(str(int(timeout_s)))
+    time.sleep(0.4)
+    _click(hwnd, 0.583, 0.87)  # 添加
+    time.sleep(1.8)
+    _dismiss_overlays()
+    return {"ok": True, "name": n, "transport": "stdio"}
+
+
+def _attach_files(paths: list[str]) -> None:
+    """在当前新任务草稿上逐个挂附件（+ → 选择文件 → 原生对话框）。
+
+    composer 每多一个附件芯片整体上移约 71px（0.08875），+ 与「选择文件」
+    的行位置随之变化；用 n 计算当前坐标，避免第二次点到空白。
+    """
+    import native_dialog
+    hwnd = _find_window()
+    for n, p in enumerate(paths):
+        _focus(hwnd)
+        # 1 个及以上芯片在同一行并排，composer 高度只增加一次（约 71px）
+        plus_y = 0.5875 if n == 0 else 0.67625
+        file_y = 0.209 if n == 0 else 0.29775
+        _click(hwnd, 0.35, plus_y)  # +
+        time.sleep(0.8)
+        _click(hwnd, 0.40, file_y)  # 选择文件
+        time.sleep(0.4)
+        r = native_dialog.attach_file(p, image="QwenWorkCN.exe", timeout=12)
+        if not r.get("ok"):
+            raise QwenWorkGuiError("附件失败: %s" % (r.get("error") or r))
+        time.sleep(2.0)
+
+
+def send_and_collect(prompt: str, timeout: float = 180.0,
+                     attachments: list[str] | None = None,
+                     model: str | None = None,
+                     skill: str | None = None,
+                     follow_up: bool = False,
+                     strict_model: bool = False) -> str:
+    """派发任务并等待回复。
+
+    follow_up=True: 不新建任务, 在当前任务底部的输入框里续发 —— 同一个任务
+    的上一轮内容模型都看得到(2026-12-12 实测: 记住的暗号下一轮能答出来)。
+    """
+    if not (prompt or "").strip():
+        raise QwenWorkGuiError("prompt 不能为空")
+    hwnd = _find_window()
+    _focus(hwnd)
+    if follow_up:
+        _dismiss_overlays()
+        _click(hwnd, 0.53, 0.89)   # 已有任务的 composer 在窗口底部
+        _ctrl_a_delete()
+        time.sleep(0.3)
+        hwnd = _find_window()
+        _focus(hwnd)
+        _paste(prompt)
+        _key(0x0D)
+        return _collect(hwnd, prompt, timeout, skill=skill)
+    new_task()
+    hwnd = _find_window()
+    _focus(hwnd)
+    pre = None
+    if model:
+        sel = _select_model_inline(model)
+        # 用户显式点名模型: 只接受 OCR 回读一致的 verified 结果
+        if strict_model and not str(sel).startswith("verified:"):
+            raise QwenWorkGuiError(
+                "千问办公模型没切过去(%s), 已拒绝投递" % str(sel)[:120])
+    if skill:
+        pre = _select_skill_inline(skill)
+        hwnd = _find_window()
+        _focus(hwnd)
+    if attachments:
+        _attach_files(attachments)
+        hwnd = _find_window()
+        _focus(hwnd)
+    composer_y = 0.59 if attachments else 0.555
+    _click(hwnd, 0.53, composer_y)  # 文本输入区（避开附件芯片行）
+    _paste(prompt)
+    # 发送按钮会随 composer 高度上下移动；Enter 是稳定入口
+    _key(0x0D)
+    time.sleep(0.4)
+    return _collect(hwnd, prompt, timeout, skill=skill, pre=pre)
+
+
+def _collect(hwnd: int, prompt: str, timeout: float, skill: str | None = None,
+             pre: str | None = None) -> str:
+    """轮询聊天区文本直到本轮回复稳定; 返回解析后的回复。"""
+    deadline = time.time() + timeout
+    last = ""
+    stable = 0
+    while time.time() < deadline:
+        time.sleep(3)
+        text = _copy_chat()
+        if not text:
+            continue
+        transient = any(x in text for x in _TRANSIENT)
+        # 只看「本次提示词之后」的内容: 跟进时同一任务里可能有上一轮留下的
+        # 「已停止」状态行, 不能把它当成本轮被停掉
+        at = text.rfind(prompt.strip())
+        cur = text[at:] if at >= 0 else ""
+        # 任务被停止(本驱动 stop() 或用户在界面上手动停): 立即返回状态行, 不再
+        # 等稳定, 也不把随后弹出的反馈问卷文字当成回复(2026-12-12 实测)
+        if at >= 0 and _STOPPED_MARK in cur and not transient:
+            return _STOPPED_MARK
+        done = ("任务已完成" in text or re.search(r"已完成\s*\d+", text)
+                or (prompt.strip() in text and not transient))
+        if done:
+            if text == last:
+                stable += 1
+            else:
+                stable = 0
+            last = text
+            if stable >= 1:
+                reply = _parse_reply(text, prompt)
+                if reply:
+                    _verify_skill_chip(skill, pre, text, prompt)
+                    return reply
+        else:
+            stable = 0
+            last = text
+    # 超时：保留截图，便于定位
+    try:
+        if ImageGrab is not None:
+            l, t, wd, ht = _rect(hwnd)
+            ImageGrab.grab(bbox=(l, t, l + wd, t + ht)).save(
+                "build/qwenwork_gui_timeout.png")
+    except Exception:
+        pass
+    raise QwenWorkGuiTimeout("QwenWork GUI 任务超时(%ss)" % timeout)
+
+
+# 生成中的标记 / 停止后的状态行(2026-12-12/14 实测文案)
+# 「正在理解需求」是新版首屏占位; 不列进来会在第一轮就被当最终回复返回。
+_TRANSIENT = ("正在思考", "正在准备", "正在执行", "正在理解需求",
+              "正在理解", "正在分析", "正在生成", "思考中", "停止生成")
+_STOPPED_MARK = "已停止千问办公的输出"
+_STOP_SURVEY = "为什么停止了这次任务"
+
+
+def _running():
+    """(是否仍在生成, 当前页面文本)。文本来自 Ctrl+A/Ctrl+C。"""
+    text = _copy_chat()
+    return any(x in text for x in _TRANSIENT), text
+
+
+def window_alive() -> bool:
+    """只查窗口是否存在, **不聚焦/不复制**。
+
+    巡检每 180s 调一次; 之前用 _running() 会触发 _copy_chat -> 抢焦点,
+    用户会看到千问办公定时自己弹到前台(2026-12-14 实测反馈)。
+    """
+    try:
+        return bool(_find_window())
+    except Exception:
+        return False
+
+
+def ensure_qwenwork() -> str:
+    """确保千问办公窗口在; 不在就用发现到的安装路径拉起(2026-12-14)。
+
+    之前没有这个入口, 应用一关就被巡检判成"未安装"; 发现模块会从注册表/
+    常见安装目录找 QwenWorkCN.exe。
+    """
+    if window_alive():
+        return "gui-ready"
+    import os
+    import agent_discovery
+    exe = agent_discovery.find_exe("qwenwork")
+    if not exe or not Path(exe).is_file():
+        raise RuntimeError("未找到千问办公安装位置(QwenWorkCN.exe)")
+    # 只启动发现模块给出的已安装 exe(参数为空, 不经 shell)
+    os.startfile(str(Path(exe).resolve()))
+    deadline = time.time() + 45
+    while time.time() < deadline:
+        time.sleep(1.5)
+        if window_alive():
+            return "launched"
+    raise RuntimeError("千问办公启动后未找到窗口")
+
+
+def _dismiss_stop_survey(hwnd) -> bool:
+    """关掉停止后弹出的「为什么停止了这次任务?」反馈卡 —— 只点它的 ×, 绝不提交。
+
+    卡片位置随已输出内容变化, 用系统 OCR 找标题那一行, × 在同一行的最右侧。
+    定位不到就不点: 留着卡片不影响后续任务(下次派发会新建任务页)。
+    """
+    if ImageGrab is None:
+        return False
+    l, t, wd, ht = _rect(hwnd)
+    # 只识别主面板并放大 2 倍: 整窗 1 倍会把「停止」读成「停上」, 标题行就找不到
+    crop = _shot(hwnd).crop((int(0.34 * wd), int(0.06 * ht),
+                             int(0.95 * wd), int(0.92 * ht)))
+    crop = crop.resize((crop.width * 2, crop.height * 2), _RESAMPLE)
+    words = win_ocr.read_image(crop)
+    if not words:
+        return False
+    for ln in win_ocr.lines(words):
+        compact = ln["text"].replace(" ", "")
+        if "停" in compact and "任务" in compact:
+            x = int(l + wd * 0.9008)
+            y = int(t + 0.06 * ht + (ln["y"] + ln["h"] / 2) / 2 + 4)
+            if not _point_is_qwenwork(hwnd, x, y):
+                return False
+            _click_point(hwnd, x, y)
+            time.sleep(0.6)
+            return _STOP_SURVEY not in _copy_chat()
+    return False
+
+
+@_gui
+def stop() -> bool:
+    """停止当前生成中的任务; 只有确认真的停了才返回 True。
+
+    盲点一下就返回 True 是假能力(2026-12-12 实测): 任务刚发出、停止按钮还没
+    出现时点到的是空白, 调用方以为已停止而不再重试, 任务会一路跑完。
+    """
+    hwnd = _find_window()
+    _focus(hwnd)
+    for _ in range(3):
+        busy, text = _running()
+        if not busy:
+            if _STOPPED_MARK in text:
+                return True  # 已经是停止态
+            time.sleep(1.0)  # 任务可能还没开始生成
+            continue
+        _click(hwnd, 0.914, 0.924)  # 生成期间发送按钮位置上是停止方块
+        for _ in range(5):
+            time.sleep(1.0)
+            busy, text = _running()
+            if not busy:
+                # 点了之后不再生成: 认到停止状态行才算停掉(也可能是任务自己跑完了)
+                _dismiss_stop_survey(hwnd)
+                return _STOPPED_MARK in text
+    return False
+
+
+if __name__ == "__main__":
+    import sys
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print("status", status())
+    print("reply", send_and_collect("只回答数字 2+3，不要解释", timeout=90))

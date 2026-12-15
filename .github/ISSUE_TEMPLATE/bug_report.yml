@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a reproducible problem in BotCabin
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please **redact tokens** (`config.json`, `store_token`,
+        `tunnel_url`) and task text before posting logs.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install with ...
+        2. Open ...
+        3. Click ...
+        4. See ...
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package
+      options:
+        - Offline full package (bundled Python)
+        - Online installer package (system Python)
+        - Running from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BotCabin version
+      description: Shown in the console sidebar or `/api/brand`.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 23H2 (22631)"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Executor involved (if any)
+      placeholder: "WorkBuddy / Trae / CodeBuddy / Qoder / Doubao / MCP / voice"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Console output, `data/bridge.log` tail, or a screenshot. Redact secrets.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed tokens, task text, and other private data from the report.
+          required: true
+        - label: I searched existing issues for the same problem.
+          required: true

@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="t d">
+  <title id="t">BotCabin architecture</title>
+  <desc id="d">Voice, web console, MCP and schedules route through the local BotCabin control plane to desktop AI agents.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#0c0a09"/><stop offset="1" stop-color="#1b1713"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#d9a066"/><stop offset="1" stop-color="#e7c79d"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" fill="#d9a066"/>
+    </marker>
+    <style>
+      .t { font-family:"Segoe UI","Microsoft YaHei",sans-serif; fill:#f2ede4; }
+      .m { font-family:"Cascadia Code",Consolas,monospace; fill:#b7aa9c; }
+      .box { fill:#1b1713; stroke:#4a3a31; stroke-width:1.5; }
+      .core { fill:#17120f; stroke:url(#accent); stroke-width:2; }
+      .lbl { font-size:22px; font-weight:600; }
+      .sm { font-size:16px; fill:#cbbdae; }
+      .mono { font-size:14px; fill:#9a8b7c; }
+    </style>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bg)"/>
+  <g opacity=".18" stroke="#8e8175" stroke-width="1">
+    <path d="M0 150H1600M0 300H1600M0 450H1600M0 600H1600M0 750H1600"/>
+    <path d="M200 0V900M400 0V900M600 0V900M800 0V900M1000 0V900M1200 0V900M1400 0V900"/>
+  </g>
+
+  <text x="80" y="92" class="t" font-size="38" font-weight="700">BotCabin <tspan fill="url(#accent)">architecture</tspan></text>
+  <text x="80" y="126" class="sm">Local-first control plane · Windows now, macOS/Linux planned · every entry, every agent, one task chain</text>
+
+  <text x="80" y="210" class="m" letter-spacing="2">ENTRY POINTS</text>
+  <g>
+    <rect x="80" y="240" width="280" height="92" rx="14" class="box"/>
+    <text x="104" y="278" class="t lbl">语音设备</text><text x="104" y="306" class="sm">Voice / optional tunnel</text>
+    <rect x="80" y="350" width="280" height="92" rx="14" class="box"/>
+    <text x="104" y="388" class="t lbl">Web Console</text><text x="104" y="416" class="sm">127.0.0.1:8877</text>
+    <rect x="80" y="460" width="280" height="92" rx="14" class="box"/>
+    <text x="104" y="498" class="t lbl">MCP stdio</text><text x="104" y="526" class="sm">9 tools · local process</text>
+    <rect x="80" y="570" width="280" height="92" rx="14" class="box"/>
+    <text x="104" y="608" class="t lbl">Schedules</text><text x="104" y="636" class="sm">daily check-in · recurring</text>
+  </g>
+
+  <rect x="470" y="240" width="620" height="422" rx="24" class="core"/>
+  <text x="510" y="290" class="m" letter-spacing="2">BOTCABIN CONTROL PLANE</text>
+  <text x="510" y="338" class="t" font-size="30" font-weight="700">One entry gate. One task chain.</text>
+  <g>
+    <rect x="510" y="380" width="250" height="76" rx="12" class="box"/>
+    <text x="532" y="414" class="t" font-size="20" font-weight="600">Entry Gate</text>
+    <text x="532" y="440" class="mono">deny / confirm / auto</text>
+    <rect x="790" y="380" width="250" height="76" rx="12" class="box"/>
+    <text x="812" y="414" class="t" font-size="20" font-weight="600">Router</text>
+    <text x="812" y="440" class="mono">agent / model / effort</text>
+    <rect x="510" y="478" width="250" height="76" rx="12" class="box"/>
+    <text x="532" y="512" class="t" font-size="20" font-weight="600">Task Queue</text>
+    <text x="532" y="538" class="mono">pending / running / done</text>
+    <rect x="790" y="478" width="250" height="76" rx="12" class="box"/>
+    <text x="812" y="512" class="t" font-size="20" font-weight="600">State &amp; Ledger</text>
+    <text x="812" y="538" class="mono">evidence · health · quota</text>
+  </g>
+  <text x="510" y="606" class="mono">config.json + data/ stay on this machine · no task text in telemetry</text>
+
+  <text x="1180" y="210" class="m" letter-spacing="2">DESKTOP AGENTS</text>
+  <g>
+    <rect x="1180" y="240" width="330" height="76" rx="14" class="box"/>
+    <text x="1206" y="274" class="t lbl">WorkBuddy</text><text x="1206" y="300" class="sm">CDP · primary</text>
+    <rect x="1180" y="334" width="330" height="76" rx="14" class="box"/>
+    <text x="1206" y="368" class="t lbl">Trae CN</text><text x="1206" y="394" class="sm">CDP + native IPC</text>
+    <rect x="1180" y="428" width="330" height="76" rx="14" class="box"/>
+    <text x="1206" y="462" class="t lbl">CodeBuddy</text><text x="1206" y="488" class="sm">CDP · VSCode fork</text>
+    <rect x="1180" y="522" width="330" height="76" rx="14" class="box"/>
+    <text x="1206" y="556" class="t lbl">Qoder</text><text x="1206" y="582" class="sm">CDP · agentic IDE</text>
+    <rect x="1180" y="616" width="330" height="76" rx="14" class="box"/>
+    <text x="1206" y="650" class="t lbl">豆包 / Doubao</text><text x="1206" y="676" class="sm">desktop + CLI</text>
+  </g>
+
+  <g stroke="url(#accent)" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M360 286 C410 286 430 330 470 350"/>
+    <path d="M360 396 H470"/>
+    <path d="M360 506 C410 506 430 480 470 460"/>
+    <path d="M360 616 C410 616 430 570 470 540"/>
+    <path d="M1090 350 C1130 350 1140 300 1180 278"/>
+    <path d="M1090 410 H1180"/>
+    <path d="M1090 470 C1130 470 1140 460 1180 466"/>
+    <path d="M1090 530 C1130 530 1140 560 1180 560"/>
+    <path d="M1090 600 C1130 600 1140 640 1180 654"/>
+  </g>
+
+  <text x="80" y="820" class="m" letter-spacing="1.5">WINDOWS 10/11 · LOCAL FIRST · MIT</text>
+  <text x="80" y="850" class="mono">No plugins injected into agents. No account hand-off. The bridge types into apps you are already signed in to.</text>
+</svg>

@@ -1,0 +1,11 @@
+{
+  "mcp_endpoint": "",
+  "device_caps": {
+    "has_screen": true,
+    "has_keys": true,
+    "screen": "240x320",
+    "label": "小智设备",
+    "family": "xiaozhi-standard"
+  },
+  "_说明": "mcp_endpoint 填小智后台复制的 wss:// 整串;只粘纯 token 也行(configure_token.py 会自动拼)。也可以直接运行 scripts/configure_token.py 在网页里填。device_caps 是设备硬件能力档案(有屏/有键/分辨率),随心跳上报服务端形成设备适配列表;未知能力一律按仅语音降级。"
+}
