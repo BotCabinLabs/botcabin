@@ -10,13 +10,14 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="https://botcabin.si/zh/">官网</a> ·
+  <a href="https://botcabin.si/zh/#agents">支持的 AI 应用</a> ·
   <a href="docs/PLUGBOARD.md">插排模型</a> ·
   <a href="docs/DEPLOYMENT.md">部署指南</a> ·
   <a href="docs/DEVELOPMENT.md">开发指南</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
-> **当前版本：v1.0.0-beta.1（公开测试版，不是稳定版）。**
+> **当前状态：公开测试版。** 最新版本请查看 [Releases](https://github.com/haruki3rd/botcabin/releases) 或 [botcabin.si](https://botcabin.si/zh/)；还不是稳定版。
 > 本项目为非官方社区项目。
 
 ## BotCabin 是什么
@@ -28,7 +29,7 @@ WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包等 AI 应用接成一个团�
 它不是另一个聊天软件，也不是托管 SaaS 或硬件产品。任务内容、文件和账号
 都留在这台电脑上：BotCabin 不代登录，也不把聊天内容上传到自己的服务器。
 
-当前仅支持 Windows 10/11（64 位），macOS 与 Linux 暂未推出。
+当前仅支持 Windows 10/11，macOS 与 Linux 暂未推出。
 
 ## 为什么是插排
 
@@ -51,8 +52,7 @@ WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包等 AI 应用接成一个团�
 
 ## 执行体
 
-WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包桌面版、抖音 CLI；插件与
-OpenAI 兼容端点为扩展选项。
+WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包桌面版、DeepSeek Harness、OpenCode、抖音 CLI；插件与 OpenAI 兼容端点为扩展选项。
 
 具体可用项以安装后控制台显示为准。BotCabin 不捆绑、不转售第三方应用；
 这些应用由用户自己安装并登录。
@@ -69,7 +69,7 @@ OpenAI 兼容端点为扩展选项。
 
 ## 快速开始（Windows）
 
-1. 从 **[botcabin.si/zh/#download](https://botcabin.si/zh/#download)** 下载 Windows 版（约 22 MB，单文件）。
+1. 从 **[botcabin.si/zh/#download](https://botcabin.si/zh/#download)** 下载 Windows 版（约 24 MB，单文件）。
    不需要 Python、不需要安装器，也不需要管理员权限。
 2. 双击下载的文件，本机控制台会自动打开，托盘图标常驻更新与通知。
 3. 在要用的桌面 AI 应用里登录，发第一个任务，例如 `用 WorkBuddy 算一下 7+5`。
@@ -102,7 +102,7 @@ python scripts/mcp_server.py          # 可选 MCP 入口
 
 ## 已知限制
 
-- **豆包签到**依赖厂商服务端；上游 `710010702` 会如实报失败。
+- **豆包签到**依赖厂商服务端；失败会如实记录。
 - **Trae CN / QwenWork / 豆包** 在账号额度或模型失效时不可执行。
 - **未签名 beta 构建**：Windows SmartScreen 可能提示，请先校验 SHA-256。
 - **商店地址是部署方私有配置**：公开仓库只带 `store.url.example`；自建配对需配置
@@ -117,6 +117,7 @@ python scripts/mcp_server.py          # 可选 MCP 入口
 - [品牌规范](docs/BRAND-GUIDE.md)
 - [公开范围与许可证](docs/PUBLIC-SCOPE.md)
 - [发布说明](docs/RELEASE-NOTES-v1.0.0-beta.1.md)
+- [Skydive 与 BotCabin 的区别](https://botcabin.si/zh/skydive-alternative/)
 
 ## 贡献
 
