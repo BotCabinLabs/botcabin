@@ -10,13 +10,15 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
 <p align="center">
   <a href="README.zh-CN.md">中文说明</a> ·
   <a href="https://botcabin.si/">Website</a> ·
+  <a href="https://botcabin.si/#agents">Supported AI apps</a> ·
   <a href="docs/PLUGBOARD.md">How it works</a> ·
   <a href="docs/DEPLOYMENT.md">Deployment</a> ·
   <a href="docs/DEVELOPMENT.md">Development</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
-> **Status: v1.0.0-beta.1 (public test build).** Not a stable release yet.
+> **Status: public beta.** See [Releases](https://github.com/haruki3rd/botcabin/releases)
+> or [botcabin.si](https://botcabin.si/) for the latest build. Not a stable release yet.
 > BotCabin is an unofficial community project.
 
 ## What BotCabin is
@@ -30,7 +32,7 @@ It is not another chat app, not a hosted SaaS, and not a hardware product.
 Your task content, files and accounts stay on your machine: BotCabin does not
 log in for you or upload chat content to its servers.
 
-Windows 10/11 (64-bit) is available today; macOS and Linux are not available yet.
+Windows 10/11 is available today; macOS and Linux are not available yet.
 
 ## Why a plugboard
 
@@ -58,8 +60,7 @@ their own.
 
 ## Executors
 
-WorkBuddy, Trae CN, CodeBuddy, QwenWork, Doubao Desktop and Douyin CLI; plugins
-and OpenAI-compatible endpoints are extension options.
+WorkBuddy, Trae CN, CodeBuddy, QwenWork, Doubao Desktop, DeepSeek Harness, OpenCode and Douyin CLI; plugins and OpenAI-compatible endpoints are extension options.
 
 The exact list available on a machine is shown in the local console after
 installation. BotCabin does not bundle or redistribute third-party apps; you
@@ -79,7 +80,7 @@ shared, so adding an entry or executor does not require a rewrite.
 ## Quick start (Windows)
 
 1. Download the Windows app from
-   **[botcabin.si/#download](https://botcabin.si/#download)** (about 22 MB,
+   **[botcabin.si/#download](https://botcabin.si/#download)** (about 24 MB,
    one file). No Python, no installer and no administrator rights are needed.
 2. Double-click the downloaded file. The local console opens automatically and
    a tray icon stays available for updates and notifications.
@@ -120,8 +121,7 @@ source).
 
 ## Known limitations
 
-- **Doubao check-in** depends on the vendor server; upstream `710010702` is
-  reported honestly as a failure.
+- **Doubao check-in** depends on the vendor server; failures are reported honestly.
 - **Trae CN / QwenWork / Doubao** may be unavailable when account quota or model access changes.
 - **Unsigned beta build:** Windows SmartScreen may warn; verify SHA-256 first.
 - **Store address is private to the deployer:** the public repo ships only
@@ -136,6 +136,7 @@ source).
 - [Brand guide](docs/BRAND-GUIDE.md)
 - [Public scope and license](docs/PUBLIC-SCOPE.md)
 - [Release notes](docs/RELEASE-NOTES-v1.0.0-beta.1.md)
+- [Skydive vs BotCabin](https://botcabin.si/skydive-alternative/)
 
 ## Contributing
 
