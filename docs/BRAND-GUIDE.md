@@ -76,5 +76,5 @@ Turn the desktop AI apps you already use into one directed crew: route voice, we
 
 ## 7. 商标与免责声明
 
-BotCabin 是非官方社区项目。WorkBuddy / Trae / CodeBuddy / Qoder / 豆包 / 抖音等
+BotCabin 是非官方社区项目。WorkBuddy / Trae / CodeBuddy / Qoder / 豆包等
 名称与商标归其所有者；本项目不捆绑其二进制，也不代表其官方立场。
