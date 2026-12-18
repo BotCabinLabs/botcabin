@@ -42,7 +42,7 @@
 
 ### 6. 执行体适配与修复
 - 支持 WorkBuddy、CodeBuddy、Trae CN、千问办公（QwenWork）、豆包桌面、
-  抖音 CLI 与插件/OpenAI 兼容扩展点。
+  豆包桌面版与插件/OpenAI 兼容扩展点。
 - CodeBuddy：修复分步回答被当成最终回复、提问卡片采不到/答不上。
 - QwenWork：修复客户端已安装已登录却检测不到、被其他窗口挡住无法置前。
 - WorkBuddy：修复「文件不存在就问我」被误判成创建意图、欢迎语被当追问。
@@ -75,4 +75,4 @@
 ## 许可证与商标
 
 MIT。第三方组件见 `THIRD-PARTY-NOTICES.md`。本项目为非官方社区项目，
-WorkBuddy / Trae / CodeBuddy / QwenWork / 豆包 / 抖音等商标归其所有者。
+WorkBuddy / Trae / CodeBuddy / QwenWork / 豆包等商标归其所有者。
