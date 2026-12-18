@@ -430,7 +430,7 @@ const EFFORT_OPTS = {
     { v: 'high', l: '极致 1.00x' }
   ]
 }
-const NO_EFFORT = new Set(['trae', 'codebuddy', 'douyin', 'doubaox', 'qwenwork'])
+const NO_EFFORT = new Set(['trae', 'codebuddy', 'doubaox', 'qwenwork'])
 const effortOpts = computed(() => {
   if (agentCaps.value && agentCaps.value.blocked) return []
   const m = catalog.value.find(x => x.id === model.value)
