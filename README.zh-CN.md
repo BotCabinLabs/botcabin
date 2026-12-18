@@ -52,7 +52,7 @@ WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包等 AI 应用接成一个团�
 
 ## 执行体
 
-WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包桌面版、DeepSeek Harness、OpenCode、抖音 CLI；插件与 OpenAI 兼容端点为扩展选项。
+WorkBuddy、Trae CN、CodeBuddy、QwenWork、豆包桌面版、DeepSeek Harness、OpenCode；插件与 OpenAI 兼容端点为扩展选项。
 
 具体可用项以安装后控制台显示为准。BotCabin 不捆绑、不转售第三方应用；
 这些应用由用户自己安装并登录。
