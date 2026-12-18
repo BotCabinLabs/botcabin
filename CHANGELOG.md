@@ -8,7 +8,7 @@
 - 品牌 **BotCabin**（中文品牌名暂不启用），技术标识 `botcabin`；小智仅作为语音入口名。
 - 定位：Windows **本地 AI 插排**；入口与执行体都可扩展，不绑定某款硬件或 AI。
 - 当前入口：小智语音 / Web 控制台 / MCP / 定时任务；Webhook / 手机 / 热键为扩展位。
-- 当前执行体：WorkBuddy / Trae CN / CodeBuddy / 豆包桌面 + 抖音 CLI + 插件/
+- 当前执行体：WorkBuddy / Trae CN / CodeBuddy / 豆包桌面 + 插件/
   OpenAI 兼容扩展点等。
 - 控制台：首页 / 任务中心 / 执行体 / 用量 / 插件 / 设置 / 诊断 / 决策记忆。
 - 官网：`botcabin.si` 正式域名；中英文页面与 sitemap 就绪。
@@ -220,7 +220,7 @@
 ### 回归(2026-12-05)
 - verify_claims: PASS 4 + BLOCKED 1(豆包上游 710010702)
 - verify_endpoints 15/15 · verify_wiring 12/12 · verify_no_magpie 12/12
-- 真机 run_cases: 19/28(Trae 积分不足 / Qoder 发送未生效 / 抖音用例错配)
+- 真机 run_cases: 19/28(Trae 积分不足 / Qoder 发送未生效)
 
 ## [v0.9.25] - 2026-12-05
 
@@ -228,7 +228,6 @@
 - 控制台新面板构建产物; 修复 plugins_list / parse_qs / doubao_ui_checkin。
 - 签到自动化三层修复(控制台 worker + 双进程自启 + fired 防重)。
 - 全端推理档位矩阵梳理(M-10): WB 原生三档、豆包五档、Qoder 档位即强度。
-- 抖音 CLI(dy)执行体接入: 自然语言→子命令翻译(规则优先 + LLM 规划兜底)。
 
 ## [v0.9.24 及更早]
 
