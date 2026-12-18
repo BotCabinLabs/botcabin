@@ -56,7 +56,6 @@ _DRIVER_MODS = {"cdp": "cdp_driver", "cb": "codebuddy_driver",
                 "trae": "trae_driver", "qoder": "qoder_driver",
                 "doubao": "doubao_driver",
                 "cli": "cli_driver", "cli_doubao": "cli_driver",
-                "douyin_cli": "douyin_cli",
                 "openai_compat": "openai_compat_driver",
                 "opencode": "opencode_driver"}
 
@@ -266,12 +265,6 @@ def _infer_agent(text: str) -> str:
             or "\u7fe0\u6ce2" in t or "\u8e29\u96f7" in t) \
             and (reg.get("trae") or {}).get("enabled"):
         return "trae"
-    # 抖音点名(2026-12-05):「抖音」「douyin」「热搜」→ douyin 执行体
-    # (dy CLI;热榜免登录, 发布/互动需 dy init 扫码)
-    if (re.search(boundary % r"douyin|tiktok", t)
-            or "\u6296\u97f3" in t or "\u70ed\u641c" in t) \
-            and (reg.get("douyin") or {}).get("enabled"):
-        return "douyin"
     # 豆包点名(v1.1.4):「豆包」「doubao」;ASR 变体「豆宝/都包」
     if (re.search(boundary % r"doubao", t)
             or "\u8c46\u5305" in t or "\u8c46\u5b9d" in t or "\u90fd\u5305" in t) \
@@ -2115,25 +2108,6 @@ def _fork_loop_generic(send_fn, reply: str, task_text: str, timeout: float,
     return reply
 
 
-def doubao_plan(prompt: str, timeout: float = 120) -> str:
-    """LLM 规划器(2026-12-05, 供 douyin_cli 的复杂意图翻译用)。
-
-    用户指出的架构缺口: dy CLI 是确定性工具无模型, 复杂意图需要 agent 规划。
-    这里用豆包(GUI)做一次性命令规划 —— 轻模型(Lite 免费档)、低推理,
-    只输出命令 JSON。失败返回空串(调用方回退规则层)。
-    """
-    try:
-        from doubao_driver import send_and_collect, select_model
-        try:
-            select_model("豆包 2.1 Lite")
-        except Exception:
-            pass  # 保持当前档也能规划
-        return send_and_collect(prompt, timeout=timeout) or ""
-    except Exception as e:
-        _dbg("doubao_plan failed: %s" % str(e)[:100])
-        return ""
-
-
 def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                   model_override: str | None = None,
                   effort: str | None = None,
@@ -2333,18 +2307,6 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                 return {"ok": True, "speak": reply}
             except Exception as e:
                 return {"ok": False, "speak": f"执行失败:{e}"}
-        if reg.get("driver") == "douyin_cli":
-            # 抖音 CLI(2026-12-05): 命令式工具 —— 桥做"自然语言→dy 子命令"
-            # 翻译(热点/搜索/数据/下载/发布), JSON 结果转人读结论
-            import douyin_cli
-            try:
-                reply = douyin_cli.dispatch_text(
-                    text, timeout=float(reg.get("timeout", 120)))
-                _tel_ok = True
-                _tel_model = "dy"
-                return {"ok": True, "speak": reply}
-            except Exception as e:
-                return {"ok": False, "speak": f"抖音操作失败:{e}"}
         if reg.get("driver") == "cli":
             import cli_driver
             try:
