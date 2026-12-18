@@ -21,11 +21,11 @@
 
 ## 厂商名称与标识
 
-落地页使用 WorkBuddy、Trae CN、CodeBuddy、Qoder、豆包、抖音等名称和标识，
+落地页使用 WorkBuddy、Trae CN、CodeBuddy、Qoder、豆包等名称和标识，
 仅用于说明兼容/可接入的执行体。相关商标和标识归其所有者所有，不表示任何
 厂商对本项目的背书或隶属关系。
 
 ## 说明
 
-本项目不捆绑 WorkBuddy / Trae / CodeBuddy / Qoder / 豆包 / 抖音 等任何厂商的
+本项目不捆绑 WorkBuddy / Trae / CodeBuddy / Qoder / 豆包 等任何厂商的
 客户端二进制或运行时代码；相关商标归其所有者所有，本项目为非官方社区项目。
