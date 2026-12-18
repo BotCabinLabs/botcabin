@@ -11,7 +11,6 @@ export const AGENT_LABELS = {
   doubao: '豆包',
   'doubao-cli': '豆包 CLI',
   doubaox: '豆包 X',
-  douyin: '抖音',
   zcode: 'ZCode',
   'openai-compat': 'OpenAI 兼容',
   'deepseek-harness': 'DeepSeek Harness',
