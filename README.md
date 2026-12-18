@@ -60,7 +60,7 @@ their own.
 
 ## Executors
 
-WorkBuddy, Trae CN, CodeBuddy, QwenWork, Doubao Desktop, DeepSeek Harness, OpenCode and Douyin CLI; plugins and OpenAI-compatible endpoints are extension options.
+WorkBuddy, Trae CN, CodeBuddy, QwenWork, Doubao Desktop, DeepSeek Harness and OpenCode; plugins and OpenAI-compatible endpoints are extension options.
 
 The exact list available on a machine is shown in the local console after
 installation. BotCabin does not bundle or redistribute third-party apps; you
