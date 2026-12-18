@@ -350,24 +350,6 @@
       ]
     }
   },
-  "douyin": {
-    "driver": "douyin_cli",
-    "enabled": true,
-    "default": false,
-    "timeout": 120,
-    "description": "抖音 CLI(dy, pip 包 dy-cli): 命令式工具——搜索/热榜/下载/发布/直播/数据。桥做自然语言→子命令翻译(语音说'看看抖音热点'即可)。热榜/搜索免登录; 发布/点赞等需 dy init 扫码。",
-    "match": {
-      "zh": [
-        "抖音",
-        "抖一下",
-        "热搜"
-      ],
-      "en": [
-        "douyin",
-        "tiktok"
-      ]
-    }
-  },
   "openai-compat": {
     "name": "openai-compat",
     "driver": "openai_compat",
