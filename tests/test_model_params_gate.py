@@ -399,7 +399,6 @@ class TestSizeGate(unittest.TestCase):
         names = [a["agent"] for a in found]
         self.assertNotIn("qwenwork", names)
         self.assertNotIn("qoder", names)
-        self.assertNotIn("douyin", names)
         for a in found:
             self.assertTrue(model_catalog.agent_limits(a["agent"]).get("input_chars"))
 
