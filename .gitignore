@@ -10,9 +10,10 @@ data/
 # 官网源码与部署配置不进入公开仓库
 site/
 
-# ===== 构建产物(只挡根目录 dist 与 node_modules; console/dist 需随仓库) =====
+# ===== 构建产物与生成文件(不入库; console 从 src 构建) =====
 /dist/
 /build/
+console/dist/
 site/update/*.exe
 console/node_modules/
 __pycache__/
@@ -21,7 +22,7 @@ __pycache__/
 .venv/
 venv/
 
-# ===== 三方源码包(MIT, 按需单独获取; 见 docs/RELEASE-READINESS-v1.0.md) =====
+# ===== 三方源码包(MIT, 按需单独获取) =====
 vendor/
 bench/
 

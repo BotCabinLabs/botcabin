@@ -11,9 +11,7 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
   <a href="README.zh-CN.md">中文说明</a> ·
   <a href="https://botcabin.si/">Website</a> ·
   <a href="https://botcabin.si/#agents">Supported AI apps</a> ·
-  <a href="docs/PLUGBOARD.md">How it works</a> ·
-  <a href="docs/DEPLOYMENT.md">Deployment</a> ·
-  <a href="docs/DEVELOPMENT.md">Development</a> ·
+  <a href="SECURITY.md">Security</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -100,9 +98,11 @@ python scripts/configure_token.py     # local console + scheduler
 python scripts/mcp_server.py          # optional MCP entry
 ```
 
-This repository is source-only. Packaging and release tooling are private and
-not included; build/package the program yourself if you need a distributable.
-Running from source and troubleshooting: **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
+This repository is source-only and intentionally minimal: it contains the
+runtime source needed to run and build the program, without internal docs,
+tests, audit tooling, CI configs or generated build artifacts. Packaging and
+release tooling are private and not included; build/package the program
+yourself if you need a distributable.
 
 Official website: **[botcabin.si](https://botcabin.si/)** (the website source is
 not part of this open-source repository; only parts of the program are open
@@ -128,20 +128,18 @@ source).
   `store.url.example`; self-hosted pairing needs your own store endpoint.
 - **Only Windows is available today.** macOS and Linux are not available yet.
 
-## Documentation
+## Repository layout
 
-- [The plugboard model](docs/PLUGBOARD.md)
-- [Deployment and installation](docs/DEPLOYMENT.md)
-- [Development and testing](docs/DEVELOPMENT.md)
-- [Brand guide](docs/BRAND-GUIDE.md)
-- [Public scope and license](docs/PUBLIC-SCOPE.md)
-- [Release notes](docs/RELEASE-NOTES-v1.0.0-beta.1.md)
-- [Skydive vs BotCabin](https://botcabin.si/skydive-alternative/)
+- `scripts/` — core runtime (routing, queue/state, adapters, local console API)
+- `console/` — web console source (`console/src`); run `npm run build` before launching from source
+- `assets/` — minimal brand assets referenced by the runtime
+- `README.md`, `README.zh-CN.md`, `LICENSE`, `SECURITY.md`, `THIRD-PARTY-NOTICES.md` — project entry points
+
+Internal docs, tests, audit tools and generated build output are kept out of this repository.
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), and
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Security reports: [SECURITY.md](SECURITY.md).
+Focused issues and pull requests are welcome. Security reports: [SECURITY.md](SECURITY.md).
 
 ## License
 

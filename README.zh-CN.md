@@ -11,9 +11,7 @@
   <a href="README.md">English</a> ·
   <a href="https://botcabin.si/zh/">官网</a> ·
   <a href="https://botcabin.si/zh/#agents">支持的 AI 应用</a> ·
-  <a href="docs/PLUGBOARD.md">插排模型</a> ·
-  <a href="docs/DEPLOYMENT.md">部署指南</a> ·
-  <a href="docs/DEVELOPMENT.md">开发指南</a> ·
+  <a href="SECURITY.md">安全</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -87,8 +85,7 @@ python scripts/configure_token.py     # 本机控制台 + 调度
 python scripts/mcp_server.py          # 可选 MCP 入口
 ```
 
-本仓库只提供程序源码，不包含打包与发布脚本；如需分发请自行编译打包。
-源码运行与排障：**[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**。
+本仓库只提供最小化的运行源码，不包含内部文档、测试、审计工具、CI 配置或生成产物；如需分发请自行编译打包。
 
 官网：**[botcabin.si](https://botcabin.si/)**（官网源码不在本开源仓库中；我们开源的只是一部分程序）。
 
@@ -109,20 +106,18 @@ python scripts/mcp_server.py          # 可选 MCP 入口
   你自己的商店地址。
 - **当前只有 Windows 版**；macOS / Linux 暂未推出。
 
-## 文档
+## 仓库结构
 
-- [插排模型](docs/PLUGBOARD.md)
-- [部署与安装](docs/DEPLOYMENT.md)
-- [开发与测试](docs/DEVELOPMENT.md)
-- [品牌规范](docs/BRAND-GUIDE.md)
-- [公开范围与许可证](docs/PUBLIC-SCOPE.md)
-- [发布说明](docs/RELEASE-NOTES-v1.0.0-beta.1.md)
-- [Skydive 与 BotCabin 的区别](https://botcabin.si/zh/skydive-alternative/)
+- `scripts/` — 核心运行时代码（路由、队列/状态、适配器、本地控制台 API）
+- `console/` — Web 控制台源码（`console/src`）；从源码启动前先执行 `npm run build`
+- `assets/` — 运行时引用的最小品牌资源
+- `README.md`、`README.zh-CN.md`、`LICENSE`、`SECURITY.md`、`THIRD-PARTY-NOTICES.md` — 项目入口文件
+
+内部文档、测试、审计工具与生成产物不放入本仓库。
 
 ## 贡献
 
-见 [CONTRIBUTING.md](CONTRIBUTING.md)、[GOVERNANCE.md](GOVERNANCE.md)、
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。安全问题请走 [SECURITY.md](SECURITY.md)。
+欢迎提交聚焦的 Issue 与 Pull Request。安全问题请走 [SECURITY.md](SECURITY.md)。
 
 ## 许可证
 
