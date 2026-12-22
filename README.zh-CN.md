@@ -18,6 +18,16 @@
 > **当前状态：公开测试版。** 最新版本请查看 [Releases](https://github.com/haruki3rd/botcabin/releases) 或 [botcabin.si](https://botcabin.si/zh/)；还不是稳定版。
 > 本项目为非官方社区项目。
 
+## 下载
+
+**BotCabin v1.0.0-beta.2** — Windows 10/11 · 约 23 MB · 公开测试版
+
+- [下载 BotCabin-1.0.0-beta.2.exe](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.2/BotCabin-1.0.0-beta.2.exe)
+- [SHA256SUMS.txt](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.2/SHA256SUMS.txt)
+- [版本说明](https://github.com/haruki3rd/botcabin/releases/tag/v1.0.0-beta.2) · [官方网站](https://botcabin.si/zh/)
+
+当前构建未做代码签名，运行前请核对 SHA-256。官网提供主下载与自动更新；GitHub Releases 保存同一文件的镜像。
+
 ## BotCabin 是什么
 
 BotCabin 是一个**本地优先的 AI 插排**。它把电脑上已经安装并登录的
