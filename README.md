@@ -15,7 +15,7 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
   <a href="LICENSE">MIT</a>
 </p>
 
-> **Status: public beta.** See [Releases](https://github.com/haruki3rd/botcabin/releases)
+> **Status: public beta.** See [Releases](https://github.com/BotCabinLabs/botcabin/releases)
 > or [botcabin.si](https://botcabin.si/) for the latest build. Not a stable release yet.
 > BotCabin is an unofficial community project.
 
@@ -23,9 +23,9 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
 
 **BotCabin v1.0.0-beta.3** — Windows 10/11 · about 24 MB · public beta
 
-- [Download BotCabin-1.0.0-beta.3.exe](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
-- [SHA256SUMS.txt](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
-- [Release notes](https://github.com/haruki3rd/botcabin/releases/tag/v1.0.0-beta.3) · [Website](https://botcabin.si/)
+- [Download BotCabin-1.0.0-beta.3.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
+- [Release notes](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.3) · [Website](https://botcabin.si/)
 
 The build is unsigned; verify the SHA-256 before running. The website provides the primary download and automatic updates; GitHub Releases keeps a mirror of the same file.
 
@@ -120,6 +120,8 @@ not part of this open-source repository; only parts of the program are open
 source).
 
 ## Security and privacy
+
+- Contact: contact@botcabin.si · Security: security@botcabin.si
 
 - BotCabin runs locally by default; tasks, results, files and account sessions
   stay on your device.

@@ -15,16 +15,16 @@
   <a href="LICENSE">MIT</a>
 </p>
 
-> **当前状态：公开测试版。** 最新版本请查看 [Releases](https://github.com/haruki3rd/botcabin/releases) 或 [botcabin.si](https://botcabin.si/zh/)；还不是稳定版。
+> **当前状态：公开测试版。** 最新版本请查看 [Releases](https://github.com/BotCabinLabs/botcabin/releases) 或 [botcabin.si](https://botcabin.si/zh/)；还不是稳定版。
 > 本项目为非官方社区项目。
 
 ## 下载
 
 **BotCabin v1.0.0-beta.3** — Windows 10/11 · 约 24 MB · 公开测试版
 
-- [下载 BotCabin-1.0.0-beta.3.exe](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
-- [SHA256SUMS.txt](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
-- [版本说明](https://github.com/haruki3rd/botcabin/releases/tag/v1.0.0-beta.3) · [官方网站](https://botcabin.si/zh/)
+- [下载 BotCabin-1.0.0-beta.3.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
+- [版本说明](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.3) · [官方网站](https://botcabin.si/zh/)
 
 当前构建未做代码签名，运行前请核对 SHA-256。官网提供主下载与自动更新；GitHub Releases 保存同一文件的镜像。
 
@@ -100,6 +100,8 @@ python scripts/mcp_server.py          # 可选 MCP 入口
 官网：**[botcabin.si](https://botcabin.si/)**（官网源码不在本开源仓库中；我们开源的只是一部分程序）。
 
 ## 安全与隐私
+
+- 联系：contact@botcabin.si · 安全报告：security@botcabin.si
 
 - BotCabin 默认在本机运行；任务、结果、文件、账号会话留在本机。
 - 危险操作会在执行前被拒绝或要求确认。

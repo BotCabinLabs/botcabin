@@ -9,7 +9,7 @@
 **请勿在公开 Issue 中披露漏洞。**
 
 - 使用 GitHub私密的 "Report a vulnerability"(Security 标签页), 或
-- 发送邮件至维护者(见仓库主页), 主题带 `[BotCabin security]`。
+- 发送邮件至 `security@botcabin.si`（主题带 `[BotCabin security]`）；一般联系：`contact@botcabin.si`。
 
 我们会在 3 个工作日内确认收到, 7 天内给出评估与修复计划。感谢名单会随发布说明更新(可匿名)。
 
