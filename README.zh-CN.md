@@ -101,7 +101,7 @@ python scripts/mcp_server.py          # 可选 MCP 入口
 
 ## 安全与隐私
 
-- 联系：contact@botcabin.si · 安全报告：security@botcabin.si
+- 联系：hi@botcabin.si · 安全报告：security@botcabin.si
 
 - BotCabin 默认在本机运行；任务、结果、文件、账号会话留在本机。
 - 危险操作会在执行前被拒绝或要求确认。

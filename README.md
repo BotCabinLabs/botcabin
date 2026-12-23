@@ -121,7 +121,7 @@ source).
 
 ## Security and privacy
 
-- Contact: contact@botcabin.si · Security: security@botcabin.si
+- Contact: hi@botcabin.si · Security: security@botcabin.si
 
 - BotCabin runs locally by default; tasks, results, files and account sessions
   stay on your device.
