@@ -41,7 +41,7 @@ It is not another chat app, not a hosted SaaS, and not a hardware product.
 Your task content, files and accounts stay on your machine: BotCabin does not
 log in for you or upload chat content to its servers.
 
-Windows 10/11 is available today; macOS, Linux and mobile apps are on the roadmap.
+Windows 10/11 is available today; macOS, Linux, Android and iOS are on the roadmap.
 
 ## Why a plugboard
 
@@ -62,7 +62,7 @@ Windows 10/11 is available today; macOS, Linux and mobile apps are on the roadma
 | Local web console | Available |
 | MCP client (Claude Desktop, IDEs, other agents) | Available |
 | Schedules and recurring tasks | Available |
-| Webhook, mobile, hotkey | Planned |
+| Webhook, Android / iOS apps, hotkey | Planned |
 
 No voice hardware is required. The web console and MCP are full entries on
 their own.
@@ -137,7 +137,7 @@ source).
 - **Unsigned beta build:** Windows SmartScreen may warn; verify SHA-256 first.
 - **Store address is private to the deployer:** the public repo ships only
   `store.url.example`; self-hosted pairing needs your own store endpoint.
-- **Windows 10/11 is available today.** macOS, Linux and mobile apps are on the roadmap.
+- **Windows 10/11 is available today.** macOS, Linux, Android and iOS are on the roadmap.
 
 ## Repository layout
 

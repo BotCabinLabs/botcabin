@@ -37,7 +37,7 @@ OpenCode 等 AI 应用与 CLI 工具接成一个团队，用语音、网页控�
 它不是另一个聊天软件，也不是托管 SaaS 或硬件产品。任务内容、文件和账号
 都留在本机：BotCabin 不代登录，也不把聊天内容上传到自己的服务器。
 
-当前支持 Windows 10/11，macOS、Linux 与移动端在规划中。
+当前支持 Windows 10/11，macOS、Linux、Android 与 iOS 在规划中。
 
 ## 为什么是插排
 
@@ -54,7 +54,7 @@ OpenCode 等 AI 应用与 CLI 工具接成一个团队，用语音、网页控�
 | 本机 Web 控制台 | 可用 |
 | MCP 客户端（Claude Desktop、IDE、其他 Agent） | 可用 |
 | 定时任务与周期任务 | 可用 |
-| Webhook、手机、热键 | 规划中 |
+| Webhook、Android / iOS、热键 | 规划中 |
 
 没有语音硬件也能用；Web 控制台和 MCP 本身就是完整入口。
 
@@ -114,7 +114,7 @@ python scripts/mcp_server.py          # 可选 MCP 入口
 - **未签名 beta 构建**：Windows SmartScreen 可能提示，请先校验 SHA-256。
 - **商店地址是部署方私有配置**：公开仓库只带 `store.url.example`；自建配对需配置
   你自己的商店地址。
-- **Windows 10/11 现已支持**；macOS、Linux 与移动端在规划中。
+- **Windows 10/11 现已支持**；macOS、Linux、Android 与 iOS 在规划中。
 
 ## 仓库结构
 

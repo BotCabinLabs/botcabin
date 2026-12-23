@@ -12,7 +12,7 @@
 - 归档保护与界面体验优化。
 
 ### 已知限制
-- 安装包仍未签名（SmartScreen 可能提示）；Windows 10/11 现已支持，macOS、Linux 与移动端规划中。
+- 安装包仍未签名（SmartScreen 可能提示）；Windows 10/11 现已支持，macOS、Linux、Android 与 iOS 规划中。
 - 多执行体当前以复核、接力、对比为主，不提供自动循环。
 
 ## [v1.0.0-beta.2] - 2026-12-18(公开测试版)
@@ -191,7 +191,7 @@
 
 ### 入口层(骨架版 IN 插排)
 - 新增 `scripts/entry_registry.json`(入口注册表: xiaozhi/console/mcp/recurring + 预留
-  hotkey/mobile/webhook, 各自声明 kind 与安全闸策略)。
+  hotkey/Android/iOS/webhook, 各自声明 kind 与安全闸策略)。
 - **统一安全闸** `task_executor.entry_gate`: 所有投递在 `agent_router.deliver` 必经。
   此前控制台 `/api/tasks/dispatch` 与 MCP stdio **绕过安全闸** —— 同一句话语音被拒、
   控制台直执行。策略分级: 无人值守入口(语音/定时)全量危险词; 本机交互入口(控制台/MCP)
