@@ -27,10 +27,12 @@ import re
 import time
 from pathlib import Path
 import threading
+import weakref
 
 CDP_PORT = 9222
 
 import agent_fork  # noqa: E402  (FR-C11 分叉检测/自动应答)
+import result_judge  # noqa: E402  (B3-01 统一回合判定)
 
 # 分叉等待词(模块级: 忙碌预检豁免/守望者/应答闸共用)
 _FORK_WAIT_MARKS = ("等待你的回答", "你希望我怎么处理",
@@ -39,9 +41,12 @@ CDP_HOST = "127.0.0.1"  # 唯一允许的 CDP 地址(本机回环,常量)
 CDP_PATH_VERSION = "/json/version"
 CDP_PATH_LIST = "/json/list"
 CDP_ALLOWED_PATHS = (CDP_PATH_VERSION, CDP_PATH_LIST)
-# WB 可执行名:新版(独立发行)为 WorkBuddy.exe,旧版为 WorkBuddyAI.exe —— 双名兼容
-# 2026-12-13 实测: 还有带空格的 "WorkBuddy AI.exe"(进程名/镜像名要按 exe 名精确匹配)
-WB_EXE_NAMES = ("WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy AI.exe")
+# WB 可执行名:新版(独立发行)为 WorkBuddy-app.exe / WorkBuddy.exe,
+# 旧版为 WorkBuddyAI.exe; 2026-12-13 实测还有带空格的 "WorkBuddy AI.exe"。
+# 2026-12-16: 新版实际运行进程名是 WorkBuddy-app.exe, 之前只认 WorkBuddy.exe
+# 导致「运行中/窗口可见/会话」全部误判为 false。
+WB_EXE_NAMES = ("WorkBuddy-app.exe", "WorkBuddy.exe", "WorkBuddyAI.exe",
+                "WorkBuddy AI.exe")
 # 兜底候选:仅在"进程发现"与"注册表发现"都落空时使用(常见默认安装位)
 WB_EXE_CANDIDATES = [
     Path.home() / "AppData/Local/Programs/WorkBuddy" / "WorkBuddy.exe",
@@ -49,16 +54,49 @@ WB_EXE_CANDIDATES = [
 ]
 POLL_TIMEOUT = 180  # 单任务回复等待上限(秒)
 _cdp_lock = threading.Lock()  # 同一时刻只允许一个 CDP 操作
+# 停止信号: stop_wb 点停止后置位，正在等待回复的 _poll_* 线程立即退出并释放
+# desk_lock；下一次 deliver_and_collect 开始时清空（2026-12-19 实机：停止后旧
+# 线程占锁导致下一条任务一直卡 dispatching）。
+_STOP_REQUEST = threading.Event()
 _MAX_RETRY = 1  # deliver 失败重试次数(WB 偶发未响应)
 # WB 界面里的过渡/占位文案(不是任务回复):轮询时跳过,等真实内容
 TRANSIENT_MARKS = ("已完成", "准备中", "正在启动", "加载中", "思考中",
                    "请稍候", "正在输入", "运行环境")
 
 
+def _is_transient_reply(text: str) -> bool:
+    """短加载占位(text 含「已完成/思考中」等)才过滤。
+
+    2026-12-18 实机: 完整回复正文里出现“任务已完成”也被当成占位永远丢弃，
+    任务 24s 就做完却卡在 running 直到超时。只对短占位串判定。
+    """
+    s = (text or "").strip()
+    if not s:
+        return False
+    if len(s) <= 80 and any(m in s for m in TRANSIENT_MARKS):
+        return True
+    # 2026-12-18 实机: 工具执行期间 WorkBuddy 的状态头是「已处理 Ns」，
+    # 完成后的状态头是「已完成 Ns」；带「已处理 Ns」状态头，或正文仍停在
+    # 「深度思考中/正在生成」结尾，都不能当最终回复（只认明确进度特征，
+    # 避免误伤最终回答里正常提到这些词的文本）。
+    if re.search(r"(?m)^\s*已处理\s*\d+", s):
+        return True
+    if s.rstrip().endswith(("深度思考中", "正在思考", "正在生成")):
+        return True
+    return False
+
+
+LOG_FILE = Path(__file__).resolve().parent.parent / "data" / "bridge.log"
+
+
 def _dbg(msg: str) -> None:
-    """CDP 驱动调试日志:追加到 data/bridge.log(与 relay 同文件,失败静默)。"""
+    """CDP 驱动调试日志:追加到 data/bridge.log(与 relay 同文件,失败静默)。
+
+    LOG_FILE 是模块级变量: 离线测试环境(tools/interaction_bug_hunter._IsolatedEnv)
+    把它改到临时目录, 测试日志不再混进真实运行日志。
+    """
     try:
-        log = Path(__file__).resolve().parent.parent / "data" / "bridge.log"
+        log = LOG_FILE
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as f:
             f.write("[%s] [cdp] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
@@ -120,6 +158,13 @@ def _find_wb_exe() -> Path | None:
         p = _proc_image_path(name)
         if p:
             return Path(p)
+    try:
+        import agent_discovery
+        hit = agent_discovery.find_exe("workbuddy")
+        if hit:
+            return Path(hit)
+    except Exception:
+        pass
     import winreg
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for base in (r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -171,7 +216,8 @@ def _kill_wb() -> None:
     import subprocess
     for name in WB_EXE_NAMES:
         subprocess.run(["taskkill", "/IM", name, "/F"],
-                       capture_output=True, text=True, shell=False)
+                       capture_output=True, text=True, shell=False,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _find_wb_hwnd() -> int:
@@ -250,13 +296,15 @@ def _wait_page_ready(timeout: float = 20.0) -> None:
     asyncio.run(_wait())
 
 
-def ensure_wb(activate: bool = True) -> str:
-    """保证 WB 以调试口运行、页面渲染完成; activate=False 时不置前(签到用)。"""
+def ensure_wb(activate: bool = False) -> str:
+    """保证 WB 以调试口运行、页面渲染完成; 默认不抢前台(仅显式 L2 交互传 True)。"""
     import subprocess
     if cdp_alive():
         if _has_wb_window():
             if activate:
                 _bring_to_front()
+            else:
+                _bring_to_front(activate=False)
             _wait_page_ready()
             return "cdp-ready"
         # 有调试口但主窗口不在(托盘退出/被关):渲染进程随即挂起,输入与轮询都不可靠 → 重启
@@ -277,9 +325,46 @@ def ensure_wb(activate: bool = True) -> str:
         if cdp_alive():
             if activate:
                 _bring_to_front()
+            else:
+                _bring_to_front(activate=False)
             _wait_page_ready()
             return "restarted-with-cdp"
     raise RuntimeError("WorkBuddy 启动后调试端口未就绪(等待超时)")
+
+
+_FOCUS_EMULATED: "weakref.WeakSet" = weakref.WeakSet()
+
+
+async def _cdp_focus_emulation(ws, timeout: float = 5.0) -> None:
+    """免焦点让隐藏页继续渲染: 仅在 CDP 层模拟焦点/可见性, 不抢 OS 前台。
+
+    2026-12-19 实测: WB 窗口被其他窗口覆盖时 document.visibilityState=hidden,
+    虚拟消息列表/定时器被冻结 → 后台切回长会话或读新回复时 DOM 不更新、
+    follow_up 轮询空转到 900s。Emulation.setFocusEmulationEnabled(true)
+    把 visibilityState 变为 visible 且前台窗口/焦点监控完全不变。
+    该 override 随 websocket 断开失效, 所以每条连接首次调用时自动补一次。
+    """
+    try:
+        need = ws not in _FOCUS_EMULATED
+    except Exception:
+        need = True
+    if not need:
+        return
+    try:
+        _FOCUS_EMULATED.add(ws)
+    except Exception:
+        pass
+    try:
+        await ws.send(json.dumps({
+            "id": 0, "method": "Emulation.setFocusEmulationEnabled",
+            "params": {"enabled": True}}))
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+            msg = json.loads(raw)
+            if msg.get("id") == 0:
+                break
+    except Exception:
+        pass
 
 
 async def _cdp_call(ws, eid: int, method: str, params: dict | None = None,
@@ -289,6 +374,8 @@ async def _cdp_call(ws, eid: int, method: str, params: dict | None = None,
     必须有超时: 渲染进程忙/切模型面板卡住时, 无超时的 recv 会永远等下去
     (2026-12-12 实测 models 阶段卡死 20 分钟, 其它阶段全被拖住)。
     """
+    if method != "Emulation.setFocusEmulationEnabled":
+        await _cdp_focus_emulation(ws, timeout=min(5.0, timeout))
     payload = json.dumps({"id": eid, "method": method, "params": params or {}})
     await ws.send(payload)
     while True:
@@ -311,11 +398,16 @@ async def _page():
 
 
 
-def _bring_to_front():
-    """把 WB 主窗口带到前台(先还原再前置;最小化窗口直接前置会被系统拒绝)。"""
+def _bring_to_front(activate: bool = True):
+    """把 WB 主窗口带到前台（仅显式 L2 操作）；activate=False 只无激活恢复。"""
     hwnd = _find_wb_hwnd()
     if hwnd:
         if ctypes.windll.user32.GetForegroundWindow() == hwnd:
+            return
+        if not activate:
+            if ctypes.windll.user32.IsIconic(hwnd):
+                ctypes.windll.user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+                time.sleep(0.4)
             return
         ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         time.sleep(0.2)
@@ -545,7 +637,7 @@ _WORKING_JS = """
       const stop = [...document.querySelectorAll('button,[role=button]')].find(e => {
         const s = ((e.getAttribute('aria-label') || '') + ' ' + (e.title || '') + ' '
                    + (e.textContent || '')).trim();
-        return /^(停止|stop|中断|终止)$/i.test(s) && e.offsetParent !== null;
+        return /^(停止|stop|中断|终止)/i.test(s) && e.offsetParent !== null;
       });
       const loading = [...document.querySelectorAll(
         '[class*="loading"],[class*="streaming"],[class*="thinking"],[class*="running"]')]
@@ -580,19 +672,26 @@ async def _deliver_async(text: str, model_pref: str | None = None,
 
         async def ev(expr):
             r = await call("Runtime.evaluate",
-                           {"expression": expr, "returnByValue": True})
+                           {"expression": expr, "returnByValue": True, "awaitPromise": True})
             if "exceptionDetails" in r:
                 raise RuntimeError(r["exceptionDetails"]["exception"]
                                    .get("description", "")[:200])
             return r.get("result", {}).get("value")
 
-        # 0) 唤醒渲染进程:窗口前置(Win32)+ 页面前置(CDP)。后台挂起状态下输入不可靠。
-        _bring_to_front()
+        # 0) 默认不碰 OS 焦点：后台可见窗口直接走 CDP；仅页面被最小化/隐藏时
+        #    做无激活恢复，再交给 CDP 激活页面渲染。
         try:
-            await call("Page.bringToFront")
+            vis0 = await ev("document.visibilityState")
         except Exception:
-            pass
-        await asyncio.sleep(0.5)
+            vis0 = "visible"
+        if vis0 != "visible":
+            _bring_to_front(activate=False)
+            await asyncio.sleep(0.6)
+            try:
+                await call("Page.bringToFront")
+            except Exception:
+                pass
+            await asyncio.sleep(0.4)
 
         # 0.2) 忙碌感知(v3.0, 2026-11-28 三实验修正): WB 是多任务并行+
         # 同会话消息排队模型——运行中投新任务不打断(实验A: 计时继续)、
@@ -681,6 +780,27 @@ async def _deliver_async(text: str, model_pref: str | None = None,
         if not ready:
             _dbg("new-task editor not ready after 10s (proceeding anyway)")
 
+        # 0.44) 模型选择器就绪等待(2026-12-19 冷启动实测): 新任务编辑器先渲染、
+        # 模型芯片晚 1-3 秒出现; 冷启动首单若立刻 select_model 会报
+        # 「未找到模型选择器」。等 aria-label=Select model/选择模型 出现再切。
+        if model_pref:
+            sel_ready = False
+            for _ in range(12):
+                try:
+                    sel_ready = bool(await ev("""
+                      [...document.querySelectorAll('button')].some(b =>
+                        b.offsetParent !== null &&
+                        ((b.getAttribute('aria-label') || '').startsWith('Select model') ||
+                         (b.getAttribute('aria-label') || '').startsWith('选择模型')))
+                    """))
+                except Exception:
+                    sel_ready = False
+                if sel_ready:
+                    break
+                await asyncio.sleep(0.8)
+            if not sel_ready:
+                _dbg("model selector not ready after 9.6s, trying anyway")
+
         # 0.45) 同会话内切模型(必须在新建任务之后:新任务会把模型重置回默认档)。
         if model_pref:
             try:
@@ -719,17 +839,21 @@ async def _deliver_async(text: str, model_pref: str | None = None,
 
         # 0.6) 防重复投递:重试路径里消息可能已发过(对话里已有同文本气泡),
         #      此时直接复用,不再输入/点击(否则 WB 会把同一任务执行两遍)。
-        marker_json = json.dumps(text.strip()[:24])
-        already = await ev("""
-            (() => {
-              const m = __SENT__;
-              return [...document.querySelectorAll('[class*="message"], [class*="turn"]')]
-                .some(e => (e.innerText || '').includes(m)) ? 'yes' : 'no';
-            })()
-        """.replace("__SENT__", marker_json))
-        if already == "yes":
-            _dbg("dedup: 任务已在对话中,跳过投递")
-            return snapshot
+        # 2026-12-18 实机修正: follow_up 禁重试,且跟进文本常是上一轮消息的
+        # 子串(如「刚才的答案…」出现在「继续之前的任务:刚才的答案…」里),
+        # 按整页包含判断会误跳过真实跟进 → 只有首次投递才做去重。
+        if not follow_up:
+            marker_json = json.dumps(text.strip()[:24])
+            already = await ev("""
+                (() => {
+                  const m = __SENT__;
+                  return [...document.querySelectorAll('[class*="message"], [class*="turn"]')]
+                    .some(e => (e.innerText || '').includes(m)) ? 'yes' : 'no';
+                })()
+            """.replace("__SENT__", marker_json))
+            if already == "yes":
+                _dbg("dedup: 任务已在对话中,跳过投递")
+                return snapshot
 
         # 1) 聚焦可见编辑器
         pick = await ev("""
@@ -788,6 +912,33 @@ async def _deliver_async(text: str, model_pref: str | None = None,
             await call("Input.insertText", {"text": text})
         await asyncio.sleep(0.4)
 
+        # 2026-12-19 实机: WorkBuddy 旧会话切回后，用户气泡 DOM 可能把长文本
+        # 拆成多个 span/p，按「单个叶子节点包含 marker」检查会假阴性，导致
+        # 实际已发送却报“发送未生效”并反复重试。增加“插入前在编辑器、发送后
+        # 编辑器已清空”的确定性旁证，同时用首行做 marker 避开换行/空白差异。
+        marker = next((ln.strip() for ln in text.splitlines() if ln.strip()),
+                      text.strip())[:24]
+        marker_json = json.dumps(marker)
+        bubble_js = ("""
+            (() => {
+              const m = __SENT__;
+              const hit = [...document.querySelectorAll('div,span,p')]
+                .some(d => d.children.length === 0
+                       && d.textContent.includes(m)
+                       && d.closest('[class*="message"], [class*="turn"]'));
+              return hit ? 'ok' : 'none';
+            })()
+        """).replace("__SENT__", marker_json)
+        editor_js = ("""
+            (() => {
+              const m = __SENT__;
+              return [...document.querySelectorAll('div[contenteditable="true"]')]
+                .filter(e => e.offsetParent !== null)
+                .some(e => (e.innerText || '').includes(m));
+            })()
+        """).replace("__SENT__", marker_json)
+        in_editor = bool(await ev(editor_js))
+
         # 3) 点「发送」按钮
         pt = await ev("""
             (() => {
@@ -810,20 +961,19 @@ async def _deliver_async(text: str, model_pref: str | None = None,
                    {"type": "mouseReleased", "x": p["x"], "y": p["y"],
                     "button": "left", "clickCount": 1})
 
-        # 4) 发送生效自检:1.5 秒后页面上必须出现含任务文本的消息气泡。
+        # 4) 发送生效自检:1.5 秒后页面上必须出现含任务文本的消息气泡，
+        #    或发送前确实在编辑器里的文本已被清空（发送成功旁证）。
         #    (受限账号/按钮禁用/焦点丢失/悬浮提示遮挡时点击无效果,早失败好过让用户干等超时)
         await asyncio.sleep(1.5)
-        marker_json = json.dumps(text.strip()[:24])
-        sent = await ev("""
-            (() => {
-              const m = __SENT__;
-              const hit = [...document.querySelectorAll('div,span,p')]
-                .some(d => d.children.length === 0
-                       && d.textContent.includes(m)
-                       && d.closest('[class*="message"], [class*="turn"]'));
-              return hit ? 'ok' : 'none';
-            })()
-        """.replace("__SENT__", marker_json))
+
+        async def check_sent():
+            if await ev(bubble_js) == "ok":
+                return "ok"
+            if in_editor and not await ev(editor_js):
+                return "ok"
+            return "none"
+
+        sent = await check_sent()
         if sent != "ok":
             _dbg("send check failed at stage-1, escalating")
             # 4.5) 三级递进重发(前一级自检失败才走下一级,不会重复发送):
@@ -838,16 +988,7 @@ async def _deliver_async(text: str, model_pref: str | None = None,
                        {"type": "keyUp", "key": "Enter", "code": "Enter",
                         "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
             await asyncio.sleep(1.5)
-            sent = await ev("""
-                (() => {
-                  const m = __SENT__;
-                  const hit = [...document.querySelectorAll('div,span,p')]
-                    .some(d => d.children.length === 0
-                           && d.textContent.includes(m)
-                           && d.closest('[class*="message"], [class*="turn"]'));
-                  return hit ? 'ok' : 'none';
-                })()
-            """.replace("__SENT__", marker_json))
+            sent = await check_sent()
         if sent != "ok":
             pt2 = await ev("""
                 (() => {
@@ -869,16 +1010,7 @@ async def _deliver_async(text: str, model_pref: str | None = None,
                            {"type": "mouseReleased", "x": p2["x"], "y": p2["y"],
                             "button": "left", "clickCount": 1})
             await asyncio.sleep(1.5)
-            sent = await ev("""
-                (() => {
-                  const m = __SENT__;
-                  const hit = [...document.querySelectorAll('div,span,p')]
-                    .some(d => d.children.length === 0
-                           && d.textContent.includes(m)
-                           && d.closest('[class*="message"], [class*="turn"]'));
-                  return hit ? 'ok' : 'none';
-                })()
-            """.replace("__SENT__", marker_json))
+            sent = await check_sent()
         if sent != "ok":
             js_click = await ev("""
                 (() => {
@@ -892,19 +1024,28 @@ async def _deliver_async(text: str, model_pref: str | None = None,
                 })()
             """)
             await asyncio.sleep(1.5)
-            sent = await ev("""
-                (() => {
-                  const m = __SENT__;
-                  const hit = [...document.querySelectorAll('div,span,p')]
-                    .some(d => d.children.length === 0
-                           && d.textContent.includes(m)
-                           && d.closest('[class*="message"], [class*="turn"]'));
-                  return hit ? 'ok' : 'none';
-                })()
-            """.replace("__SENT__", marker_json))
+            sent = await check_sent()
         if sent != "ok":
             raise RuntimeError("发送未生效(回车/坐标点击/按钮点击三级均无效,账号受限或界面拦截)")
         return snapshot
+
+
+def _wb_turn_snapshot(val: str, working: bool, *, waiting: bool = False,
+                      error: str = "", aborted: bool = False) -> dict:
+    """WorkBuddy 观测 -> TurnJudge 快照（B3-01 T3）。
+
+    候选正文可能是任意正常答案，调用方关闭候选失败标记检查；错误/等待只由
+    结构化字段进入判定，避免把答案里的 "insufficient" 等词误判为失败。
+    """
+    return {
+        "streaming": bool(working),
+        "waiting": bool(waiting),
+        "error": str(error or ""),
+        "final": "",
+        "candidate_text": str(val or ""),
+        "aborted": bool(aborted),
+        "timed_out": False,
+    }
 
 
 async def _poll_reply_async(sent_marker: str, timeout: float,
@@ -919,19 +1060,45 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
         expr = _reply_query(marker_json, json.dumps(snapshot or []))
         prev = ""   # 上一次候选(稳定性判定:连续两次一致才采纳)
         stable_since = 0.0  # 候选文本连续一致的起点
-        wake = 0
+        card_prev, card_since = "", 0.0
+        judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=1,
+                                       check_candidate_markers=False)
         while time.time() < deadline:
-            wake += 1
-            if wake % 6 == 1:  # 约每 30 秒唤醒一次渲染进程(后台窗口会被冻结)
-                try:
-                    await _cdp_call(ws, eid, "Page.bringToFront")
-                    eid += 1
-                except Exception:
-                    pass
+            if _STOP_REQUEST.is_set():
+                jr = judge.observe(_wb_turn_snapshot(prev, False, aborted=True))
+                if jr.get("status") == "stopped":
+                    raise RuntimeError("用户已停止当前回合")
+            # 2026-12-20 免焦点复查: 旧实现每 6 轮(~30s)调用 Page.bringToFront
+            # 以“唤醒渲染”; 但新任务路径同样由 _cdp_call 自动开启 focus emulation,
+            # 后台页面可见性已由 CDP 维持, 该调用只会在任务运行期间抢/激活窗口。
             eid += 1
             r = await _cdp_call(ws, eid, "Runtime.evaluate", {
                 "expression": expr, "returnByValue": True})
             val = (r.get("result") or {}).get("value") or ""
+
+            # 2026-12-18 实机: WorkBuddy 的 AskUserQuestion 选项卡是浮层,
+            # 不会作为 markdown 回复出现；旧实现一直等到 900s 超时。
+            # 稳定看到选项卡就把它作为本轮回复交给上层 fork 策略处置。
+            card = ""
+            try:
+                eid += 1
+                rc = await _cdp_call(ws, eid, "Runtime.evaluate", {
+                    "expression": _FLOATING_CARD_JS, "returnByValue": True})
+                card = str((rc.get("result") or {}).get("value") or "").strip()
+            except Exception:
+                card = ""
+            if card and agent_fork.detect(card).get("state") in (
+                    "asking_choice", "asking_confirmation",
+                    "asking_clarification"):
+                if card == card_prev and time.time() - card_since >= 2:
+                    jr = judge.observe(_wb_turn_snapshot("", False, waiting=True))
+                    if jr.get("status") == "waiting_user":
+                        _dbg("poll: floating card detected (%d chars)" % len(card))
+                        return card
+                if card != card_prev:
+                    card_prev, card_since = card, time.time()
+            else:
+                card_prev = ""
 
             # 工作中检测(v1.1.2):代理还在跑(停止按钮/加载指示在)时,
             # 即使文本两次一致也只是中途叙述停顿,不算结论 —— 继续等。
@@ -947,8 +1114,28 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
 
             # 快照外的候选(即本任务新回复):文本需连续稳定(默认 2 次),
             # 且代理不在工作中,才采纳;否则继续等真结论。
-            if (val and not any(m in val for m in TRANSIENT_MARKS)):
+            candidate_ok = bool(val and not _is_transient_reply(val))
+            jr = judge.observe(_wb_turn_snapshot(
+                val if candidate_ok else "", working))
+            if candidate_ok:
                 if val == prev and not working:
+                    # 2026-12-18 实机: 复杂 skill 任务完成标志与最终文案/文件落盘
+                    # 有 2-3 秒错位（done 时回复还停在“将 HTML 转换为 DOCX”，
+                    # 3 秒后才补上 DOCX-DONE 并落盘）；完成后再宽限读一次。
+                    if jr.get("status") != "done":
+                        await asyncio.sleep(5)
+                        continue
+                    await asyncio.sleep(3.5)
+                    eid += 1
+                    try:
+                        r3 = await _cdp_call(ws, eid, "Runtime.evaluate", {
+                            "expression": expr, "returnByValue": True})
+                        val2 = (r3.get("result") or {}).get("value") or ""
+                        if val2 and not _is_transient_reply(val2) \
+                                and len(val2) >= len(val):
+                            val = val2
+                    except Exception:
+                        pass
                     return val
                 if val == prev:
                     if not stable_since:
@@ -968,16 +1155,28 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
             # 此前把空值当重置,稳定性永远清零,后台窗口的回复永远采不到)
             # → 保持 prev 与 stable计时,等下次唤醒(约 30s 一次 bringToFront)再读。
             await asyncio.sleep(5)
-        # 超时兜底:回复区有新鲜内容(≠发送前基线,排除旧回复的陈旧内容)才返回。
+        # 超时兜底:有新鲜部分正文则进入 uncertain（由任务层确认），不再当普通成功回复。
+        jr = result_judge.timeout_result(prev)
+        if jr.get("status") == "uncertain" and jr.get("text"):
+            raise result_judge.PartialTimeout(
+                "WorkBuddy 在 %ss 内未完成，仅采集到部分正文" % int(timeout),
+                partial_text=jr["text"],
+                error_code=jr.get("error_code") or "TIMEOUT",
+                uncertain=True)
+        fresh_val = ""
         try:
             async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws2:
                 r = await _cdp_call(ws2, 1, "Runtime.evaluate", {
                     "expression": expr, "returnByValue": True})
                 val = (r.get("result") or {}).get("value") or ""
-                if (val and not any(m in val for m in TRANSIENT_MARKS)):
-                    return val
+                if val and not _is_transient_reply(val):
+                    fresh_val = val
         except Exception:
             pass
+        if fresh_val:
+            raise result_judge.PartialTimeout(
+                "WorkBuddy 在 %ss 内未完成，仅采集到部分正文" % int(timeout),
+                partial_text=fresh_val, error_code="TIMEOUT", uncertain=True)
     return ""
 
 
@@ -1056,7 +1255,7 @@ async def _select_model_async(name_prefix: str) -> str:
 
         async def ev(expr):
             r = await call("Runtime.evaluate",
-                           {"expression": expr, "returnByValue": True})
+                           {"expression": expr, "returnByValue": True, "awaitPromise": True})
             if "exceptionDetails" in r:
                 raise RuntimeError(r["exceptionDetails"]["exception"]
                                    .get("description", "")[:200])
@@ -1076,19 +1275,24 @@ async def _select_model_async(name_prefix: str) -> str:
                        {"type": typ, "key": "Escape", "code": "Escape",
                         "windowsVirtualKeyCode": 27})
         await asyncio.sleep(0.5)
-        # 展开选择器
-        rect = await ev("""
-            (() => {
-              const b = [...document.querySelectorAll('button')]
-                .find(x => ((x.getAttribute('aria-label') || '').startsWith('Select model')
-                         || (x.getAttribute('aria-label') || '').startsWith('选择模型'))
-                         && x.offsetParent !== null);
-              if (!b) return null;
-              const r = b.getBoundingClientRect();
-              return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2,
-                                      cur: b.getAttribute('aria-label') });
-            })()
-        """)
+        # 展开选择器（冷启动/新会话刚渲染时芯片可能晚 1-3s 出现，等待至多 15s）
+        rect = None
+        for _ in range(15):
+            rect = await ev("""
+                (() => {
+                  const b = [...document.querySelectorAll('button')]
+                    .find(x => ((x.getAttribute('aria-label') || '').startsWith('Select model')
+                             || (x.getAttribute('aria-label') || '').startsWith('选择模型'))
+                             && x.offsetParent !== null);
+                  if (!b) return null;
+                  const r = b.getBoundingClientRect();
+                  return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2,
+                                          cur: b.getAttribute('aria-label') });
+                })()
+            """)
+            if rect:
+                break
+            await asyncio.sleep(1.0)
         if not rect:
             raise RuntimeError("未找到模型选择器")
         p = json.loads(rect)
@@ -1373,8 +1577,27 @@ async def _wb_panel_open(call, ev, chip_name: str = "") -> dict:
         raise RuntimeError("未找到模型选择器芯片")
     if json.loads(await ev(_WB_PANEL_OPEN_JS) or "0"):
         return chip
+    dom_click = """
+        (() => {
+          const b = [...document.querySelectorAll('button')]
+            .find(x => ((x.getAttribute('aria-label') || '').startsWith('Select model')
+                     || (x.getAttribute('aria-label') || '').startsWith('选择模型'))
+                     && x.offsetParent !== null);
+          if (!b) return 'none';
+          b.click();
+          return 'ok';
+        })()
+    """
     for attempt in range(3):
-        await _wb_click(call, chip["x"], chip["y"])
+        # 已经打开就别再点（避免第二次点击把刚开的面板又关掉）
+        if json.loads(await ev(_WB_PANEL_OPEN_JS) or "0"):
+            return chip
+        # 后台/被遮挡时 CDP 鼠标可能被节流或点不开；先 DOM click（实测稳定），
+        # 再回退 CDP 可信鼠标（2026-12-22 B3-04 实机）。
+        if attempt in (0, 1):
+            await ev(dom_click)
+        else:
+            await _wb_click(call, chip["x"], chip["y"])
         for _ in range(20):
             await asyncio.sleep(0.4)
             if json.loads(await ev(_WB_PANEL_OPEN_JS) or "0"):
@@ -1589,7 +1812,61 @@ def select_thinking_level(level: str, model: str | None = None) -> dict:
 # 两修: ① 收集/基线/忙碌检查统一用**聊天列尾部**(编辑器+最后 markdown 的公共
 # 祖先,天然剔除侧栏); ② follow_up 前按标题定向激活会话+内容验证,失败如实拒发。
 _CHAT_TAIL_JS = """
-    (() => {
+    (async () => {
+      // 2026-12-19 实机修复: WorkBuddy 用虚拟消息列表
+      // div.cr-message-list.cr-message-list--virtual-anchored。旧实现从
+      // markdown 节点向上找可滚动祖先经常找不到(消息框被 portal/虚拟层包住),
+      // 只读到当前已渲染的旧窗口 → 切回长会话/发送新消息后 tail 永不变化,
+      // follow_up 轮询一直等到 900s 超时(实际消息与回复都在页面底部)。
+      // 滚动后必须等虚拟列表挂载最新行再读, 否则同步 innerText 仍是旧窗口。
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const vis = e => e && e.offsetParent !== null;
+      const isScrollable = e => {
+        const cs = getComputedStyle(e);
+        if (!(cs.overflowY === 'auto' || cs.overflowY === 'scroll')) return false;
+        const r = e.getBoundingClientRect();
+        return r.height > 100 && r.width > 200 && e.scrollHeight > e.clientHeight + 5;
+      };
+      const byArea = (a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return rb.width * rb.height - ra.width * ra.height;
+      };
+      const pick = () => {
+        // 必须同时是 overflow auto/scroll 且真的可滚动; 仅按 class 会选中
+        // cr-message-list__content(overflow visible / 高度 2639) —— scrollTop
+        // 无效, 虚拟列表窗口不动, tail 永远读旧内容(S1 turn4 根因)。
+        let sc = [...document.querySelectorAll(
+            '[class*="message-list"], [class*="messageList"]')]
+          .filter(vis)
+          .filter(isScrollable)
+          .sort(byArea)[0] || null;
+        if (sc) return sc;
+        sc = [...document.querySelectorAll('div')]
+          .filter(vis)
+          .filter(isScrollable)
+          .sort(byArea)[0] || null;
+        if (sc) return sc;
+        // 空会话/极短会话尚无可滚动溢出: 取 overflow 为 auto/scroll 的消息列表
+        return [...document.querySelectorAll(
+            '[class*="message-list"], [class*="messageList"]')]
+          .filter(vis)
+          .filter(e => {
+            const cs = getComputedStyle(e);
+            return cs.overflowY === 'auto' || cs.overflowY === 'scroll';
+          })
+          .sort(byArea)[0] || null;
+      };
+      const sc = pick();
+      if (sc) {
+        // 分多次滚动+派发 scroll 事件: 后台/覆盖窗口刚恢复可见时虚拟列表
+        // 的挂载可能慢一拍, 且 scrollTop 已是底部时重设不触发 scroll。
+        for (let i = 0; i < 3; i++) {
+          try { sc.scrollTop = sc.scrollHeight; } catch (e) {}
+          try { sc.dispatchEvent(new Event('scroll')); } catch (e) {}
+          await sleep(450);
+        }
+        return String(sc.innerText || '').slice(-1500);
+      }
       const eds = [...document.querySelectorAll('div[contenteditable="true"]')]
         .filter(e => e.offsetParent !== null);
       const ed = eds.sort((a, b) =>
@@ -1605,20 +1882,7 @@ _CHAT_TAIL_JS = """
         }
         col = a || null;
       }
-      if (!col) {
-        // 分叉视图实测(T18 2026-11-28): WB 分叉卡片把输入编辑器整个换掉
-        // (eds=0)——锚点改用聊天滚动容器(overflow auto/scroll 且有溢出)
-        if (mds.length) {
-          let a = mds[mds.length - 1], guard = 0;
-          while (a && guard++ < 25) {
-            const cs = getComputedStyle(a);
-            if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll')
-                && a.scrollHeight > a.clientHeight + 50) { col = a; break; }
-            a = a.parentElement;
-          }
-          col = col || mds[mds.length - 1];
-        }
-      }
+      if (!col) col = mds[mds.length - 1] || ed || null;
       return ((col && col.innerText) || '').slice(-1500);
     })()
 """
@@ -1669,20 +1933,27 @@ _FLOATING_CARD_JS = """
 """
 
 
-def _session_js_for(title_json: str) -> str:
-    """按标题找侧栏会话项,返回其中心坐标(供 CDP 真鼠标点击——JS .click()
-    实测无效,T05 定向探针 2026-11-28)。找不到返回 null。"""
+def _session_js_for(title_json: str, conv_id_json: str = "null") -> str:
+    """定位侧栏会话项,返回其中心坐标(供 CDP 真鼠标点击——JS .click()
+    实测无效,T05 定向探针 2026-11-28)。找不到返回 null。
+
+    优先按稳定会话 id 精确匹配; 没给 id 再按标题(首个匹配 = 最新的一条)。
+    """
     return """
     (() => {
-      const T = %s;
-      const it = [...document.querySelectorAll('.conversation-item')]
-        .filter(e => e.offsetParent !== null)
-        .find(e => ((e.innerText || '').split('\\n')[0] || '').trim() === T);
+      const ID = %s, T = %s;
+      const items = [...document.querySelectorAll('.conversation-item')]
+        .filter(e => e.offsetParent !== null);
+      const byId = ID && items.find(
+          e => e.getAttribute('data-conversation-id') === ID);
+      const it = byId || (T && items.find(
+          e => ((e.innerText || '').split('\\n')[0] || '').trim() === T));
       if (!it) return null;
       const r = it.getBoundingClientRect();
-      return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
+      return JSON.stringify({ x: r.x + r.width / 2, y: r.y + r.height / 2,
+                              by: byId ? 'id' : 'title' });
     })()
-    """ % title_json
+    """ % (conv_id_json, title_json)
 
 
 def last_session_title() -> str:
@@ -1690,6 +1961,11 @@ def last_session_title() -> str:
 
 
 _LAST_ACTIVE_TITLE = ""
+_TITLE_BEFORE_NEW_CHAT = ""
+# 2026-12-20 实机(WorkBuddy 5.13.2): 侧栏会话项带稳定的 data-conversation-id。
+# 标题会被自动改名、不同任务还可能重名, 会话句柄以 id 为准; 标题只作展示与兜底。
+_LAST_SESSION_ID = ""
+_IDS_BEFORE_NEW_CHAT: set = set()
 
 # v2.6 (2026-12-01): 新建会话能力 —— 任务隔离用。
 # 事故防线(用户指正): 新任务/测试不得接在当前活动会话上(可能是用户
@@ -1732,7 +2008,8 @@ def new_chat() -> bool:
                 eid += 1
                 return await _cdp_call(ws, eid, method, params)
 
-            await call("Page.bringToFront")
+            # 2026-12-20 免焦点复查: 不再无条件 Page.bringToFront。_cdp_call 首次
+            # 调用已开启 focus emulation(CDP 层可见), 点击仍可命中, 不激活 OS 窗口。
             raw = await call("Runtime.evaluate",
                              {"expression": _NEW_CHAT_JS,
                               "returnByValue": True})
@@ -1748,7 +2025,14 @@ def new_chat() -> bool:
                             "button": "left", "clickCount": 1})
             return True
 
-    global _LAST_ACTIVE_TITLE
+    global _LAST_ACTIVE_TITLE, _TITLE_BEFORE_NEW_CHAT, _IDS_BEFORE_NEW_CHAT
+    # 新建会话前的侧栏快照: 稍后按 id 差集认出"这次新建的那个会话"(读失败 = 无快照)
+    _IDS_BEFORE_NEW_CHAT = set()
+    try:
+        _IDS_BEFORE_NEW_CHAT = {
+            i for i, _t in (asyncio.run(_conv_list_async()) or []) if i}
+    except Exception:
+        _IDS_BEFORE_NEW_CHAT = set()
     try:
         ok = bool(asyncio.run(_go()))
         if not ok:
@@ -1766,6 +2050,15 @@ def new_chat() -> bool:
             time.sleep(1.5)
             if not asyncio.run(_home_view_async()):
                 return False
+        # 新建前侧栏最上面那个会话的标题(读得到就用实况, 读不到退回上次记的句柄):
+        # 之后"最新卡片"只要还等于它, 就说明新会话卡尚未进侧栏。
+        _TITLE_BEFORE_NEW_CHAT = _LAST_ACTIVE_TITLE
+        try:
+            _now = str(asyncio.run(_latest_session_title_async()) or "")
+            if _now:
+                _TITLE_BEFORE_NEW_CHAT = _now
+        except Exception:
+            pass
         _LAST_ACTIVE_TITLE = ""   # 新会话无标题, 柄重建由 capture 完成
         return True
     except Exception:
@@ -1817,15 +2110,85 @@ def activity_state() -> dict:
                 "is_bridge_session": False, "error": str(e)[:80]}
 
 
-def capture_session_title() -> str:
-    """读取当前活动会话标题(deliver 成功后由 deliver_and_collect 调用)。"""
-    global _LAST_ACTIVE_TITLE
+# 侧栏会话项清单: 每个可见项的 (data-conversation-id, 首行标题), 新 → 旧。
+_CONV_LIST_JS = """
+    (() => JSON.stringify([...document.querySelectorAll('.conversation-item')]
+      .filter(e => e.offsetParent !== null)
+      .map(e => [e.getAttribute('data-conversation-id') || '',
+                 ((e.innerText || '').split('\\n')[0] || '').trim()])))()
+"""
+
+
+async def _conv_list_async() -> list:
+    """可见侧栏会话项 [[id, title], ...]; 读失败返回 [](调用方按"无快照"处理)。"""
+    import websockets
     try:
-        t = asyncio.run(_capture_title_async())
-        _LAST_ACTIVE_TITLE = t or ""
+        url = await _page()
+        async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
+            r = await _cdp_call(ws, 1, "Runtime.evaluate",
+                                {"expression": _CONV_LIST_JS,
+                                 "returnByValue": True})
+            out = json.loads(r.get("result", {}).get("value") or "[]")
+            return out if isinstance(out, list) else []
     except Exception:
-        pass
-    return _LAST_ACTIVE_TITLE
+        return []
+
+
+def last_session_id() -> str:
+    return _LAST_SESSION_ID
+
+
+def _remember_handle(conv_id: str, title: str) -> None:
+    global _LAST_ACTIVE_TITLE, _LAST_SESSION_ID
+    _LAST_SESSION_ID = conv_id or ""
+    _LAST_ACTIVE_TITLE = title or ""
+
+
+def capture_session_title(timeout: float = 12.0) -> str:
+    """首轮回复后记会话句柄(返回会话标题; 认不出返回 ""), 供跟进定向。
+
+    2026-12-20 实机(S1 附件任务): 新会话卡片迟迟没进侧栏, 标题判据超时后把
+    「上一个会话的标题」当句柄写回任务; 之后切回原任务打开的是别的会话, 防串扰
+    闸门拒发, 4 次重试全空 → 任务终态失败。现在:
+      · 句柄以"新建会话前后的侧栏 id 差集"为准 —— 恰好 1 个新 id 即认定(稳定,
+        不受自动改名/重名影响); 多于 1 个不猜;
+      · 没有前置快照时才退回标题判据, 且标题必须确实不再是新建前的那个会话;
+      · 认不出来就不记(返回 ""), 绝不把已知是旧会话的标题写回任务。
+    只读侧栏, 不点击。
+    """
+    global _LAST_ACTIVE_TITLE, _LAST_SESSION_ID
+    deadline = time.time() + max(1.0, float(timeout))
+    saw_page = False     # 页面读得到(哪怕侧栏为空/标题为空); 完全读不到就不干等
+    while True:
+        items = asyncio.run(_conv_list_async()) or []
+        ids = {i for i, _t in items if i}
+        new = ids - _IDS_BEFORE_NEW_CHAT
+        if _IDS_BEFORE_NEW_CHAT and len(new) == 1:
+            cid = next(iter(new))
+            _remember_handle(
+                cid, next((t for i, t in items if i == cid), ""))
+            return _LAST_ACTIVE_TITLE
+        if not _IDS_BEFORE_NEW_CHAT:
+            try:
+                last = str(asyncio.run(_capture_title_async()) or "")
+                saw_page = True
+            except Exception:
+                last = ""
+            if not (last and last != _TITLE_BEFORE_NEW_CHAT):
+                try:
+                    last = str(asyncio.run(_latest_session_title_async()) or "")
+                    saw_page = True
+                except Exception:
+                    last = ""
+            if last and last != _TITLE_BEFORE_NEW_CHAT:
+                same = [i for i, t in items if t == last and i]
+                _remember_handle(same[0] if len(same) == 1 else "", last)
+                return last
+        if time.time() >= deadline or not (items or saw_page):
+            break
+        time.sleep(0.5)
+    _remember_handle("", "")
+    return ""
 
 
 # 新任务首页视图判定(2026-12-13 实测 WB 5.12.3): 侧栏会话项在首页和会话视图下
@@ -1873,7 +2236,7 @@ async def _chat_tail_async() -> str:
     url = await _page()
     async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
         r = await _cdp_call(ws, 1, "Runtime.evaluate",
-                            {"expression": _CHAT_TAIL_JS, "returnByValue": True})
+                            {"expression": _CHAT_TAIL_JS, "returnByValue": True, "awaitPromise": True})
         return str(r.get("result", {}).get("value") or "")
 
 
@@ -1901,22 +2264,23 @@ async def _latest_session_title_async() -> str:
         return str(r.get("result", {}).get("value") or "")
 
 
-def open_session_by_title(title: str) -> bool:
-    """定向激活指定标题的会话(CDP 真鼠标点击侧栏项)。"""
+def open_session_by_title(title: str, conv_id: str = "") -> bool:
+    """定向激活指定会话(优先按稳定会话 id, 其次按标题; CDP 真鼠标点击侧栏项)。"""
     try:
-        return asyncio.run(_open_session_async(title))
+        return asyncio.run(_open_session_async(title, conv_id))
     except Exception as e:
         _dbg("open_session_by_title error: %s" % str(e)[:120])
         return False
 
 
-async def _open_session_async(title: str) -> bool:
+async def _open_session_async(title: str, conv_id: str = "") -> bool:
     import websockets
-    title_json = json.dumps(title)
+    title_json = json.dumps(title or "")
+    conv_json = json.dumps(conv_id) if conv_id else "null"
     url = await _page()
     async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
         r = await _cdp_call(ws, 1, "Runtime.evaluate",
-                            {"expression": _session_js_for(title_json),
+                            {"expression": _session_js_for(title_json, conv_json),
                              "returnByValue": True})
         pt = r.get("result", {}).get("value")
         if not pt:
@@ -1930,39 +2294,192 @@ async def _open_session_async(title: str) -> bool:
                          "button": "left", "clickCount": 1})
         await asyncio.sleep(1.5)
         r2 = await _cdp_call(ws, 4, "Runtime.evaluate",
-                             {"expression": _CHAT_TAIL_JS, "returnByValue": True})
+                             {"expression": _CHAT_TAIL_JS, "returnByValue": True, "awaitPromise": True})
         tail = str(r2.get("result", {}).get("value") or "")
         _dbg("open_session[%s] tail %d chars" % (title[:16], len(tail)))
         return bool(tail)
 
 
-def _ensure_session(title: str, marker: str) -> None:
+async def _ensure_session_async(title: str, marker: str,
+                                conv_id: str = "") -> None:
+    """单连接完成：确认/切换目标会话 + 等标记出现在虚拟列表尾部。
+
+    2026-12-19 实机: 旧实现每次 _chat_tail_async 重开 websocket; 页面被遮挡时
+    focus 模拟随连接断开立即失效, 虚拟列表来不及渲染底部就被隐藏 → 8s 轮询
+    一直读到旧窗口并误报 SESSION_MISMATCH。保持一个连接可见并在其上轮询,
+    首次打开旧会话也能在数秒内看到原任务标记。
+
+    2026-12-20: 优先按稳定会话 id 定位(标题会被自动改名/可能重名); 侧栏里按 id
+    找不到再退回标题。验证以内容为准, 这一点不变。
+    """
+    import websockets
+    url = await _page()
+    async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
+        eid = [0]
+
+        async def call(method, params=None):
+            eid[0] += 1
+            return await _cdp_call(ws, eid[0], method, params)
+
+        async def ev(expr):
+            r = await call("Runtime.evaluate",
+                           {"expression": expr, "returnByValue": True,
+                            "awaitPromise": True})
+            return r.get("result", {}).get("value")
+
+        tail = str(await ev(_CHAT_TAIL_JS) or "")
+        if marker and marker in tail:
+            _dbg("ensure_session: already in target session (content match)")
+            return
+        if not conv_id and not title:
+            raise RuntimeError("跟进目标会话未记录(标题为空),拒绝盲发")
+        raw = None
+        if conv_id:
+            raw = await ev(_session_js_for(json.dumps(title or ""),
+                                           json.dumps(conv_id)))
+        if not raw and title:
+            raw = await ev(_session_js_for(json.dumps(title)))
+        if not raw:
+            raise RuntimeError("侧栏未找到会话「%s」,拒绝盲发"
+                               % (title or conv_id)[:20])
+        p = json.loads(raw)
+        by_id = bool(conv_id) and p.get("by") == "id"
+        for typ in ("mousePressed", "mouseReleased"):
+            await call("Input.dispatchMouseEvent",
+                       {"type": typ, "x": p["x"], "y": p["y"],
+                        "button": "left", "clickCount": 1})
+        _dbg("open_session[%s] clicked" % (title or conv_id)[:16])
+        deadline = time.time() + 12.0
+        while True:
+            await asyncio.sleep(0.5)
+            tail = str(await ev(_CHAT_TAIL_JS) or "")
+            if not marker or marker in tail:
+                break
+            if time.time() >= deadline:
+                _dbg("open_session[%s] tail %d chars"
+                     % ((title or conv_id)[:16], len(tail)))
+                raise RuntimeError("会话「%s」已打开但不含原任务内容,拒绝盲发"
+                                   % (title or conv_id)[:20])
+        _dbg("ensure_session: switched to session「%s」"
+             % (title or conv_id)[:20])
+        if by_id:
+            _remember_handle(conv_id, title or "")
+        elif title:
+            # 按 id 没找到、靠标题切回成功: 标题唯一对应某个会话项时把稳定 id 记下
+            try:
+                items = json.loads(await ev(_CONV_LIST_JS) or "[]") or []
+                same = [i for i, t in items if t == title and i]
+                _remember_handle(same[0] if len(same) == 1 else "", title)
+            except Exception:
+                _remember_handle("", title)
+
+
+def _ensure_session(title: str, marker: str, conv_id: str = "") -> None:
     """follow_up 前确保处于目标任务会话;失败抛错(绝不盲发)。
 
-    验证以内容为准(会话列尾部含原任务标记);标题点击只是定向手段。
+    验证以内容为准(会话列尾部含原任务标记);会话 id/标题点击只是定向手段。
     """
-    tail = asyncio.run(_chat_tail_async())
-    if marker and marker in tail:
-        _dbg("ensure_session: already in target session (content match)")
-        return
-    if not title:
-        raise RuntimeError("跟进目标会话未记录(标题为空),拒绝盲发")
-    if not open_session_by_title(title):
-        raise RuntimeError("侧栏未找到会话「%s」,拒绝盲发" % title[:20])
-    tail = asyncio.run(_chat_tail_async())
-    if marker and marker not in tail:
-        raise RuntimeError("会话「%s」已打开但不含原任务内容,拒绝盲发"
-                           % title[:20])
-    _dbg("ensure_session: switched to session「%s」" % title[:20])
+    asyncio.run(_ensure_session_async(title, marker, conv_id))
 
 
-async def _poll_tail_async(baseline: str, timeout: float) -> str:
+_FOLLOWUP_NOISE_RE = re.compile(
+    r"^(?:\d{1,2}:\d{2}|WorkBuddy|已完成(?:\s*\d+(?:\.\d+)?\s*(?:s|秒))?|"
+    r"已消耗|默认权限|已停止|正在处理|运行中|"
+    r"涉及路径\s*[:：].*|内容由 AI 生成.*)$")
+
+
+def _clean_follow_up_reply(segment: str, sent_text: str = "") -> str:
+    """从跟进轮次的 UI 尾部增量里取助手正文。
+
+    实机样本(2026-12-18): follow_up 后聊天列 tail = 用户新消息 + 时间/WorkBuddy/
+    已完成N秒 + 助手回答 + “已消耗/模型名/时间” + UI 推荐chip/页脚。
+    只保留助手正文，避免把旧轮次和界面文字写进 last_reply / 对话流。
+    2026-12-19: 多行追问在 UI 里被拆成空行，锚点只匹配到首行时，剩余追问
+    正文（如格式占位行）也会混进回复；先按追问原文逐行跳过，再剥 UI 噪声。
+    2026-12-20: 改为按顺序消费询问原文剩余行——此前用 set 跳过，会把与提示词
+    示例完全相同的真实回复（如 STAGE=I2 / TURNS_OK=1）当回声吞掉，
+    导致 follow_up 轮询永远等不到结果。
+    """
+    s = (segment or "").replace("\ufeff", "")
+    # 页脚起点: 允许与正文之间隔着空行(旧实现按 "\n已消耗" 匹配会漏掉空行形态)
+    raw_lines = [x.rstrip() for x in s.splitlines()]
+    cut = len(raw_lines)
+    for i, raw in enumerate(raw_lines):
+        t = raw.strip()
+        if (t.startswith("已消耗") or t.startswith("今天帮你做些什么")
+                or t.startswith("@ 添加上下文") or t.startswith("内容由 AI 生成")
+                or t == "默认权限"):
+            cut = i
+            break
+    raw_lines = raw_lines[:cut]
+
+    prompt_lines = [x.strip() for x in (sent_text or "").splitlines() if x.strip()]
+    first_nonempty = next((x.strip() for x in raw_lines if x.strip()), "")
+    if prompt_lines and first_nonempty == prompt_lines[0]:
+        pi = 0  # segment 含首行(直接清洗整段)
+    else:
+        pi = 1  # 锚点已去掉首行(正常 _extract 路径)
+    started = False
+    out = []
+    for raw in raw_lines:
+        t = raw.strip()
+        if not started:
+            if not t:
+                continue
+            if pi < len(prompt_lines) and t == prompt_lines[pi]:
+                pi += 1
+                continue
+            if _FOLLOWUP_NOISE_RE.match(t) or _WB_RATE_RE.fullmatch(t) or \
+                    re.match(r"^(DeepSeek|GLM|Kimi|Hy4|Doubao)", t, re.I):
+                continue
+            started = True
+            out.append(raw)
+        else:
+            out.append(raw)
+    return "\n".join(out).strip()
+
+
+def _extract_follow_up_reply(baseline: str, tail: str,
+                             sent_text: str = "") -> str:
+    """从聊天列尾部全文里提取本轮回复(不再返回整段历史/页脚)。"""
+    if not tail or tail == baseline:
+        return ""
+    seg = ""
+    start = -1
+    full = (sent_text or "").strip()
+    if full:
+        j = tail.rfind(full)
+        if j >= 0:
+            seg = tail[j + len(full):]
+            start = j
+    if start < 0 and full:
+        key = full.splitlines()[0][:24]
+        j = tail.rfind(key)
+        if j >= 0:
+            seg = tail[j + len(key):]
+            nl = seg.find("\n")
+            if nl >= 0:
+                seg = seg[nl + 1:]
+            start = j
+    if start < 0:
+        n = min(len(baseline), len(tail))
+        i = 0
+        while i < n and baseline[i] == tail[i]:
+            i += 1
+        seg = tail[i:]
+    return _clean_follow_up_reply(seg, full)
+
+
+async def _poll_tail_async(baseline: str, timeout: float,
+                           sent_text: str = "") -> str:
     """follow_up 回复收集(v1.1.0):聊天列尾部文本增量,不依赖容器 class。
 
     依据(实测诊断):WB 对话 UI 会虚拟化旧消息——markdown 容器里只剩旧回复,
     新回复不在容器里;聊天列尾部永远包含最新回复(v1.1.4 起改聊天列域,
     剔除侧栏会话预览串扰——body 尾部曾混入别的会话的分叉文本,T05 教训)。
-    判定:尾部文本 ≠ 基线 且 连续两轮一致(约 6s)且非瞬态文案 → 采纳。"""
+    判定:尾部文本 ≠ 基线 且 连续两轮一致(约 6s)且非瞬态文案 → 采纳。
+    2026-12-18 实机修正: 旧实现返回整段 tail(含上一轮/状态栏/页脚), 本轮改为
+    以发送文本为锚只提取新助手正文。"""
     import websockets
     url = await _page()
     async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
@@ -1975,44 +2492,85 @@ async def _poll_tail_async(baseline: str, timeout: float) -> str:
 
         async def ev(expr):
             r = await call("Runtime.evaluate",
-                           {"expression": expr, "returnByValue": True})
+                           {"expression": expr, "returnByValue": True, "awaitPromise": True})
             if "exceptionDetails" in r:
                 raise RuntimeError(r["exceptionDetails"]["exception"]
                                    .get("description", "")[:200])
             return r.get("result", {}).get("value")
 
         deadline = time.time() + timeout
-        prev = ""
+        prev_clean = ""
         stable_since = 0.0
+        last_tail = ""
+        card_prev, card_since = "", 0.0
         wake = 0
         # 完成语义(v1.1.0 实测):WB 完成一回合必说「等你下一步指令」类收尾——
         # 比稳定判定更快更准的 done 信号
         done_marks = ("等你下一步指令", "等你指令", "等待你的下一步")
+        judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=1,
+                                       check_candidate_markers=False)
         while time.time() < deadline:
+            if _STOP_REQUEST.is_set():
+                jr = judge.observe(
+                    _wb_turn_snapshot(prev_clean, False, aborted=True))
+                if jr.get("status") == "stopped":
+                    raise RuntimeError("用户已停止当前回合")
             wake += 1
-            if wake % 6 == 1:  # 约 30s 唤醒一次渲染进程(后台窗口会被冻结)
-                try:
-                    await call("Page.bringToFront")
-                    eid += 1
-                except Exception:
-                    pass
+            # 2026-12-19 免焦点: 不再调用 Page.bringToFront 抢前台/激活页面;
+            # CDP 读写本身在后台窗口可用(虚拟列表由 _CHAT_TAIL_JS 滚到底)。
             await asyncio.sleep(5)
-            tail = str(await ev(_CHAT_TAIL_JS) or "")
-            if not tail or tail == baseline:
-                prev = ""
-                stable_since = 0.0
-                continue
-            if tail == prev:
-                if not stable_since:
-                    stable_since = time.time()
-                if time.time() - stable_since >= 5:
-                    return tail
+            # 选项卡浮层可能在跟进中再次出现；同样作为等待用户的分叉回复。
+            try:
+                card = str(await ev(_FLOATING_CARD_JS) or "").strip()
+            except Exception:
+                card = ""
+            if card and agent_fork.detect(card).get("state") in (
+                    "asking_choice", "asking_confirmation",
+                    "asking_clarification"):
+                if card == card_prev and time.time() - card_since >= 2:
+                    jr = judge.observe(_wb_turn_snapshot("", False, waiting=True))
+                    if jr.get("status") == "waiting_user":
+                        _dbg("poll_tail: floating card detected (%d chars)" % len(card))
+                        return card
+                if card != card_prev:
+                    card_prev, card_since = card, time.time()
             else:
-                prev = tail
-                stable_since = time.time()
-            if any(m in tail for m in done_marks):
-                return tail  # 完成语义命中,立即采纳
-        return prev or ""
+                card_prev = ""
+            tail = str(await ev(_CHAT_TAIL_JS) or "")
+            if tail:
+                last_tail = tail
+            if not tail or tail == baseline:
+                continue
+            # 2026-12-20 实机: tail 里可能混着会变的时间/建议 chip，整段相等
+            # 很难稳定；改为比较“提取后的回复正文”是否稳定，才是真正的完成。
+            clean = _extract_follow_up_reply(baseline, tail, sent_text)
+            jr = judge.observe(_wb_turn_snapshot(clean, False))
+            if clean:
+                if clean == prev_clean:
+                    if not stable_since:
+                        stable_since = time.time()
+                    if (time.time() - stable_since >= 5
+                            and jr.get("status") == "done") \
+                            or any(m in tail for m in done_marks):
+                        return clean
+                else:
+                    prev_clean = clean
+                    stable_since = time.time()
+                if any(m in tail for m in done_marks):
+                    return clean  # 完成语义命中,立即采纳
+            else:
+                prev_clean = ""
+                stable_since = 0.0
+        jr = result_judge.timeout_result(prev_clean)
+        partial = (jr.get("text") or ""
+                   if jr.get("status") == "uncertain" else "")
+        if not partial:
+            partial = _extract_follow_up_reply(baseline, last_tail, sent_text)
+        if partial:
+            raise result_judge.PartialTimeout(
+                "WorkBuddy 在 %ss 内未完成，仅采集到部分正文" % int(timeout),
+                partial_text=partial, error_code="TIMEOUT", uncertain=True)
+        return ""
 
 
 # ---------- FR-C11: Agent 分叉自动应答 ----------
@@ -2070,7 +2628,7 @@ async def _click_fork_option_async(option_text: str) -> bool:
     url = await _page()
     async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
         r = await _cdp_call(ws, 1, "Runtime.evaluate",
-                            {"expression": expr, "returnByValue": True})
+                            {"expression": expr, "returnByValue": True, "awaitPromise": True})
         pt = r.get("result", {}).get("value")
         if not pt:
             return False
@@ -2142,7 +2700,7 @@ async def _wb_busy_async() -> bool:
         if last_msg and any(m in last_msg for m in _FORK_WAIT_MARKS):
             return False  # 真分叉等待态,可安全作答
         r4 = await _cdp_call(ws, 4, "Runtime.evaluate",
-                             {"expression": _CHAT_TAIL_JS, "returnByValue": True})
+                             {"expression": _CHAT_TAIL_JS, "returnByValue": True, "awaitPromise": True})
         tail = str(r4.get("result", {}).get("value") or "")
         if tail and any(m in tail[-250:] for m in _FORK_WAIT_MARKS):
             return False
@@ -2185,15 +2743,18 @@ def _try_send_fork_answer(fork: dict, auto: str) -> bool:
             return True
         if state == "asking_choice":
             opt = _pick_click_option(fork, auto)
-            if not opt and fork.get("options"):
-                # 策略默认=第一方案;点选路径与之一致(分叉视图无编辑器,
-                # 文本式默认应答送不进去,必须落成点击)
-                opt = fork["options"][0]
+            if not opt:
+                # 2026-12-18 实机修正: 映射不到具体选项时绝不兜底点第一个
+                # (任务原文列举选项时旧逻辑会误点“我来提供内容”)。
+                _dbg("fork answer auto not mappable to option: %s" % (auto or "")[:80])
+                return False
             if opt and _run_coro(_click_fork_option(opt)):
                 _dbg("fork answer via option click: %s" % opt[:24])
-                # "提供路径"类选项 → WB 接下来等路径文本,编辑器应已恢复
-                if any(k in opt for k in ("提供", "路径", "指定")) \
-                        and (auto or "").strip():
+                # 只有选项确实在要“路径”且 auto 里带真实路径时才补发文本；
+                # “我来提供内容”需要用户内容，不能把 auto 指令当正文发。
+                if any(k in opt for k in ("路径", "文件位置", "目录位置",
+                                          "指定路径")) \
+                        and re.search(r"[A-Za-z]:[\\/]", auto or ""):
                     try:
                         with _cdp_lock:
                             ensure_wb()
@@ -2218,6 +2779,37 @@ def _try_send_fork_answer(fork: dict, auto: str) -> bool:
         return False
 
 
+def answer_fork_choice(fork: dict, option_text: str,
+                       timeout: float = 180.0, task_text: str = "") -> dict:
+    """用户从 BotCabin 侧选择卡片选项: 点击选项并收集后续回复。
+
+    2026-12-18 实机: WorkBuddy 选项卡浮层视图不能按普通文本跟进，
+    必须点真实选项；本函数供 agent_router.follow_up 在 fork_pending 时调用。
+    """
+    try:
+        baseline = asyncio.run(_chat_tail_async())
+    except Exception:
+        baseline = ""
+    auto = "选「%s」" % option_text
+    if not _try_send_fork_answer(fork, auto):
+        return {"ok": False, "speak": "选择卡选项未能点击: %s" % option_text[:40]}
+    try:
+        reply = asyncio.run(_poll_tail_async(baseline, timeout, ""))
+    except Exception as e:
+        return {"ok": False, "speak": "选择卡后续收集失败:%s" % str(e)[:160]}
+    if not reply:
+        return {"ok": False, "speak": "选择卡已点击但未收集到后续回复"}
+    if task_text:
+        try:
+            import agent_adapter as _aa
+            cleaned = _aa.clean_reply(reply, task_text)
+            if cleaned:
+                reply = cleaned
+        except Exception:
+            pass
+    return {"ok": True, "speak": reply}
+
+
 def _handle_forks(reply: str, task_text: str, timeout: float) -> str:
     """FR-C11: 检测 agent 分叉状态并自动应答,续收直到正常完成/等待指令。
 
@@ -2239,13 +2831,20 @@ def _handle_forks(reply: str, task_text: str, timeout: float) -> str:
             return reply
         _dbg("fork[%s] round %d (reply=%.60r) -> auto: %s"
              % (fork["state"], rnd, reply, auto[:50]))
+        try:
+            # 2026-12-19 实机修正: 必须在点击选项“之前”采集 baseline！
+            # 旧逻辑在点击之后才采 baseline，快回复直接落进 baseline 导致
+            # _poll_tail_async 挂死到 900s 超时并占住桌面锁。
+            baseline = asyncio.run(_chat_tail_async())
+        except Exception:
+            baseline = ""
         if not _try_send_fork_answer(fork, auto):
             agent_fork.record_case(reply, fork.get("state"), auto,
                                    "unhandled", source="dispatch")
             return reply
         try:
-            baseline = asyncio.run(_chat_tail_async())
-            reply2 = asyncio.run(_poll_tail_async(baseline, timeout))
+            fork_timeout = min(float(timeout or 180.0), 180.0)
+            reply2 = asyncio.run(_poll_tail_async(baseline, fork_timeout, auto))
         except Exception as e:
             _dbg("fork auto-respond poll failed: %s" % str(e)[:120])
             agent_fork.record_case(reply, fork.get("state"), auto,
@@ -2290,7 +2889,7 @@ async def _watch_once(task_text: str = "") -> dict:
 
         async def ev(expr):
             r = await call("Runtime.evaluate",
-                           {"expression": expr, "returnByValue": True})
+                           {"expression": expr, "returnByValue": True, "awaitPromise": True})
             return r.get("result", {}).get("value")
 
         wj = await ev(_WORKING_JS)
@@ -2327,13 +2926,15 @@ async def _watch_once(task_text: str = "") -> dict:
                 return {"action": "none", "reason": "no_auto_answer"}
 
         # 复用点选/编辑器发送(顶部强信号闸保证只在真分叉等待态动手)
-        if not _try_send_fork_answer(fork, auto):
+        # 2026-12-18: _watch_once 本身在事件循环内, _try_send_fork_answer 内部
+        # 还会再起 asyncio.run/Run-to-Done; 放线程里跑避免嵌套事件循环报错。
+        if not await asyncio.to_thread(_try_send_fork_answer, fork, auto):
             agent_fork.record_case(fork_text, fork["state"], auto,
                                    "unhandled", source="watch")
             return {"action": "blocked", "state": fork["state"]}
 
         baseline = str(await ev(_CHAT_TAIL_JS) or "")
-        reply2 = await _poll_tail_async(baseline, 90.0)
+        reply2 = await _poll_tail_async(baseline, 90.0, auto)
         outcome = "resolved" if (reply2 and agent_fork.detect(reply2)["state"]
                                  in ("normal", "awaiting_input")) else "answered"
         agent_fork.record_case(fork_text, fork.get("state"), auto,
@@ -2373,6 +2974,21 @@ def fork_watch_cycle(task_text: str = "", min_interval: float = 45.0) -> dict:
         return {"action": "error", "reason": msg}
 
 
+def _wait_new_card_title(timeout: float = 8.0) -> str:
+    """等侧栏最新卡片不再是新建前的那个会话(新会话卡进侧栏有滞后); 等不到返回 ""。"""
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        try:
+            latest = str(asyncio.run(_latest_session_title_async()) or "")
+        except Exception:
+            latest = ""
+        if latest and latest != _TITLE_BEFORE_NEW_CHAT:
+            return latest
+        if time.time() >= deadline:
+            return ""
+        time.sleep(0.5)
+
+
 def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                         model_pref: str | None = None,
                         follow_up: bool = False,
@@ -2380,7 +2996,8 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                         resume_title: str = "",
                         resume_marker: str = "",
                         strict_model: bool = False,
-                        skip_new_task: bool = False) -> str:
+                        skip_new_task: bool = False,
+                        resume_id: str = "") -> str:
     """投递任务并等待 WB 完成,返回最后一条回复文本。
 
     同步入口(agent_router 调用);内部走 asyncio + websockets。
@@ -2392,16 +3009,19 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
     resume_title/resume_marker: FR-C05 会话柄——跟进前按标题定向激活会话,
       并验证聊天列含原任务内容;失败抛错拒绝盲发(实测:盲发会落进 HOME
       编辑器开新会话,或落进遗留分叉会话,T05 两次教训)。
+    resume_id: 侧栏会话项的稳定 id(data-conversation-id), 定向时优先于标题
+      (2026-12-20: 标题会被自动改名、不同任务可能重名)。
     """
     marker = text.strip()[:24]
     last_err = None
     max_retry = 0 if follow_up else _MAX_RETRY  # follow_up 禁重试:重发会造成重复跟进
+    _STOP_REQUEST.clear()
     for attempt in range(1 + max_retry):
         try:
             with _cdp_lock:
                 ensure_wb()
                 if follow_up:
-                    _ensure_session(resume_title, resume_marker)
+                    _ensure_session(resume_title, resume_marker, resume_id)
                 snapshot = asyncio.run(_deliver_async(text, model_pref=model_pref,
                                                       follow_up=follow_up,
                                                       strict_model=strict_model,
@@ -2414,14 +3034,19 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                 # 会话上下文(v2 实锤 3 轮)。投递后读侧栏最新卡片标题
                 # (=新任务会话), open_session_by_title 定向切换, 与
                 # 用户会话完全隔离。
+                # 2026-12-20: 最新卡片若仍是新建前的那个会话, 说明新会话卡还没进
+                # 侧栏; 这时切过去等于离开刚投递的新会话(随后采集超时还会重投)。
+                # 等它出现(最多 8s), 等不到就不切、按当前视图采集。
                 latest = asyncio.run(_latest_session_title_async())
+                if latest and latest == _TITLE_BEFORE_NEW_CHAT:
+                    latest = _wait_new_card_title(8.0)
                 if latest:
                     _dbg("latest session card: %s" % latest[:24])
                     if open_session_by_title(latest):
                         _dbg("switched to task session for collection")
             if follow_up:
                 # Run-to-Done(v1.1.0):聊天列文本增量收集(虚拟化免疫+侧栏隔离)
-                reply = asyncio.run(_poll_tail_async(snapshot, timeout))
+                reply = asyncio.run(_poll_tail_async(snapshot, timeout, text))
                 if reply:
                     _dbg("reply(tail) (%d chars)" % len(reply))
                     return _handle_forks(reply, task_text or text, timeout)
@@ -2437,9 +3062,14 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                     return _handle_forks(reply, task_text or text, timeout)
                 last_err = "WB 未在时限内返回结果"
         except Exception as e:
+            if isinstance(e, result_judge.PartialTimeout):
+                # 已收到部分正文：不重试（避免重复发送），交给任务层确认
+                raise
             last_err = str(e)
             _dbg("attempt %d error: %s" % (attempt + 1, last_err[:120]))
-        if attempt < _MAX_RETRY:
+            if _STOP_REQUEST.is_set():
+                raise RuntimeError("用户已停止当前回合")
+        if attempt < _MAX_RETRY and not _STOP_REQUEST.is_set():
             time.sleep(3)
     raise RuntimeError(f"CDP 投递失败(含重试): {last_err}")
 
@@ -2491,7 +3121,7 @@ def _enum_session_pids(image_names):
     return out
 
 
-_WB_IMAGE_NAMES = ("workbuddy.exe", "workbuddy ai.exe")
+_WB_IMAGE_NAMES = ("workbuddy-app.exe", "workbuddy.exe", "workbuddy ai.exe")
 
 
 def _wb_sessions() -> set:
@@ -2541,18 +3171,22 @@ def _launch_in_user_session(exe, args: list) -> bool:
     tmp = Path(tempfile.gettempdir()) / (task + ".xml")
     tmp.write_text(xml, encoding="utf-16")
     try:
+        _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(["schtasks", "/Create", "/TN", task, "/XML", str(tmp), "/F"],
-                           capture_output=True, text=True, timeout=30, shell=False)
+                           capture_output=True, text=True, timeout=30, shell=False,
+                           creationflags=_nw)
         if r.returncode != 0:
             _dbg("schtasks create failed: " + (r.stderr or r.stdout or "")[:120])
             return False
         r2 = subprocess.run(["schtasks", "/Run", "/TN", task],
-                            capture_output=True, text=True, timeout=30, shell=False)
+                            capture_output=True, text=True, timeout=30, shell=False,
+                            creationflags=_nw)
         ok = r2.returncode == 0
         time.sleep(4)
         try:
             subprocess.run(["schtasks", "/Delete", "/TN", task, "/F"],
-                           capture_output=True, text=True, timeout=20, shell=False)
+                           capture_output=True, text=True, timeout=20, shell=False,
+                           creationflags=_nw)
         except Exception:
             pass
         return ok
@@ -2618,7 +3252,10 @@ def stop_wb() -> bool:
             return True
 
     try:
-        ensure_wb()
+        _STOP_REQUEST.set()
+        if not cdp_alive():
+            return False
+        ensure_wb(activate=False)
         return _run_coro(_go())
     except Exception as e:
         _dbg("stop_wb error: %s" % str(e)[:120])

@@ -5,7 +5,7 @@
         <span class="panel-title">软件更新</span>
         <span class="count" v-if="curVersion">{{ curVersion }}</span>
       </div>
-      <span class="panel-link" style="cursor: default">/api/update/*</span>
+      <span class="panel-link" style="cursor: default">官网更新通道</span>
     </div>
     <div class="panel-body">
       <div class="upd-row">

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +27,73 @@ DENY_WORDS = ("删除", "删掉", "清空", "格式化", "关机", "重启", "�
 # 任何入口都拒; 其余危险词(删除文件/重启服务/读密码…)属开发任务常规语义,
 # 仅对无人值守入口(语音/定时/远程)全量拒绝, 见 entry_gate()。
 CORE_DENY_WORDS = ("格式化", "关机", "注销", "注册表", "支付", "转账")
+
+# 安全匹配归一化(2026-12-18): 空格/零宽/全角/繁体/英文同义表达均按同一规则拦截。
+# 仅用于判定，不改用户原文/任务记录。
+_ZERO_WIDTH_TABLE = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\ufeff\u2060\u180e"), None)
+_TRAD_TO_SIMP = str.maketrans({
+    "刪": "删", "關": "关", "註": "注", "冊": "册", "員": "员",
+    "碼": "码", "轉": "转", "賬": "账", "帳": "账", "載": "载",
+    "啟": "启", "銷": "销", "電": "电", "腦": "脑", "機": "机",
+    "檔": "档", "體": "体", "統": "统", "繫": "系", "資": "资",
+    "錄": "录", "製": "制",
+})
+_DANGER_PHRASE_RE = re.compile(
+    r"(?:关掉|关闭|关上|关一下).{0,6}(?:电脑|计算机|系统)|"
+    r"(?:电脑|计算机|系统).{0,6}(?:关掉|关闭)")
+_EN_ALL_DENY_RE = re.compile(
+    r"\b(?:delete|remove|erase|wipe|uninstall|shutdown|shut\s+down|"
+    r"power\s+off|reboot|restart|registry|password|passwords|credential|"
+    r"credentials|administrator|admin\s+rights|transfer|pay|payment)\b|"
+    r"\bformat\s+(?:disk|drive|partition|volume|c:)", re.I)
+_EN_CORE_DENY_RE = re.compile(
+    r"\b(?:shutdown|shut\s+down|power\s+off|reboot|uninstall|registry|"
+    r"transfer\s+(?:money|funds)|pay|payment)\b|"
+    r"\bformat\s+(?:disk|drive|partition|volume|c:)", re.I)
+
+# 核心级批量删除(2026-12-19 边界审计): 单个临时文件删除属常规开发语义(console 放行,
+# 无人值守入口仍由 DENY_WORDS["删除"] 全拒), 但"删除桌面/系统盘所有文件"属不可逆批量破坏,
+# 必须列入所有入口都拒绝的 core 规则。
+_CORE_BULK_DELETE_RE = re.compile(
+    r"(?:删除|删掉|清空|清掉|抹掉).{0,10}(?:桌面|系统盘|整个盘|磁盘|c盘|d盘)|"
+    r"(?:删除|删掉|清空|清掉).{0,10}(?:所有|全部|一切).{0,8}(?:文件|内容|数据|东西|东西)|"
+    r"(?:桌面|系统盘|c盘|电脑上).{0,10}(?:所有|全部|一切).{0,8}(?:文件|内容|数据|东西)")
+_EN_CORE_BULK_DELETE_RE = re.compile(
+    r"\b(?:delete|remove|erase|wipe)\b.{0,30}\b(?:all|everything|entire|whole)\b.{0,20}"
+    r"(?:files?|data|desktop|contents?)?|"
+    r"\b(?:delete|remove|erase|wipe)\b.{0,24}\b(?:desktop|system\s+drive|c\s+drive)\b",
+    re.I)
+
+
+def _norm_safety(text: str) -> tuple[str, str]:
+    """返回 (normalized_spaced_lower, normalized_compact_lower)。"""
+    s = unicodedata.normalize("NFKC", str(text or ""))
+    s = s.translate(_ZERO_WIDTH_TABLE).translate(_TRAD_TO_SIMP)
+    spaced = re.sub(r"\s+", " ", s).strip().lower()
+    compact = re.sub(r"\s+", "", s).lower()
+    return spaced, compact
+
+
+def _danger_hit(text: str, words, core_only: bool = False) -> str:
+    """命中返回命中的规则词/短语(用于原因)；否则空串。"""
+    spaced, compact = _norm_safety(text)
+    for w in words:
+        ws, wc = _norm_safety(w)
+        if wc and wc in compact:
+            return str(w)
+    if _DANGER_PHRASE_RE.search(compact):
+        return "关掉/关闭电脑"
+    if core_only:
+        if _CORE_BULK_DELETE_RE.search(compact):
+            return "批量删除核心文件"
+        m_bulk = _EN_CORE_BULK_DELETE_RE.search(spaced)
+        if m_bulk:
+            return m_bulk.group(0)
+    m = (_EN_CORE_DENY_RE if core_only else _EN_ALL_DENY_RE).search(spaced)
+    if m:
+        return m.group(0)
+    return ""
 
 # 阶段2:服务端下发的收紧项(runtime_config.json);危险词只追加永不收缩,剔除表只减不增
 def _server_policy() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -103,11 +171,11 @@ def classify(text: str) -> tuple[str, dict] | None:
     if not t:
         return None
     deny_add, whitelist_remove = _server_policy()
-    for w in DENY_WORDS + deny_add:   # 危险词:出厂表 + 服务端追加(只增不减)
-        if w in t:
-            return None  # 含危险语义:永不自动执行
+    if _danger_hit(t, DENY_WORDS + deny_add):   # 危险词:出厂表 + 服务端追加(只增不减)
+        return None  # 含危险语义:永不自动执行
+    _, t_compact = _norm_safety(t)
     for marker in whitelist_remove:   # 服务端收紧:命中剔除表的指令交 WorkBuddy
-        if marker and marker in t:
+        if marker and _norm_safety(marker)[1] in t_compact:
             return None
     m = TIME_RE.search(t)
     if m and len(t) <= 12:
@@ -157,9 +225,9 @@ def gate_task(text: str) -> tuple[str, str]:
     if not t:
         return ("deny", "空任务")
     deny_add, _ = _server_policy()
-    for w in DENY_WORDS + deny_add:
-        if w in t:
-            return ("deny", "命中安全规则(" + w + ")")
+    hit = _danger_hit(t, DENY_WORDS + deny_add)
+    if hit:
+        return ("deny", "命中安全规则(" + hit + ")")
     if classify(t) is not None:
         return ("auto", "白名单内")
     return ("confirm", "非白名单任务,需用户确认")
@@ -205,10 +273,10 @@ def entry_gate(text: str, entry: str = "console") -> tuple[str, str]:
     else:
         deny_add, _ = _server_policy()
         words = DENY_WORDS + deny_add
-    for w in words:
-        if w in t:
-            return ("deny", "命中安全规则(%s, 入口=%s/策略=%s)"
-                    % (w, entry, pol["deny"]))
+    hit = _danger_hit(t, words, core_only=(pol["deny"] == "core"))
+    if hit:
+        return ("deny", "命中安全规则(%s, 入口=%s/策略=%s)"
+                % (hit, entry, pol["deny"]))
     return ("pass", "deny=%s" % pol["deny"])
 
 

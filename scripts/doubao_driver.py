@@ -21,20 +21,101 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from cdp_driver import _dbg  # 复用:调试日志
+import result_judge
 
 _POINT = _wt.POINT
+# 控制面 stop() 置位；收款轮询据此走 TurnJudge stopped 分支（B3-01）。
+# 豆包 / 豆包工作按 profile 隔离，避免一个应用的停止事件串到另一个在跑回合。
+_STOP_REQUESTS: dict[str, threading.Event] = {
+    "doubao": threading.Event(), "doubaowork": threading.Event(),
+}
 
-DOUBAO_PORT = 9227
-DOUBAO_HOST = "127.0.0.1"
-DOUBAO_EXE_CANDIDATES = [
-    Path.home() / "AppData/Local/Doubao" / "Doubao.exe",
-    Path.home() / "AppData/Local/Programs/Doubao" / "Doubao.exe",
-    Path(os.environ.get("ProgramFiles", "")) / "Doubao" / "Doubao.exe",
-    Path(os.environ.get("ProgramFiles(x86)", "")) / "Doubao" / "Doubao.exe",
-]
+
+def _stop_event() -> threading.Event:
+    return _STOP_REQUESTS.setdefault(_pf().key, threading.Event())
+
+
+@dataclass(frozen=True)
+class DoubaoProfile:
+    """豆包系应用的产品身份(端口/进程/页面/注册表标记)。2026-12-21 SQ-27。"""
+    key: str
+    label: str
+    host: str
+    port: int
+    process_image: str
+    exe_names: tuple
+    app_exe_rel: str
+    exe_candidates: tuple
+    page_marks: tuple
+    launcher_marks: tuple
+    page_excludes: tuple
+    registry_marks: tuple
+    registry_excludes: tuple
+    checkin: bool = True
+
+
+DOUBAO_PROFILE = DoubaoProfile(
+    key="doubao", label="豆包", host="127.0.0.1", port=9227,
+    process_image="Doubao.exe", exe_names=("Doubao.exe",),
+    app_exe_rel="app/Doubao.exe",
+    exe_candidates=(
+        Path.home() / "AppData/Local/Doubao" / "Doubao.exe",
+        Path.home() / "AppData/Local/Programs/Doubao" / "Doubao.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Doubao" / "Doubao.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "Doubao" / "Doubao.exe",
+    ),
+    page_marks=("doubao-chat/chat",),
+    launcher_marks=("doubao-launcher/chat",),
+    page_excludes=("skills", "background", "cross-site"),
+    registry_marks=("doubao", "豆包"),
+    registry_excludes=("doubaowork", "豆包工作", "doubao work"),
+)
+
+DOUBAOWORK_PROFILE = DoubaoProfile(
+    key="doubaowork", label="豆包工作", host="127.0.0.1", port=9229,
+    process_image="DoubaoWork.exe", exe_names=("DoubaoWork.exe",),
+    app_exe_rel="app/DoubaoWork.exe",
+    exe_candidates=(
+        Path.home() / "AppData/Local/DoubaoWork" / "DoubaoWork.exe",
+        Path.home() / "AppData/Local/Programs/DoubaoWork" / "DoubaoWork.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "DoubaoWork" / "DoubaoWork.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "DoubaoWork" / "DoubaoWork.exe",
+    ),
+    page_marks=("doubaowork-chat/chat",),
+    launcher_marks=("doubaowork-launcher/chat",),
+    page_excludes=("skills", "background", "cross-site"),
+    registry_marks=("doubaowork", "doubao work", "豆包工作"),
+    registry_excludes=(),
+    checkin=True,
+)
+
+_ACTIVE_PROFILE: ContextVar[DoubaoProfile] = ContextVar(
+    "doubao_profile", default=DOUBAO_PROFILE)
+
+
+@contextmanager
+def profile_scope(profile: DoubaoProfile):
+    """在一个上下文内切换豆包系 profile(线程/协程隔离, 不改模块全局)。"""
+    token = _ACTIVE_PROFILE.set(profile)
+    try:
+        yield profile
+    finally:
+        _ACTIVE_PROFILE.reset(token)
+
+
+def _pf() -> DoubaoProfile:
+    return _ACTIVE_PROFILE.get()
+
+
+DOUBAO_PORT = DOUBAO_PROFILE.port
+DOUBAO_HOST = DOUBAO_PROFILE.host
+DOUBAO_EXE_CANDIDATES = list(DOUBAO_PROFILE.exe_candidates)
 POLL_TIMEOUT = 180
 _doubao_lock = threading.Lock()
 
@@ -232,12 +313,12 @@ def _proc_image_path(name: str):
 
 
 def doubao_running() -> bool:
-    return bool(_proc_image_path("Doubao.exe"))
+    return bool(_proc_image_path(_pf().process_image))
 
 
 def cdp_alive(timeout: float = 4.0) -> bool:
     try:
-        conn = http.client.HTTPConnection(DOUBAO_HOST, DOUBAO_PORT, timeout=timeout)
+        conn = http.client.HTTPConnection(_pf().host, _pf().port, timeout=timeout)
         conn.request("GET", "/json/version")
         conn.getresponse().read()
         conn.close()
@@ -247,7 +328,8 @@ def cdp_alive(timeout: float = 4.0) -> bool:
 
 
 def _find_doubao_exe():
-    for name in ("Doubao.exe",):
+    prof = _pf()
+    for name in (prof.process_image,):
         p = _proc_image_path(name)
         if p:
             return Path(p)
@@ -283,9 +365,10 @@ def _find_doubao_exe():
                                         continue
                                     raw = v.strip('"').split(",")[0]
                                     low = raw.lower()
-                                    if ("doubao" not in low
-                                            and "doubao" not in display.lower()
-                                            and "豆包" not in display):
+                                    text = low + " " + display.lower()
+                                    if any(x in text for x in prof.registry_excludes):
+                                        continue
+                                    if not any(x in text for x in prof.registry_marks):
                                         continue
                                     cand = Path(raw)
                                     root = cand if cand.is_dir() else cand.parent
@@ -295,15 +378,27 @@ def _find_doubao_exe():
                             continue
     except Exception:
         pass
+    exe_cands = []
     for root in roots:
-        for rel in ("app/Doubao.exe", "Doubao.exe"):
+        for rel in (prof.app_exe_rel,) + tuple(prof.exe_names):
             p = root / rel
-            if p.is_file():
-                return p
-    for c in DOUBAO_EXE_CANDIDATES:
-        if c.exists():
-            return c
-    return None
+            if p.is_file() and p not in exe_cands:
+                exe_cands.append(p)
+    cands = (DOUBAO_EXE_CANDIDATES if prof.key == DOUBAO_PROFILE.key
+             else prof.exe_candidates)
+    for c in cands:
+        if c.exists() and c not in exe_cands:
+            exe_cands.append(c)
+    if not exe_cands:
+        return None
+    try:
+        import agent_discovery
+        best = agent_discovery.pick_latest_exe(exe_cands)
+        if best:
+            return best
+    except Exception:
+        pass
+    return exe_cands[0]
 
 
 def _shell_launch(exe: Path, params: str) -> None:
@@ -315,7 +410,7 @@ def _shell_launch(exe: Path, params: str) -> None:
 
 
 def _launch_doubao(exe: Path) -> None:
-    params = "--remote-debugging-port=%d" % DOUBAO_PORT
+    params = "--remote-debugging-port=%d" % _pf().port
     own_sid = 1
     try:
         import ctypes
@@ -339,8 +434,9 @@ def _launch_doubao(exe: Path) -> None:
 
 def _kill_doubao() -> None:
     import subprocess
-    subprocess.run(["taskkill", "/IM", "Doubao.exe", "/F"],
-                   capture_output=True, text=True, shell=False)
+    subprocess.run(["taskkill", "/IM", _pf().process_image, "/F"],
+                   capture_output=True, text=True, shell=False,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def ensure_doubao() -> str:
@@ -348,16 +444,34 @@ def ensure_doubao() -> str:
 
     僵尸态防护(2026-11-25 实测):窗口被关但 Electron 进程未退时 CDP 仍存活,
     必须连窗口一起校验,否则后续真鼠标操作全部落空。
+    2026-12-19: 单次探测超时会误杀健康应用并重启(新窗会自然抢前台,用户看到
+    豆包突然弹出来); 运行中的进程改为短轮询 ~7s, 确认真的不可用才重启。
     """
-    if cdp_alive() and _find_main_hwnd():
+    def _probe():
+        _c = cdp_alive(timeout=2.0)
+        _h = _find_main_hwnd()
+        # 2026-12-20: CDP 通道可用即视为可执行。窗口被托盘隐藏/短暂不可见时
+        # 以前会误判 zombie → 杀进程重启（新窗抢前台且丢当前任务）；现在
+        # 全链路走 CDP + 页面焦点模拟，不再以可见窗口为硬前置。
+        return bool(_c), _c, _h
+
+    _ok, _c, _h = _probe()
+    if _ok:
         return "cdp-ready"
+    if doubao_running():
+        for _i in range(8):
+            time.sleep(1.5)
+            _ok, _c, _h = _probe()
+            if _ok:
+                return "cdp-ready"
+            _dbg_doubao("doubao ensure retry %d: cdp=%s hwnd=%s"
+                        % (_i + 1, _c, bool(_h)))
+        _dbg_doubao("doubao running without cdp/window after retry -> restart")
+        _kill_doubao()
+        time.sleep(4)
     exe = _find_doubao_exe()
     if not exe:
         raise RuntimeError("未找到豆包可执行文件(请确认已安装豆包桌面版)")
-    if doubao_running():
-        _dbg_doubao("doubao running without cdp/window -> restart")
-        _kill_doubao()
-        time.sleep(4)
     _launch_doubao(exe)
     deadline = time.time() + 60
     while time.time() < deadline:
@@ -369,33 +483,66 @@ def ensure_doubao() -> str:
 
 
 def _chat_url():
-    conn = http.client.HTTPConnection(DOUBAO_HOST, DOUBAO_PORT, timeout=6)
+    prof = _pf()
+    conn = http.client.HTTPConnection(prof.host, prof.port, timeout=6)
     conn.request("GET", "/json/list")
     pages = json.loads(conn.getresponse().read().decode("utf-8", "replace"))
     conn.close()
     for p in pages:
         u = p.get("url") or ""
-        if p.get("type") == "page" and "doubao-chat/chat" in u \
+        if p.get("type") == "page" \
+                and any(m in u for m in prof.page_marks) \
                 and "skills" not in u:
             return p["webSocketDebuggerUrl"]
     for p in pages:
         u = p.get("url") or ""
-        if p.get("type") == "page" and "doubao-launcher/chat" in u:
+        if p.get("type") == "page" \
+                and any(m in u for m in prof.launcher_marks):
             return p["webSocketDebuggerUrl"]
     for p in pages:
         u = p.get("url") or ""
-        if p.get("type") == "page" and "doubao" in u \
-                and "skills" not in u and "background" not in u \
-                and "cross-site" not in u:
+        if p.get("type") == "page" and prof.key in u \
+                and not any(x in u for x in prof.page_excludes):
             return p["webSocketDebuggerUrl"]
-    raise RuntimeError("豆包无可驱动页面")
+    raise RuntimeError("%s无可驱动页面" % prof.label)
+
+
+async def _doubao_focus_emulate(ws) -> None:
+    """让被遮挡的后台豆包页保持可见/可渲染(CDP 焦点模拟, 不抢 OS 前台)."""
+    try:
+        await ws.send(json.dumps({
+            "id": 0, "method": "Emulation.setFocusEmulationEnabled",
+            "params": {"enabled": True}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            if m.get("id") == 0:
+                break
+    except Exception:
+        pass
+
+
+def _doubao_turn_snapshot(text: str, *, streaming: bool = False,
+                          error: str = "", final: str = "",
+                          aborted: bool = False) -> dict:
+    """豆包轮询观测 -> TurnJudge 快照（B3-01 T3）。"""
+    return {
+        "streaming": bool(streaming),
+        "waiting": False,
+        "error": str(error or ""),
+        "final": str(final or ""),
+        "candidate_text": "" if streaming else str(text or ""),
+        "aborted": bool(aborted),
+        "timed_out": False,
+    }
 
 
 async def _doubao_send_async(text: str, timeout: float,
                              skill: str | None = None) -> str:
     import websockets
+    _stop_event().clear()
     url = _chat_url()
     async with websockets.connect(url, open_timeout=10, max_size=20 * 1024 * 1024) as ws:
+        await _doubao_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -497,6 +644,59 @@ async def _doubao_send_async(text: str, timeout: float,
                 if not chips:
                     raise RuntimeError("豆包技能标签在写入文本后丢失")
 
+        # 发送前抓取 fiber 基线(必须在发送之前: 豆包 1~3 秒极快回复若发送后
+        # 才抓基线, 会把新回复当旧消息 → 只能等 45s same-answer 边角, 期间
+        # 桥已判完成/UI 仍在生成, 下个任务 new_chat 会踩在运行中任务上)。
+        FIBER_READ = """
+            (() => {
+              const els = [...document.querySelectorAll('[data-testid=receive_message]')];
+              if (!els.length) return JSON.stringify({none: 1, count: 0});
+              const el = els[els.length - 1];
+              const k = Object.keys(el).find(k => k.startsWith('__reactFiber'));
+              if (!k) return JSON.stringify({noFiber: 1, count: els.length});
+              let f = el[k], found = null;
+              for (let i = 0; f && i < 40; i++) {
+                const p = f.memoizedProps;
+                if (p && p.message && p.message.message_id
+                    && p.message.content_blocks_v2) { found = p.message; break; }
+                f = f.return;
+              }
+              if (!found) return JSON.stringify({noMsg: 1, count: els.length});
+              const blocks = found.content_blocks_v2 || [];
+              const think = new Set(blocks.filter(b => b.block_type === 10040)
+                                        .map(b => b.block_id));
+              let text = '';
+              for (const b of blocks) {
+                if (b.block_type === 10000 && !think.has(b.parent_id)) {
+                  let c = b.content;
+                  if (typeof c === 'string') {
+                    try { c = JSON.parse(c); } catch (e) {}
+                  }
+                  if (c && c.text_block && typeof c.text_block.text === 'string')
+                    text += c.text_block.text;
+                  else if (c && typeof c.text === 'string') text += c.text;
+                  else if (typeof c === 'string') text += c;
+                  else text += JSON.stringify(c || '').slice(0, 400);
+                }
+              }
+              const ext = found.ext || {};
+              return JSON.stringify({text: text, mid: found.message_id,
+                count: els.length,
+                finished: ext.is_finish === '1' ||
+                  !!(found.final_status && found.final_status.session)});
+            })()
+        """
+        try:
+            fv0 = await call("Runtime.evaluate", {"expression": FIBER_READ,
+                                                  "returnByValue": True})
+            fd0 = json.loads(fv0 or "{}")
+            pre_mid = fd0.get("mid") or ""
+            pre_text = fd0.get("text") or ""
+            pre_count = int(fd0.get("count") or 0)
+        except Exception:
+            pre_mid = pre_text = ""
+            pre_count = 0
+
         # 4) 发送(回车)
         for typ in ("keyDown", "keyUp"):
             await call("Input.dispatchKeyEvent",
@@ -554,62 +754,24 @@ async def _doubao_send_async(text: str, timeout: float,
         best = ""
         last_len = -1
         stable = 0
-        FIBER_READ = """
-            (() => {
-              const els = [...document.querySelectorAll('[data-testid=receive_message]')];
-              if (!els.length) return JSON.stringify({none: 1});
-              const el = els[els.length - 1];
-              const k = Object.keys(el).find(k => k.startsWith('__reactFiber'));
-              if (!k) return JSON.stringify({noFiber: 1});
-              let f = el[k], found = null;
-              for (let i = 0; f && i < 40; i++) {
-                const p = f.memoizedProps;
-                if (p && p.message && p.message.message_id
-                    && p.message.content_blocks_v2) { found = p.message; break; }
-                f = f.return;
-              }
-              if (!found) return JSON.stringify({noMsg: 1});
-              const blocks = found.content_blocks_v2 || [];
-              const think = new Set(blocks.filter(b => b.block_type === 10040)
-                                        .map(b => b.block_id));
-              let text = '';
-              for (const b of blocks) {
-                if (b.block_type === 10000 && !think.has(b.parent_id)) {
-                  let c = b.content;
-                  if (typeof c === 'string') {
-                    try { c = JSON.parse(c); } catch (e) {}
-                  }
-                  if (c && c.text_block && typeof c.text_block.text === 'string')
-                    text += c.text_block.text;
-                  else if (c && typeof c.text === 'string') text += c.text;
-                  else if (typeof c === 'string') text += c;
-                  else text += JSON.stringify(c || '').slice(0, 400);
-                }
-              }
-              const ext = found.ext || {};
-              return JSON.stringify({text: text, mid: found.message_id,
-                finished: ext.is_finish === '1' ||
-                  !!(found.final_status && found.final_status.session)});
-            })()
-        """
-        # 新鲜度(2026-11-30 实测修正): 豆包**复用同一条 receive_message**
-        # 流式更新本轮回复(mid 永不变),正确信号=文本内容变化。
-        try:
-            fv0 = await call("Runtime.evaluate", {"expression": FIBER_READ,
-                                                  "returnByValue": True})
-            fd0 = json.loads(fv0 or "{}")
-            pre_mid = fd0.get("mid") or ""
-            pre_text = fd0.get("text") or ""
-        except Exception:
-            pre_mid = pre_text = ""
+        finished_ok = False
+        judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=3,
+                                       check_candidate_markers=False)
         while time.time() < deadline:
             await asyncio.sleep(1.5)
-            # ① fiber 直读( magpie doubao-work 移植): 只认**新 message_id**
-            #    且完成的回复(旧回复防重)
+            if _stop_event().is_set():
+                jr = judge.observe({"aborted": True, "streaming": False,
+                                    "candidate_text": best})
+                if jr.get("status") == "stopped":
+                    err = RuntimeError("豆包本轮已被手动终止输出")
+                    err.stopped = True
+                    err.partial_text = jr.get("text") or ""
+                    raise err
+            # ① fiber 直读(magpie doubao-work 移植): 必须看到**本轮新助手消息**
+            #    (新 mid 或 receive_message 数量增加)才验 finished; 旧消息即使
+            #    finished=true 也不能当本轮回复, 否则会在豆包仍生成时提前返回,
+            #    下个任务 new_chat 就踩在仍在运行的任务上(S1/现场所见)。
             import os as _os
-            _dbg_row = None
-            # ① fiber 直读( magpie doubao-work 移植): 只认**新 message_id**
-            #    且完成的回复(旧回复防重)
             try:
                 fv = await call("Runtime.evaluate", {"expression": FIBER_READ,
                                                      "returnByValue": True})
@@ -619,29 +781,35 @@ async def _doubao_send_async(text: str, timeout: float,
             if fd.get("text") is not None and not fd.get("noMsg"):
                 txt = fd["text"]
                 if "额度已用完" in txt:
-                    raise RuntimeError(
-                        "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)")
-                fresh = (txt != pre_text)  # 内容变化=本轮新回复
+                    jr = judge.observe({
+                        "streaming": False,
+                        "error": "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)"})
+                    if jr.get("status") == "failed":
+                        raise RuntimeError(
+                            "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)")
+                mid_now = fd.get("mid") or ""
+                count_now = int(fd.get("count") or 0)
+                new_msg = bool((mid_now and mid_now != pre_mid)
+                               or (count_now > pre_count))
                 elapsed = time.time() - sent_at
-                if txt.strip() and fd.get("finished") and fresh \
-                        and elapsed > 8:
-                    best = txt
-                    _dbg_doubao("fiber collect: %d chars (finished, fresh)"
-                                % len(txt))
-                    break
-                if txt.strip() and fresh:
+                if new_msg and txt.strip() and fd.get("finished") \
+                        and elapsed > 1.0:
+                    jr = judge.observe(_doubao_turn_snapshot(
+                        "", final=txt, streaming=False))
+                    if jr.get("status") == "done":
+                        best = jr.get("text") or txt
+                        finished_ok = True
+                        _dbg_doubao(
+                            "fiber collect: %d chars (finished, new-message)"
+                            % len(best))
+                        break
+                if new_msg and txt.strip():
                     best = txt  # 流式中,持续刷新
+                    judge.observe(_doubao_turn_snapshot(txt, streaming=True))
                 if _os.environ.get("DB_POLL_DEBUG"):
-                    print("[poll] fiber len=%d fin=%s fresh=%s elapsed=%.0f"
-                          % (len(txt), fd.get("finished"), fresh, elapsed),
-                          flush=True)
-                # 同问题同答案的边缘(txt==pre_text): 45s 后按完成受理
-                if (txt.strip() and fd.get("finished") and not fresh
-                        and elapsed > 45 and txt != pre_tail):
-                    best = txt
-                    _dbg_doubao("fiber collect (same-answer edge): %d chars"
-                                % len(txt))
-                    break
+                    print("[poll] fiber len=%d fin=%s new=%s mid=%s count=%d elapsed=%.0f"
+                          % (len(txt), fd.get("finished"), new_msg,
+                             mid_now[-8:], count_now, elapsed), flush=True)
                 continue
             # ② 兜底: innerText 尾部+稳定判停(旧版本)
             try:
@@ -655,18 +823,33 @@ async def _doubao_send_async(text: str, timeout: float,
             if _os.environ.get("DB_POLL_DEBUG"):
                 print("[poll] fallback tail=%d best=%d stable=%d"
                       % (len(tail), len(best), stable), flush=True)
-            if len(tail) > len(best):
-                best = tail
-            if len(tail) == last_len and any(b in tail for b in busy_marks):
+            busy = any(b in tail for b in busy_marks)
+            cand_tail = tail if (tail and tail != pre_tail) else ""
+            if cand_tail and len(cand_tail) > len(best):
+                best = cand_tail
+            jr = judge.observe(_doubao_turn_snapshot(
+                cand_tail, streaming=busy))
+            if len(tail) == last_len and busy:
                 stable = 0  # 排队/思考期长度不变≠完成
             elif len(tail) == last_len:
                 stable += 1
             else:
                 stable = 0
             last_len = len(tail)
-            if stable >= 3 and best and best != pre_tail \
+            if jr.get("status") == "done" and best and best != pre_tail \
                     and time.time() - sent_at > 15:
+                best = jr.get("text") or best
+                finished_ok = True
                 break
+        if not finished_ok:
+            jr = result_judge.timeout_result(best)
+            if jr.get("status") == "uncertain" and (jr.get("text") or best):
+                raise result_judge.PartialTimeout(
+                    "豆包在 %ss 内未完成，仅采集到部分正文" % int(timeout),
+                    partial_text=jr.get("text") or best,
+                    error_code=jr.get("error_code") or "TIMEOUT",
+                    uncertain=True)
+            raise TimeoutError("豆包在 %ss 内未采集到回复" % int(timeout))
         low = best.lower()
         for mark in ("out of credits", "not enough credits", "额度不足",
                      "余额不足", "额度已用完"):
@@ -675,30 +858,66 @@ async def _doubao_send_async(text: str, timeout: float,
         return best
 
 
-def _on_work_page() -> bool:
-    """豆包有「对话」和「工作」两套页面, 只有工作页有模型芯片。
+_MODE_PROBE_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const R = e => e.getBoundingClientRect();
+  const inBottom = r => r.y > window.innerHeight * 0.65;
+  const chips = [...document.querySelectorAll('button')].filter(e => {
+    if (!vis(e)) return false;
+    const t = (e.innerText || '').trim();
+    const r = R(e);
+    return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
+      && t.length < 40 && r.width > 40 && r.width < 400
+      && r.height > 14 && r.height < 80 && inBottom(r);
+  });
+  // 对话页底部输入区有「对话 / 快速 / 专家」按钮；工作页是「本地电脑/模型芯片」
+  const dialogue = [...document.querySelectorAll('button')].some(e => {
+    if (!vis(e)) return false;
+    const t = (e.innerText || '').trim();
+    const r = R(e);
+    return ['对话', '快速', '专家'].includes(t) && inBottom(r)
+      && r.width > 20 && r.width < 220 && r.height > 14 && r.height < 80;
+  });
+  return JSON.stringify({chip: chips.length > 0, dialogue: dialogue});
+})()
+"""
 
-    `chrome://doubao-chat/chat`(对话) 右下角只有快速/专家; 工作页才有 18 个模型
-    和推理强度。用户手动切到对话页之后再投递, 驱动此前不会切回去, 直接报
-    「未找到豆包模型选择器芯片」(2026-12-13 端到端实测踩到)。
-    """
-    async def probe():
-        import websockets
-        url = _chat_url()
-        async with websockets.connect(url, open_timeout=8,
-                                      max_size=10 * 1024 * 1024) as ws:
-            await ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {
-                "expression": _CHIP_XY_JS, "returnByValue": True}}))
-            while True:
-                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=8))
-                if m.get("id") == 1:
-                    v = ((m.get("result") or {}).get("result") or {}).get("value")
-                    return bool(v)
+
+async def _probe_mode_async() -> str:
+    import websockets
+    async with websockets.connect(_chat_url(), open_timeout=8,
+                                  max_size=10 * 1024 * 1024) as ws:
+        await _doubao_focus_emulate(ws)
+        await ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                                  "params": {"expression": _MODE_PROBE_JS,
+                                             "returnByValue": True}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), timeout=8))
+            if m.get("id") == 1:
+                raw = ((m.get("result") or {}).get("result") or {}).get("value")
+                try:
+                    d = json.loads(raw or "{}")
+                except Exception:
+                    d = {}
+                if d.get("chip"):
+                    return "work"
+                if d.get("dialogue"):
+                    return "dialogue"
+                return "unknown"
+
+
+def page_mode() -> str:
+    """当前豆包页面模式: work / dialogue / unknown（按真实页面特征回读）。"""
     try:
-        return asyncio.run(probe())
+        return asyncio.run(_probe_mode_async())
     except Exception as e:
-        _dbg_doubao("work-page probe failed: %s" % str(e)[:80])
-        return False
+        _dbg_doubao("page_mode probe failed: %s" % str(e)[:80])
+        return "unknown"
+
+
+def _on_work_page() -> bool:
+    return page_mode() == "work"
 
 
 def ensure_work_page() -> bool:
@@ -716,16 +935,41 @@ def ensure_work_page() -> bool:
 
 
 def send_and_collect(text: str, timeout: float = POLL_TIMEOUT,
-                     skill: str | None = None) -> str:
+                     skill: str | None = None,
+                     keep_mode: str | None = None) -> str:
     """对外:投递任务并等待豆包回复。同步入口。
 
     skill: 先用斜杠菜单插入技能标签(真实按键), 再把 text 作为技能参数发送。
+    keep_mode="对话": 保持在对话页发送，不强制切工作页(简单问答用)。
     """
     with _doubao_lock:
         ensure_doubao()
-        # 用户可能停在「对话」页(没有模型芯片): 先切回工作页再投递
-        ensure_work_page()
+        # 用户可能停在「对话」页(没有模型芯片): 普通工作任务先切回工作页再投递
+        if keep_mode != "对话":
+            ensure_work_page()
         return asyncio.run(_doubao_send_async(text, timeout, skill=skill))
+
+
+def send_and_collect_follow_up(text: str, timeout: float = POLL_TIMEOUT,
+                               mode: str | None = None) -> str:
+    """续聊(同一任务/同一页面): 保留任务所用模式，不新建对话框/不强制工作页。"""
+    with _doubao_lock:
+        ensure_doubao()
+        if mode in ("对话", "工作"):
+            want_mode = "work" if mode == "工作" else "dialogue"
+            cur = "unknown"
+            for _attempt in range(4):
+                cur = page_mode()
+                if cur == want_mode:
+                    break
+                time.sleep(0.6)
+            if cur != want_mode:
+                # 绝不能为了“对齐模式”点新对话/新工作任务: 那会新建会话,
+                # 把同任务跟进拆成新任务; 直接拒绝盲发。
+                raise RuntimeError(
+                    "豆包当前不在「%s」模式页(实际=%s)，已拒绝续发以免新建任务"
+                    % (mode, cur))
+        return asyncio.run(_doubao_send_async(text, timeout))
 
 
 # ---------------- 模型选择(v2,2026-11-25 真鼠标方案调通) ----------------
@@ -855,9 +1099,15 @@ _FIND_ROW_JS = r"""
     const r = e.getBoundingClientRect();
     if (r.width < 150 || r.width > 600 || r.height < 20 || r.height > 90) return false;
     const t = (e.innerText || '').trim().replace(/\s+/g, ' ');
+    if (t === NAME) return true;
     if (!t.startsWith(NAME)) return false;
-    const rest = t.slice(NAME.length, NAME.length + 1);
-    return !rest || rest === ' ' || rest === '\n' || /\d/.test(rest);
+    const next = t.slice(NAME.length, NAME.length + 1);
+    if (!next || !/\s/.test(next)) return false;
+    const rest = t.slice(NAME.length).trim();
+    // 允许价格/活动后缀（如 0.95x / 1214 更新 0.01x / 限时优惠），
+    // 拒绝模型名继续后缀（Kimi K3.1 Pro 高速 / GLM 5.3 Flash）。
+    return /^[\d¥$]/.test(rest)
+        || /^(?:限时|免费|小额|升级|订阅|锁定|带锁|内测|专属|特惠|优惠|默认)/.test(rest);
   });
   // 优先可点击的 menuitem 外层；div 回落（旧版面板无 role）
   let rows = pick('[role="menuitem"]');
@@ -874,6 +1124,52 @@ _FIND_ROW_JS = r"""
   return JSON.stringify({vp_x: Math.round(r.x + r.width / 2),
                          vp_y: Math.round(r.y + r.height / 2),
                          text: (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 45)});
+})()
+"""
+
+_CHIP_CLICK_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const hits = [...document.querySelectorAll('button')].filter(e => {
+    if (!vis(e)) return false;
+    const t = (e.innerText || '').trim();
+    const r = e.getBoundingClientRect();
+    return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
+        && t.length < 40 && r.width > 40 && r.width < 400
+        && r.height > 14 && r.height < 80
+        && r.y > window.innerHeight * 0.65;
+  });
+  if (!hits.length) return 'none';
+  hits.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
+  hits[0].click();
+  return 'clicked';
+})()
+"""
+
+_CLICK_ROW_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const NAME = __NAME__;
+  const rows = [...document.querySelectorAll('div,[role=menuitem]')].filter(e => {
+    if (!vis(e)) return false;
+    const r = e.getBoundingClientRect();
+    if (r.width < 150 || r.width > 600 || r.height < 20 || r.height > 90) return false;
+    const t = (e.innerText || '').trim().replace(/\s+/g, ' ');
+    if (t === NAME) return true;
+    if (!t.startsWith(NAME)) return false;
+    const next = t.slice(NAME.length, NAME.length + 1);
+    if (!next || !/\s/.test(next)) return false;
+    const rest = t.slice(NAME.length).trim();
+    return /^[\d¥$]/.test(rest)
+        || /^(?:限时|免费|小额|升级|订阅|锁定|带锁|内测|专属|特惠|优惠|默认)/.test(rest);
+  });
+  if (!rows.length) return 'none';
+  rows.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return ra.height * ra.width - rb.height * rb.width;
+  });
+  rows[0].click();
+  return 'clicked';
 })()
 """
 
@@ -943,7 +1239,8 @@ def _find_main_hwnd():
             sz = ctypes.c_ulong(512)
             if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
                 return True
-            if "doubao" not in buf.value.lower():
+            img = buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if img != _pf().process_image.lower():
                 return True
         finally:
             kernel32.CloseHandle(h)
@@ -962,15 +1259,49 @@ def _find_main_hwnd():
 
 
 def _ensure_fg(hwnd) -> None:
+    """把豆包主窗置于前台后才允许真实鼠标；失败必须抛错，绝不误点他窗。"""
     import ctypes
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
     if user32.GetForegroundWindow() == hwnd:
         return
     if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, 9)
-        time.sleep(1)
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(1.2)
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        time.sleep(0.45)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    time.sleep(0.35)
+    if user32.GetForegroundWindow() == hwnd:
+        return
+    # 前台锁：把当前线程挂到当前前台线程与目标线程各一次（正确方向）
+    cur = kernel32.GetCurrentThreadId()
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tg_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = []
+    try:
+        for tid in (fg_tid, tg_tid):
+            if tid and tid != cur:
+                if user32.AttachThreadInput(cur, tid, True):
+                    attached.append(tid)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.3)
+    finally:
+        for tid in attached:
+            try:
+                user32.AttachThreadInput(cur, tid, False)
+            except Exception:
+                pass
+    time.sleep(0.35)
+    if user32.GetForegroundWindow() != hwnd:
+        raise RuntimeError(
+            "检测到用户操作：豆包窗口未能置前；已中止真实鼠标操作，避免误点其他窗口")
 
 
 def _phys(mm: dict, vx, vy):
@@ -1001,16 +1332,16 @@ def _verify_key(name: str) -> str:
 
 
 def _model_in_chip(chip: str, name: str) -> bool:
-    """模型全名边界匹配：Kimi K3 不能命中 Kimi K3.1 Pro。"""
+    """模型全名边界匹配：Kimi K3 不能命中 Kimi K3.1 Pro；
+    Kimi K3.1 Pro 也不能命中 Kimi K3.1 Pro 高速（芯片后缀只允许思考强度/自动）。"""
     c = chip or ""
     n = name or ""
     if not n:
         return False
     i = c.lower().find(n.lower())
     while i >= 0:
-        rest = c[i + len(n):]
-        # 芯片后缀是空格 + 档位，或行尾
-        if not rest or rest[0].isspace() or rest[0] in "\u4f4e\u4e2d\u9ad8\u6781\u6700":
+        rest = c[i + len(n):].strip()
+        if not rest or rest in ("低", "中", "高", "极高", "最高", "自动"):
             return True
         i = c.lower().find(n.lower(), i + 1)
     return False
@@ -1075,14 +1406,17 @@ def model_chain_for(text: str, complexity: str = "simple") -> list:
 
 
 async def _switch_model_async(full_name: str) -> str:
-    """真实鼠标切换豆包模型;成功返回 "verified:<芯片文本>"。"""
+    """CDP-first 切换豆包模型; 成功返回 "verified:<芯片文本>"。
+
+    2026-12-19 实测: CDP Input.dispatchMouseEvent 可后台点开模型面板, 元素级
+    `.click()` 可后台点中模型行。真实鼠标只在目标窗口**已在前台**时兜底,
+    绝不再为切模型抢用户焦点。
+    """
     import websockets
     hwnd = _find_main_hwnd()
-    if not hwnd:
-        raise RuntimeError("豆包窗口未找到(无法真实点击)")
-    _ensure_fg(hwnd)
     url = _chat_url()
     async with websockets.connect(url, open_timeout=10, max_size=20 * 1024 * 1024) as ws:
+        await _doubao_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -1103,9 +1437,23 @@ async def _switch_model_async(full_name: str) -> str:
             return await call("Runtime.evaluate",
                               {"expression": expr, "returnByValue": True})
 
+        async def cdp_click(vx, vy, settle: float = 0.12):
+            for typ in ("mousePressed", "mouseReleased"):
+                await call("Input.dispatchMouseEvent",
+                           {"type": typ, "x": float(vx), "y": float(vy),
+                            "button": "left", "clickCount": 1})
+                await asyncio.sleep(settle)
+
+        def fg_is_target() -> bool:
+            try:
+                import ctypes
+                return bool(hwnd) and int(ctypes.windll.user32.GetForegroundWindow()) == int(hwnd)
+            except Exception:
+                return False
+
         mm = json.loads(await ev(_WIN_METRICS_JS) or "{}")
         if not mm.get("ow"):
-            raise RuntimeError("豆包窗口度量读取失败")
+            mm = {}
 
         async def esc_panel():
             """Escape 关面板/子菜单,保证每次尝试都从干净状态开始(实测教训:
@@ -1124,9 +1472,7 @@ async def _switch_model_async(full_name: str) -> str:
 
         await esc_panel()
 
-        # 1) 真鼠标点芯片开面板(带重试;每次重试先 Escape 清场)
-        #    刚新建对话时页面还在渲染, 芯片要等一会儿才出现(2026-12-12 实测:
-        #    new_chat 后立刻切模型会报「未找到豆包模型选择器芯片」)。
+        # 1) CDP 点芯片开面板(无 OS 焦点输入); 刚新建任务时芯片延迟渲染,轮询等
         xy = None
         for _ in range(8):
             xy = await ev(_CHIP_XY_JS)
@@ -1136,57 +1482,74 @@ async def _switch_model_async(full_name: str) -> str:
         if not xy:
             raise RuntimeError("未找到豆包模型选择器芯片")
         c0 = json.loads(xy)
-        px, py = _phys(mm, c0["x"], c0["y"])
         opened = False
         for attempt in range(3):
-            _ensure_fg(hwnd)
             await esc_panel()
-            _real_click(px, py)
-            await asyncio.sleep(2.2)
+            # 刷新芯片坐标(布局可能随加载变化)
+            fresh_xy = await ev(_CHIP_XY_JS)
+            if fresh_xy:
+                try:
+                    c0 = json.loads(fresh_xy)
+                except Exception:
+                    pass
+            await cdp_click(c0["x"], c0["y"])
+            await asyncio.sleep(1.8)
             if await ev(_PANEL_OPEN_JS) is True:
                 opened = True
-                _dbg_doubao("panel open (attempt %d)" % (attempt + 1))
+                _dbg_doubao("panel open via cdp (attempt %d)" % (attempt + 1))
                 break
-            await asyncio.sleep(2.0)  # 上一个任务渲染中时,等页面静止再试
+            # JS 元素级 click 兜底(仍不碰 OS 焦点)
+            try:
+                if await ev(_CHIP_CLICK_JS) == "clicked":
+                    await asyncio.sleep(1.8)
+                    if await ev(_PANEL_OPEN_JS) is True:
+                        opened = True
+                        _dbg_doubao("panel open via js (attempt %d)" % (attempt + 1))
+                        break
+            except Exception:
+                pass
+            # 真实鼠标兜底: 仅当豆包本来就是前台(用户正在用),绝不抢焦点
+            if fg_is_target() and mm.get("ow"):
+                px, py = _phys(mm, c0["x"], c0["y"])
+                await esc_panel()
+                _real_click(px, py)
+                await asyncio.sleep(2.2)
+                if await ev(_PANEL_OPEN_JS) is True:
+                    opened = True
+                    _dbg_doubao("panel open via real click (attempt %d)" % (attempt + 1))
+                    break
+            await asyncio.sleep(1.0)
         if not opened:
-            raise RuntimeError("豆包模型面板未能打开(重试 3 次)")
+            raise RuntimeError("豆包模型面板未能打开(后台 CDP 重试 3 次; 未抢前台)")
+
+        # 等面板行渲染稳定
+        await asyncio.sleep(0.6)
 
         # 2) 找目标行(视口坐标)
-        row = await ev(_FIND_ROW_JS.replace("__NAME__", json.dumps(full_name)))
+        row = None
+        for _ in range(4):
+            row = await ev(_FIND_ROW_JS.replace("__NAME__", json.dumps(full_name)))
+            if row:
+                break
+            await asyncio.sleep(0.5)
         if not row:
             await esc_panel()
             raise RuntimeError("豆包模型列表里没有 %s" % full_name)
         rd = json.loads(row)
 
-        # 3) 点行: 新版面板接受元素级 click(2026-12-12 实测, 点完芯片即变);
-        #    先用它, 没生效再退回真实鼠标(旧版面板只认 isTrusted)。
-        await ev(r"""
-          (() => {
-            const NAME = __NAME__;
-            const vis = e => e.offsetParent !== null;
-            const rows = [...document.querySelectorAll('div,[role=menuitem]')].filter(e => {
-              if (!vis(e)) return false;
-              const r = e.getBoundingClientRect();
-              if (r.width < 150 || r.width > 600 || r.height < 20 || r.height > 90) return false;
-              const t = (e.innerText || '').trim().replace(/\s+/g, ' ');
-              if (!t.startsWith(NAME)) return false;
-              const rest = t.slice(NAME.length, NAME.length + 1);
-              return !rest || rest === ' ' || rest === '\n' || /\d/.test(rest);
-            });
-            if (!rows.length) return 'none';
-            rows.sort((a,b) => { const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect();
-              return ra.height*ra.width - rb.height*rb.width; });
-            rows[0].click();
-            return 'clicked';
-          })()
-        """.replace("__NAME__", json.dumps(full_name)))
+        # 3) 点行: 元素级 click 后台生效(2026-12-19 实测);
+        #    没生效再试 CDP 鼠标点行, 最后仅在前台时真实鼠标兜底
+        res = await ev(_CLICK_ROW_JS.replace("__NAME__", json.dumps(full_name)))
         await asyncio.sleep(2.0)
         chip_now = str(await ev(_CHIP_TEXT_JS) or "")
-        if not _model_in_chip(chip_now, full_name):
-            # 兜底: 真实鼠标点行中心(旧版面板)
+        if res != "clicked" or not _model_in_chip(chip_now, full_name):
+            await cdp_click(rd["vp_x"], rd["vp_y"])
+            await asyncio.sleep(1.8)
+            chip_now = str(await ev(_CHIP_TEXT_JS) or "")
+        if not _model_in_chip(chip_now, full_name) and fg_is_target() and mm.get("ow"):
             rpx, rpy = _phys(mm, rd["vp_x"], rd["vp_y"])
             _real_click(rpx, rpy)
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(2.5)  # 兜底: 真实鼠标点行中心(旧版面板)
 
         # 4) 订阅墙检测(点选需订阅模型会弹「升级豆包订阅」)
         body = str(await call("Runtime.evaluate", {
@@ -1252,20 +1615,18 @@ _EFFORT_LEVELS = {"low": "低", "medium": "中", "high": "高",
 
 
 async def _select_effort_async(effort: str) -> str:
-    """切豆包推理强度档;成功返回 "verified:<芯片文本>"。复用模型切换的
-    真实鼠标基建(esc 清场 → 点芯片开面板 → 点「推理强度」→ 点档位 → 回读)。"""
+    """CDP-first 切豆包推理强度档; 成功返回 "verified:<芯片文本>"。
+    面板用 CDP 打开, 档位用元素级 PointerEvent 点击(不移动真实光标/不抢焦点)。"""
     import websockets
     level = _EFFORT_LEVELS.get((effort or "").lower())
     if not level:
         raise RuntimeError("不支持的推理强度档: %s(可选 low/medium/high/ultra/max)"
                            % effort)
     hwnd = _find_main_hwnd()
-    if not hwnd:
-        raise RuntimeError("豆包窗口未找到(无法真实点击)")
-    _ensure_fg(hwnd)
     url = _chat_url()
     async with websockets.connect(url, open_timeout=10,
                                   max_size=20 * 1024 * 1024) as ws:
+        await _doubao_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -1288,9 +1649,23 @@ async def _select_effort_async(effort: str) -> str:
                               {"expression": expr, "returnByValue": True,
                                "awaitPromise": await_promise})
 
+        async def cdp_click(vx, vy, settle: float = 0.12):
+            for typ in ("mousePressed", "mouseReleased"):
+                await call("Input.dispatchMouseEvent",
+                           {"type": typ, "x": float(vx), "y": float(vy),
+                            "button": "left", "clickCount": 1})
+                await asyncio.sleep(settle)
+
+        def fg_is_target() -> bool:
+            try:
+                import ctypes
+                return bool(hwnd) and int(ctypes.windll.user32.GetForegroundWindow()) == int(hwnd)
+            except Exception:
+                return False
+
         mm = json.loads(await ev(_WIN_METRICS_JS) or "{}")
         if not mm.get("ow"):
-            raise RuntimeError("豆包窗口度量读取失败")
+            mm = {}
 
         async def esc_panel():
             for typ in ("keyDown", "keyUp"):
@@ -1301,8 +1676,7 @@ async def _select_effort_async(effort: str) -> str:
 
         await esc_panel()
 
-        # 1) 点芯片开模型面板(复用模型切换的坐标+开面板检测)
-        #    新对话渲染期间芯片会晚到, 轮询等待(同 select_model 的处理)
+        # 1) CDP 点芯片开模型面板(不抢焦点; 芯片晚到时轮询)
         xy = None
         for _ in range(8):
             xy = await ev(_CHIP_XY_JS)
@@ -1312,19 +1686,40 @@ async def _select_effort_async(effort: str) -> str:
         if not xy:
             raise RuntimeError("未找到豆包模型选择器芯片")
         c0 = json.loads(xy)
-        px, py = _phys(mm, c0["x"], c0["y"])
         opened = False
         for attempt in range(3):
-            _ensure_fg(hwnd)
             await esc_panel()
-            _real_click(px, py)
-            await asyncio.sleep(2.2)
+            fresh_xy = await ev(_CHIP_XY_JS)
+            if fresh_xy:
+                try:
+                    c0 = json.loads(fresh_xy)
+                except Exception:
+                    pass
+            await cdp_click(c0["x"], c0["y"])
+            await asyncio.sleep(1.8)
             if await ev(_PANEL_OPEN_JS) is True:
                 opened = True
                 break
-            await asyncio.sleep(2.0)
+            try:
+                if await ev(_CHIP_CLICK_JS) == "clicked":
+                    await asyncio.sleep(1.8)
+                    if await ev(_PANEL_OPEN_JS) is True:
+                        opened = True
+                        break
+            except Exception:
+                pass
+            if fg_is_target() and mm.get("ow"):
+                px, py = _phys(mm, c0["x"], c0["y"])
+                await esc_panel()
+                _real_click(px, py)
+                await asyncio.sleep(2.2)
+                if await ev(_PANEL_OPEN_JS) is True:
+                    opened = True
+                    break
+            await asyncio.sleep(1.0)
         if not opened:
-            raise RuntimeError("豆包模型面板未能打开(重试 3 次)")
+            raise RuntimeError("豆包模型面板未能打开(后台 CDP 重试 3 次; 未抢前台)")
+        await asyncio.sleep(0.6)
 
         # 2) 已是目标档 → 直接返回(推理强度行文本形如「推理强度 高 ›」)
         cur_row = await ev(_EFFORT_ROW_JS)
@@ -1505,6 +1900,21 @@ _NEW_CHAT_ITEM_JS = r"""
   })()
 """
 
+_NEW_CHAT_DIALOGUE_ITEM_JS = r"""
+  (() => {
+    const vis = e => { const r = e.getBoundingClientRect();
+      return r.width > 20 && r.height > 10; };
+    const els = [...document.querySelectorAll('[class*="sidebar_nav_item"]')]
+      .filter(e => vis(e) && (e.innerText || '').trim().startsWith('新对话'));
+    const fallback = els.length ? els : [...document.querySelectorAll('[class*="sidebar_nav_item"]')]
+      .filter(e => vis(e) && (e.innerText || '').trim().startsWith('新工作任务'));
+    if (!fallback.length) return null;
+    const r = fallback[0].getBoundingClientRect();
+    return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2,
+                           text: (fallback[0].innerText || '').trim().slice(0, 12)});
+  })()
+"""
+
 _CHIP_TEXT_SHORT_JS = r"""
   (() => {
     const vis = e => e.offsetParent !== null;
@@ -1526,11 +1936,13 @@ _CHAT_STATE_JS = ("JSON.stringify({href: location.href,"
                   " chip: " + _CHIP_TEXT_SHORT_JS + "})")
 
 
-async def _new_chat_async() -> bool:
+async def _new_chat_async(kind: str = "work") -> bool:
     import websockets
     url = _chat_url()
+    item_js = _NEW_CHAT_ITEM_JS if kind != "dialogue" else _NEW_CHAT_DIALOGUE_ITEM_JS
     async with websockets.connect(url, open_timeout=10,
                                   max_size=20 * 1024 * 1024) as ws:
+        await _doubao_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -1547,11 +1959,23 @@ async def _new_chat_async() -> bool:
                               {"expression": expr, "returnByValue": True})
 
         before = json.loads(await ev(_CHAT_STATE_JS) or "{}")
+
+        async def find_item():
+            # 应用刚重启/页面加载中时侧栏还没渲染，不能一次拿不到就放弃
+            for _ in range(15):
+                try:
+                    xy = await ev(item_js)
+                except Exception:
+                    xy = None
+                if xy:
+                    return json.loads(xy)
+                await asyncio.sleep(0.8)
+            return None
+
         for _ in range(3):
-            xy = await ev(_NEW_CHAT_ITEM_JS)
-            if not xy:
+            p = await find_item()
+            if not p:
                 return False
-            p = json.loads(xy)
             for typ in ("mousePressed", "mouseReleased"):
                 await call("Input.dispatchMouseEvent",
                            {"type": typ, "x": p["x"], "y": p["y"],
@@ -1560,17 +1984,41 @@ async def _new_chat_async() -> bool:
 
             async def fresh() -> bool:
                 after = json.loads(await ev(_CHAT_STATE_JS) or "{}")
-                # 新任务页判据: 没有消息、**且有模型芯片**(工作页才有芯片;
-                # 对话页只有快速/专家, 在那里切不了模型)
-                return bool(after.get("chip")) and after.get("msgs") == 0
+                try:
+                    mp = json.loads(await ev(_MODE_PROBE_JS) or "{}")
+                except Exception:
+                    mp = {}
+                # 新任务页判据: 没有消息 + 真实页面特征（工作页有模型芯片；
+                # 对话页有底部「对话/快速」按钮且无芯片）。加载中的空白页两者皆无，
+                # 必须等真正就绪，避免把加载态误判成切换成功。
+                if kind == "dialogue":
+                    return bool(mp.get("dialogue")) and not bool(mp.get("chip")) \
+                        and after.get("msgs") == 0
+                return bool(mp.get("chip") or after.get("chip")) \
+                    and after.get("msgs") == 0
 
             if await fresh():
                 return True
-            # CDP 点击没生效 → 真实鼠标(豆包不少控件只认 isTrusted 的系统点击)
+            # CDP 点击没生效 → JS 元素级点击兜底(仍不碰焦点)
+            try:
+                await ev("(()=>{const e=document.elementFromPoint(%d,%d);"
+                         "if(!e)return 'none';e.click();return 'clicked';})()"
+                         % (int(p["x"]), int(p["y"])))
+                await asyncio.sleep(1.8)
+                if await fresh():
+                    return True
+            except Exception:
+                pass
+            # 真实鼠标只作最后兜底, 且仅当豆包本来就在前台(绝不抢焦点)
             hwnd = _find_main_hwnd()
             if not hwnd:
                 continue
-            _ensure_fg(hwnd)
+            try:
+                import ctypes
+                if int(ctypes.windll.user32.GetForegroundWindow()) != int(hwnd):
+                    continue
+            except Exception:
+                continue
             mm = json.loads(await ev(_WIN_METRICS_JS) or "{}")
             if not mm.get("ow"):
                 continue
@@ -1589,10 +2037,60 @@ def new_chat() -> bool:
     判据 = 页面没有消息 且 模型芯片已出现。
     """
     try:
-        return bool(asyncio.run(_new_chat_async()))
+        return bool(asyncio.run(_new_chat_async("work")))
     except Exception as e:
         _dbg_doubao("new_chat failed: %s" % str(e)[:100])
         return False
+
+
+def new_chat_dialogue() -> bool:
+    """开一个全新的「对话」页聊天(无模型芯片, 适合简单问答)。"""
+    try:
+        return bool(asyncio.run(_new_chat_async("dialogue")))
+    except Exception as e:
+        _dbg_doubao("new_chat_dialogue failed: %s" % str(e)[:100])
+        return False
+
+
+def set_mode(mode: str) -> str:
+    """切换豆包「对话 / 工作」页面模式（功能信号回读校验）。"""
+    raw = str(mode or "").strip()
+    norm = {"chat": "对话", "对话": "对话", "simple": "对话", "简单": "对话",
+            "work": "工作", "工作": "工作", "complex": "工作", "复杂": "工作",
+            "auto": "工作", "自动": "工作"}.get(raw.lower(), raw)
+    if norm not in ("对话", "工作"):
+        raise RuntimeError("豆包模式只支持 对话/工作: %s" % raw[:40])
+
+    async def _go():
+        import websockets
+        want = "work" if norm == "工作" else "dialogue"
+        last = "unknown"
+        for _attempt in range(4):
+            try:
+                last = await _probe_mode_async()
+            except Exception:
+                last = "unknown"
+            if last == want:
+                return "already:" + norm
+            # 2026-12-19 实机: 豆包刚重启/页面加载中时 probe 是 unknown，不能把
+            # “无芯片”误判为对话页；必须点导航项并等真实页面特征就绪后再复核。
+            try:
+                ok = await _new_chat_async(want)
+            except Exception:
+                ok = False
+            if ok:
+                await asyncio.sleep(0.6)
+                try:
+                    last = await _probe_mode_async()
+                except Exception:
+                    last = "unknown"
+                if last == want:
+                    return "verified:" + norm
+            await asyncio.sleep(0.8)
+        raise RuntimeError(
+            "豆包模式切换未生效(仍不满足 %s 的页面特征; 实际=%s)" % (norm, last))
+
+    return asyncio.run(_go())
 
 
 # ---------------- 每日签到(接口型) ----------------
@@ -1778,7 +2276,8 @@ def checkin(quiet: bool = False) -> dict:
         ui = None
         try:
             import doubao_ui_checkin
-            ui = asyncio.run(doubao_ui_checkin.run_async(_chat_url()))
+            ui = asyncio.run(doubao_ui_checkin.run_async(
+                _chat_url(), process_image=_pf().process_image))
         except Exception as exc:
             ui = {"ok": False, "err": "ui_exc:%s" % str(exc)[:100]}
             _dbg_doubao("ui first exc: %s" % str(exc)[:80])
@@ -1802,7 +2301,7 @@ def checkin(quiet: bool = False) -> dict:
 def visibility() -> dict:
     """运行/CDP/窗口可见性(配置页执行体卡数据源,v2.3)。"""
     import winproc
-    exe = "Doubao.exe"
+    exe = _pf().process_image
     running = winproc.proc_running(exe)
     alive = cdp_alive(timeout=0.8)
     visible = bool(winproc.find_window(exe)) if (running or alive) else False
@@ -1865,30 +2364,63 @@ def stop() -> bool:
         url = _chat_url()
         async with websockets.connect(url, open_timeout=10,
                                       max_size=10 * 1024 * 1024) as ws:
+            await _doubao_focus_emulate(ws)
             eid = [0]
 
-            async def call(expr, mid=None):
+            async def rpc(method, params=None):
                 eid[0] += 1
-                cid = mid or eid[0]
-                await ws.send(json.dumps(
-                    {"id": cid, "method": "Runtime.evaluate",
-                     "params": {"expression": expr, "returnByValue": True}}))
+                cid = eid[0]
+                await ws.send(json.dumps({"id": cid, "method": method,
+                                          "params": params or {}}))
                 while True:
                     m = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
                     if m.get("id") == cid:
-                        return ((m.get("result") or {}).get("result") or {}) \
-                            .get("value")
+                        return m.get("result") or {}
+
+            async def call(expr, _mid=None):
+                res = await rpc("Runtime.evaluate",
+                                {"expression": expr, "returnByValue": True})
+                return (res.get("result") or {}).get("value")
+
+            async def cdp_click(vx, vy):
+                for typ in ("mousePressed", "mouseReleased"):
+                    await rpc("Input.dispatchMouseEvent",
+                              {"type": typ, "x": float(vx), "y": float(vy),
+                               "button": "left", "clickCount": 1})
+                    await asyncio.sleep(0.12)
+
+            async def wait_stopped():
+                for _ in range(6):
+                    await asyncio.sleep(0.8)
+                    now = await _read(call, 3)
+                    if not now or now.get("err") or not _is_stop_icon(now):
+                        return True
+                return False
 
             info = await _read(call, 1)
             if not info or info.get("err") or not _is_stop_icon(info):
                 return False  # 不在生成态(按钮还是发送箭头)
 
-            # 真实鼠标需要: 窗口可见 + 前台 + 点击点属于豆包
+            # 1) CDP 鼠标点击停止钮: 不算 OS 焦点, 后台即可生效优先走这条
+            await cdp_click(info["x"] + info["w"] / 2,
+                            info["y"] + info["h"] / 2)
+            if await wait_stopped():
+                _stop_event().set()
+                return True
+            now = await _read(call, 4)
+            if not now or now.get("err") or not _is_stop_icon(now):
+                _stop_event().set()
+                return True
+
+            # 2) 真实鼠标兜底: 仅当豆包本来就是前台(绝不抢焦点)
             hwnd = _find_main_hwnd()
             if not hwnd:
                 return False
-            _ensure_fg(hwnd)
-            if int(ctypes.windll.user32.GetForegroundWindow()) != int(hwnd):
+            try:
+                if int(ctypes.windll.user32.GetForegroundWindow()) != int(hwnd):
+                    _dbg_doubao("stop: target not foreground; skip real click")
+                    return False
+            except Exception:
                 return False
             m = await call(
                 "JSON.stringify({sx:window.screenX,sy:window.screenY,"
@@ -1913,13 +2445,9 @@ def stop() -> bool:
             u.mouse_event(2, 0, 0, 0, 0)
             time.sleep(0.12)
             u.mouse_event(4, 0, 0, 0, 0)
-
-            # 确认生效: 图标变回发送箭头(或按钮消失)
-            for _ in range(6):
-                await asyncio.sleep(0.8)
-                now = await _read(call, 3)
-                if not now or now.get("err") or not _is_stop_icon(now):
-                    return True
+            if await wait_stopped():
+                _stop_event().set()
+                return True
             return False
 
     try:

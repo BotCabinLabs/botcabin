@@ -63,7 +63,7 @@ let lastActive = null
 
 function close() {
   if (busy.value) return
-  // confirm 弹窗: 关闭/ESC/点遮罩一律按「取消」回给调用方
+  // confirm 弹窗: 关闭/Esc/点遮罩一律按「取消」回给调用方
   closeDialog(false)
 }
 
@@ -135,7 +135,7 @@ watch(dialog, async (d) => {
     document.body.style.overflow = 'hidden'
     document.addEventListener('keydown', onKey)
     await nextTick()
-    // confirm 弹窗默认聚焦「取消」: 回车/误触不应该直接确认有副作用的操作
+    // confirm 弹窗默认聚焦「取消」: Enter/误触不应该直接确认有副作用的操作
     const first = panel.value && panel.value.querySelector(
       isConfirm.value ? '.fb-btn.safe' : '.fb-btn.primary, .fb-btn')
     if (first) first.focus()

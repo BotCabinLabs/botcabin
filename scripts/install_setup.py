@@ -8,10 +8,11 @@
   3. 校验 Python 与 websockets 依赖
   4. 若包内带配对码(pair.code),向商店核销换取本机隧道令牌
   5. 创建桌面快捷方式「打开控制台」+「启动 BotCabin 守护」
-  6. 默认写开机自启(控制台/签到;已配对时连 relay 一起), 拉起控制台并打开页面
+  6. 不默认写开机自启(用户可在控制台「设置 → 启动选项」按需开启), 拉起控制台并打开页面
 
 守护(语音隧道)仍按需由用户/配对流程启动; 没有小智设备的用户不需要它。
-安装参数: --no-autostart 跳过自启; --no-shortcuts 跳过桌面快捷方式(干净环境验收);
+安装参数: --autostart 安装时同时写开机自启(可选, 默认关闭; 用户随时可在设置页开关);
+--no-autostart 兼容旧参数(默认即关闭); --no-shortcuts 跳过桌面快捷方式(干净环境验收);
 --listen HOST:PORT [--listen-token] 自建后台模式。
 """
 from __future__ import annotations
@@ -45,6 +46,7 @@ WORKBUDDY_MCP_PATHS = [
 LISTEN = ""
 LISTEN_TOKEN = ""
 NO_AUTOSTART = False
+AUTOSTART_OPTIN = False  # 默认不强制开机自启; --autostart 才写入, 设置页随时可开关
 NO_SHORTCUTS = False   # 干净环境/CI 验收用: 不碰真实桌面快捷方式
 NO_LAUNCH = False      # 验收用: 不启动服务/不开浏览器
 NO_BROWSER = False     # EXE 安装器: 启动服务, 但由安装器完成页打开浏览器
@@ -660,13 +662,14 @@ def _config_has_endpoint() -> bool:
 
 
 def step5b_autostart() -> None:
-    """安装即完成开机自启(2026-12-05 用户要求"一次装好"):
-    · 控制台/签到调度 —— 总是注册(无设备用户也需要后台签到与后台任务);
-    · relay 守护 —— 仅当已配对/已配接入点才注册(没有语音入口时它无事可做)。
-    可用 --no-autostart 关闭; 用户随时可在控制台「设置」里关掉。
+    """可选的 Windows 开机自启(用户显式选择后才写入)。
+
+    默认不写任何开机启动项: 是否开机运行由用户在控制台「设置 → 启动选项」
+    自己开关(写/删 HKCU Run)。安装时只有传 `--autostart` 才代为开启一次;
+    `--no-autostart` 保持兼容(等同默认关闭)。
     """
-    if NO_AUTOSTART:
-        out("[4.5/5] 按参数跳过开机自启(可在控制台设置页手动开启)")
+    if NO_AUTOSTART or not AUTOSTART_OPTIN:
+        out("[4.5/5] 未开启开机自启(默认关闭; 可在控制台「设置」按需开启/关闭)")
         return
     try:
         import winreg
@@ -697,9 +700,9 @@ def step5b_autostart() -> None:
                     winreg.DeleteValue(key, legacy)
                 except FileNotFoundError:
                     pass
-        out("[4.5/5] 已设为开机自启:控制台/签到"
+        out("[4.5/5] 已按参数设为开机自启:控制台/签到"
             + (" + 语音守护" if (LISTEN or _config_has_endpoint()) else "")
-            + "(可在控制台「设置」关闭)")
+            + "(可在控制台「设置」随时关闭)")
     except OSError as e:
         out(f"[4.5/5] 开机自启设置失败(可在控制台手动开启):{e}")
 
@@ -816,13 +819,16 @@ def step6_start() -> None:
 
 
 def main() -> None:
-    global LISTEN, LISTEN_TOKEN, NO_AUTOSTART, NO_SHORTCUTS
+    global LISTEN, LISTEN_TOKEN, NO_AUTOSTART, AUTOSTART_OPTIN, NO_SHORTCUTS
     global NO_LAUNCH, NO_BROWSER, SKIP_DEPS, SKIP_SELFCHECK, SKIP_MIGRATE, LOG_PATH, TARGET
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     argv = sys.argv[1:]
+    if "--autostart" in argv:
+        AUTOSTART_OPTIN = True
     if "--no-autostart" in argv:
         NO_AUTOSTART = True
+        AUTOSTART_OPTIN = False
     if "--no-shortcuts" in argv:
         NO_SHORTCUTS = True
     if "--no-launch" in argv:

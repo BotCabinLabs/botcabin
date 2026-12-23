@@ -30,10 +30,44 @@ import time
 from pathlib import Path
 
 PLUGINS_DIR = Path(__file__).resolve().parent / "plugins"
+# beta.3 B3-06: 启用/默认状态覆盖层放在数据目录, 更新 EXE/重装插件文件不重置
+# 用户选择。manifest 里的 enabled/default 只作为初始值。
+DATA = Path(__file__).resolve().parent.parent / "data"
+STATE_FILE = DATA / "plugins_state.json"
 _lock = threading.Lock()
 _cache: dict | None = None
 _cache_ts: float = 0.0
 RELOAD_INTERVAL = 5.0  # 秒;目录有变化自动重载(丢文件即插,免重启守护)
+
+
+def _load_state() -> dict:
+    try:
+        if not STATE_FILE.is_file():
+            return {}
+        d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(state: dict) -> bool:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _apply_overlay(m: dict, state: dict) -> dict:
+    ent = state.get(m.get("name"))
+    if isinstance(ent, dict):
+        if "enabled" in ent:
+            m["enabled"] = bool(ent.get("enabled"))
+        if "default" in ent:
+            m["default"] = bool(ent.get("default"))
+    return m
 
 
 def plugins_dir() -> Path:
@@ -71,11 +105,12 @@ def load_plugins(force: bool = False) -> dict:
         if not force and _cache is not None and (now - _cache_ts) < RELOAD_INTERVAL:
             return _cache
         out: dict = {}
+        state = _load_state()
         try:
             for p in sorted(plugins_dir().glob("*.plugin.json")):
                 m = _parse_manifest(p)
                 if m and m["name"] not in out:
-                    out[m["name"]] = m
+                    out[m["name"]] = _apply_overlay(m, state)
         except Exception:
             pass
         _cache = out
@@ -187,14 +222,65 @@ def set_plugin_enabled(name: str, enabled: bool) -> dict:
     dst = plugins_dir() / ("%s.plugin.json" % name)
     if not dst.exists():
         return {"ok": False, "message": "插件 %s 未安装" % name}
+    state = _load_state()
+    ent = state.get(name) if isinstance(state.get(name), dict) else {}
+    ent["enabled"] = bool(enabled)
+    state[name] = ent
+    if not _save_state(state):
+        return {"ok": False, "message": "保存插件状态失败"}
+    load_plugins(force=True)
+    return {"ok": True, "name": name, "enabled": bool(enabled)}
+
+
+def set_plugin_default(name: str, default: bool = True) -> dict:
+    """设/清插件执行体的默认标记(写数据目录覆盖层, 不写 manifest/内置表)。
+
+    default=True 时清掉其它插件的 default; 内置表的 default 由调用方
+    (agent_router.set_default) 负责清掉, 保证全局只有一个默认执行体。
+    """
+    pdir = plugins_dir()
+    target = pdir / ("%s.plugin.json" % name)
+    if not target.exists():
+        return {"ok": False, "message": "插件 %s 未安装" % name}
     try:
-        m = json.loads(dst.read_text(encoding="utf-8"))
-        m["enabled"] = bool(enabled)
-        dst.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+        state = _load_state()
+        names = set(load_plugins().keys())
+        for p in sorted(pdir.glob("*.plugin.json")):
+            try:
+                m = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(m, dict) and m.get("name"):
+                    names.add(str(m["name"]).strip().lower())
+            except Exception:
+                continue
+        for n in names:
+            ent = state.get(n) if isinstance(state.get(n), dict) else {}
+            ent["default"] = bool(default and n == name)
+            state[n] = ent
+        if not _save_state(state):
+            return {"ok": False, "message": "保存插件状态失败"}
     except Exception as e:
         return {"ok": False, "message": "修改失败:%s" % e}
     load_plugins(force=True)
-    return {"ok": True, "name": name, "enabled": bool(enabled)}
+    return {"ok": True, "name": name, "default": bool(default)}
+
+
+def clear_plugin_defaults() -> int:
+    """清除所有插件在覆盖层中的 default 标记(切回内置默认执行体时用)。"""
+    changed = 0
+    try:
+        state = _load_state()
+        for n, ent in list(state.items()):
+            if isinstance(ent, dict) and ent.get("default"):
+                ent = dict(ent)
+                ent["default"] = False
+                state[n] = ent
+                changed += 1
+        if changed:
+            _save_state(state)
+            load_plugins(force=True)
+    except Exception:
+        return 0
+    return changed
 
 
 def uninstall_plugin(name: str) -> dict:
@@ -205,6 +291,10 @@ def uninstall_plugin(name: str) -> dict:
         dst.unlink()
     except Exception as e:
         return {"ok": False, "message": "删除失败:%s" % e}
+    state = _load_state()
+    if name in state:
+        state.pop(name, None)
+        _save_state(state)
     load_plugins(force=True)
     return {"ok": True, "name": name}
 

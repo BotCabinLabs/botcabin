@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from cdp_driver import _spawn_detached, _dbg  # 复用:脱离启动/日志
+import result_judge
 
 CB_PORT = 9223
 CB_HOST = "127.0.0.1"  # 唯一允许的 CDP 地址(本机回环,常量)
@@ -37,6 +38,8 @@ CB_EXE_CANDIDATES = [
     Path(os.environ.get("ProgramFiles(x86)", "")) / "CodeBuddy CN" / "CodeBuddy.exe",
 ]
 POLL_TIMEOUT = 180
+# 控制面 stop() 置位；正在轮询的回合据此走 TurnJudge stopped 分支（B3-01）
+_STOP_REQUEST = threading.Event()
 
 # 回复净化(2026-11-29): chatMessageBox 容器里混着 UI 统计行,剥离后只留正文
 import re as _re_mod
@@ -161,12 +164,45 @@ def cb_running() -> bool:
     return any(_proc_image_path(n) for n in CB_EXE_NAMES)
 
 
+def _cb_exe_from_uninstall(display: str, values: dict):
+    """从卸载条目(显示名 + DisplayIcon/InstallLocation)取 CodeBuddy 主程序。
+    2026-12-21: Inno 安装的 CodeBuddy CN 条目可能没有 DisplayName, 只有
+    DisplayIcon/InstallLocation 指向 CodeBuddy CN.exe —— 不能再只看 DisplayName。
+    """
+    joined = " ".join([str(display or "")] + [str(v or "") for v in values.values()]).lower()
+    if "codebuddy" not in joined:
+        return None
+    for vname in ("DisplayIcon", "InstallLocation"):
+        v = values.get(vname)
+        if not v:
+            continue
+        raw = str(v).split(",")[0].strip().strip('"').strip()
+        if not raw:
+            continue
+        cand = Path(raw)
+        if cand.suffix.lower() == ".exe" and cand.exists():
+            return cand
+        if cand.is_dir():
+            for cname in CB_EXE_NAMES:
+                c2 = cand / cname
+                if c2.exists():
+                    return c2
+    return None
+
+
 def _find_cb_exe():
     """CodeBuddy 可执行文件发现:进程路径 → 注册表卸载条目 → 常见路径兜底。"""
     for name in CB_EXE_NAMES:
         p = _proc_image_path(name)
         if p:
             return Path(p)
+    try:
+        import agent_discovery
+        hit = agent_discovery.find_exe("codebuddy")
+        if hit:
+            return Path(hit)
+    except Exception:
+        pass
     import winreg
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for base in (r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -185,17 +221,19 @@ def _find_cb_exe():
                         break
                     try:
                         with winreg.OpenKey(key, sub) as sk:
-                            display = (winreg.QueryValueEx(sk, "DisplayName")[0] or "")
-                            if "codebuddy" not in display.lower():
-                                continue
+                            try:
+                                display = winreg.QueryValueEx(sk, "DisplayName")[0] or ""
+                            except OSError:
+                                display = ""
+                            vals = {}
                             for vname in ("DisplayIcon", "InstallLocation"):
                                 try:
-                                    v = winreg.QueryValueEx(sk, vname)[0] or ""
+                                    vals[vname] = winreg.QueryValueEx(sk, vname)[0] or ""
                                 except OSError:
-                                    continue
-                                cand = Path(v.strip('"').split(",")[0])
-                                if cand.suffix.lower() == ".exe" and cand.exists():
-                                    return cand
+                                    pass
+                            hit = _cb_exe_from_uninstall(display, vals)
+                            if hit is not None:
+                                return hit
                     except OSError:
                         continue
     # 便携版/自定义目录:扫盘根浅层找 */CodeBuddy/CodeBuddy.exe
@@ -225,11 +263,12 @@ def _kill_cb() -> None:
     import subprocess
     for name in CB_EXE_NAMES:
         subprocess.run(["taskkill", "/IM", name, "/F"],
-                       capture_output=True, text=True, shell=False)
+                       capture_output=True, text=True, shell=False,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def _bring_to_front() -> None:
-    """把 CodeBuddy 主窗口带到前台(按进程路径找窗口,标题无关)。"""
+def _bring_to_front(activate: bool = True) -> None:
+    """把 CodeBuddy 主窗口带到前台；activate=False 仅无激活恢复最小化窗口。"""
     import ctypes
     user32 = ctypes.windll.user32
     k32 = ctypes.windll.kernel32
@@ -273,13 +312,20 @@ def _bring_to_front() -> None:
     user32.EnumWindows(proto(_cb), 0)
     titled = [h for h, t in hit if t]
     hwnds = titled or [h for h, _ in hit]
-    if hwnds:
-        if user32.GetForegroundWindow() == hwnds[0]:
-            return
-        user32.ShowWindow(hwnds[0], 9)  # SW_RESTORE
-        time.sleep(0.2)
-        user32.SetForegroundWindow(hwnds[0])
-        time.sleep(0.3)
+    if not hwnds:
+        return
+    hwnd = hwnds[0]
+    if user32.GetForegroundWindow() == hwnd:
+        return
+    if not activate:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE: 只显示不抢键盘焦点
+            time.sleep(0.4)
+        return
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    time.sleep(0.2)
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.3)
 
 
 async def _dismiss_trust_dialog() -> None:
@@ -326,9 +372,9 @@ def _run_dismiss_trust_dialog() -> None:
 
 
 def ensure_cb() -> str:
-    """保证 CodeBuddy 以调试口运行、窗口在前台。"""
+    """保证 CodeBuddy 以调试口运行；默认不抢前台焦点。"""
     if cdp_alive():
-        _bring_to_front()
+        _bring_to_front(activate=False)
         return "cdp-ready"
     exe = _find_cb_exe()
     if not exe:
@@ -361,7 +407,7 @@ def ensure_cb() -> str:
     while time.time() < deadline:
         time.sleep(2)
         if cdp_alive():
-            _bring_to_front()
+            _bring_to_front(activate=False)
             try:
                 _run_dismiss_trust_dialog()
             except Exception:
@@ -753,8 +799,16 @@ _POLL_JS = r"""
       // 执行体仍在产出: 输入框上的「停止生成」按钮可见
       // (send-button-module_stopConfirm_*; 2026-12-14 实测: 工具步骤期间一直在,
       // 正文出完才消失 —— 比文本里的过渡词可靠)。
-      const running = [...d.querySelectorAll('[class*="stop" i]')]
-        .some(e => shown(e) && /stop/i.test(String(e.className || '')));
+      // 2026-12-19 实机: 不能粗匹配 class*="stop" —— 模型参数浮层里的滑杆刻度
+      // discrete-slider-module_stops_* 也会命中，导致永远 running 直到超时；
+      // 只认真实停止按钮（stopConfirm/stopGenerate 类或含“停止”的 aria-label）。
+      const running = [...d.querySelectorAll(
+          '[class*="stopConfirm" i],[class*="stopGenerate" i],'
+          + '[aria-label*="停止"],[aria-label*="stop" i]')]
+        .some(e => shown(e) && (
+          /stopConfirm|stopGenerate/i.test(String(e.className || '')) ||
+          /停止|stop/i.test((e.getAttribute('aria-label') || '') + ' '
+                            + (e.textContent || '').slice(0, 40))));
       // ① 最准: 最后一个 AI 正文容器(assistantTextContent)里的 markdown 块。
       //    2026-12-13 实测: [class*="chatMessageBox"] 是**整个虚拟列表**, 直接取
       //    它的 innerText 会把提问/时间/「已完成 5s」/积分/相对时间全带出来
@@ -812,6 +866,56 @@ _POLL_JS = r"""
 """
 
 
+# 页面级阻塞提示(2026-12-20 实机): CodeBuddy 积分/额度耗尽时, 对话里只插一条提示
+# 文案("您账户下可用的积分额度已耗尽，升级会员继续完成任务"), 不进 assistantTextContent
+# 容器 —— 轮询只盯"最后一条消息容器"会一直等回复, 直到 450s 超时判成普通超时。
+# 每轮顺手扫可见文档, 命中即快速失败, 上层 classify 为 QUOTA_EXHAUSTED。
+_NOTICE_JS = """
+  (() => {
+    try {
+      const pats = ["账户下可用的积分额度已耗尽", "积分额度已耗尽", "升级会员继续完成任务",
+                    "升级套餐继续完成", "今日免费次数已用完", "积分不足，请充值"];
+      const docs = [];
+      for (let i = 0; i < window.frames.length; i++) {
+        try { docs.push(window.frames[i].document); } catch (e) {}
+      }
+      docs.push(document);
+      for (const d of docs) {
+        const t = (d.body && d.body.innerText) || "";
+        for (const p of pats) {
+          const i = t.indexOf(p);
+          if (i >= 0) {
+            const seg = t.slice(Math.max(0, i - 30), i + p.length + 30);
+            const line = (seg.split(/\\n+/).find(x => x.indexOf(p) >= 0) || p).trim();
+            return line.slice(0, 120);
+          }
+        }
+      }
+    } catch (e) {}
+    return "";
+  })()
+"""
+
+
+def _cb_turn_snapshot(val: str, running: bool, *, waiting: bool = False,
+                      error: str = "") -> dict:
+    """CodeBuddy DOM 观测 -> TurnJudge 快照（B3-01 T3）。
+
+    任意正文都可能是正常答案，因此调用方的 TurnJudge 关闭候选失败标记检查，
+    错误只通过页面级提示字段（error）与等待卡片（waiting）进入判定。
+    """
+    running = bool(running)
+    return {
+        "streaming": running,
+        "waiting": bool(waiting),
+        "error": str(error or ""),
+        "final": "",
+        "candidate_text": "" if running else str(val or ""),
+        "aborted": False,
+        "timed_out": False,
+    }
+
+
 def _poll_verdict(val: str, n_now: int, running: bool, prev: str,
                   fresh_seen: bool, baseline: str, base_n: int,
                   prompt_head: str, text: str) -> tuple[str, bool]:
@@ -834,8 +938,13 @@ def _poll_verdict(val: str, n_now: int, running: bool, prev: str,
     # 只拒绝"几乎就是提问本身"的候选。答案常常紧跟在提问后面, 长提问
     # (3.6k 字) 下回显+短答案总长可能只比提问多几十字 —— 用 +80 的
     # 余量会把它误判成提问(实测长文题空回复)。
-    if prompt_head and stripped.startswith(prompt_head) \
-            and len(stripped) < len(text) + 16:
+    # 2026-12-20 实机: 原始前缀比对会被 DOM 渲染打败 —— 回显把换行渲染成空行
+    # (「[原任务上下文]\n原任务：…」→「[原任务上下文]\n\n原任务：…」),
+    # startswith 失败 → 把提问回显当回复, 十几秒就把任务标 done(回复=提问)。
+    # 归一化空白后再比前缀与长度。
+    _sq = lambda s: _re_mod.sub(r"\s+", "", s or "")
+    if prompt_head and _sq(stripped).startswith(_sq(prompt_head)) \
+            and len(_sq(stripped)) < len(_sq(text)) + 16:
         return "wait", fresh_seen       # 只有提问, 回答还没出来
     if val == prev:
         return "done", fresh_seen
@@ -847,6 +956,7 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
                                      keep_attachments: bool = False) -> str:
     import websockets
 
+    _STOP_REQUEST.clear()
     target = await _find_chat_target()
     if not target:
         await _open_chat_view()
@@ -856,6 +966,18 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
 
     async with websockets.connect(target["webSocketDebuggerUrl"],
                                   max_size=30 * 1024 * 1024) as ws:
+        # 2026-12-19 免焦点渲染保活: 后台被遮挡时页面 visibilityState=hidden,
+        # 用 CDP 焦点模拟让页面保持可见可渲染(不抢 OS 前台/焦点).
+        try:
+            await ws.send(json.dumps({
+                "id": 0, "method": "Emulation.setFocusEmulationEnabled",
+                "params": {"enabled": True}}))
+            while True:
+                _fm = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                if _fm.get("id") == 0:
+                    break
+        except Exception:
+            pass
         eid = 0
 
         async def call(method, params=None):
@@ -876,13 +998,20 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
                     (r["exceptionDetails"].get("exception") or {}).get("description", "")[:200])
             return (r.get("result") or {}).get("value")
 
-        # 0) 前置 + 基线(发送前最后一个**可见**消息容器的文本)
-        _bring_to_front()
+        # 0) 默认不碰 OS 焦点：正常后台可见窗口直接走 CDP；
+        #    仅页面被最小化/隐藏时无激活恢复窗口后再激活页面。
         try:
-            await call("Page.bringToFront")
+            vis_cb = await ev("document.visibilityState")
         except Exception:
-            pass
-        await asyncio.sleep(0.5)
+            vis_cb = "visible"
+        if vis_cb != "visible":
+            _bring_to_front(activate=False)
+            await asyncio.sleep(0.5)
+            try:
+                await call("Page.bringToFront")
+            except Exception:
+                pass
+            await asyncio.sleep(0.4)
         try:
             base = json.loads(await ev(_BASE_JS) or "{}")
         except (ValueError, TypeError):
@@ -935,7 +1064,12 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
                     return "ok"
                 return "unknown"
 
-            sent_js = _sent_js(json.dumps(text.strip()[:24]))
+            # 2026-12-19 实机: 多行推进文本的前 24 字可能包含换行，UI 会把
+            # 换行渲染成空行，导致发送自检找不到标记、误判“发送未生效”并重试；
+            # 用第一个非空行做标记（无换行，稳定出现在用户气泡里）。
+            _head = next((ln.strip() for ln in (text or "").splitlines()
+                          if ln.strip()), (text or "").strip())
+            sent_js = _sent_js(json.dumps(_head[:24]))
             sent = "no"
             for method in ("js-enter", "cdp-enter", "click-send"):
                 await try_send(method)
@@ -974,32 +1108,80 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
         deadline = time.time() + timeout
         prev = ""
         fresh_seen = False    # AI 正文条数已超过发送前: 确实来了新回复
+        last_candidate = ""
+        last_seen_text = ""   # 流式中最后看到的非空正文（超时时作为部分结果）
+        # B3-01 T3: 与 Trae 共用 TurnJudge 判定终态；2 次稳定语义由
+        # stable_threshold=1（第 2 次相同观测即 done）承载。
+        judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=1,
+                                       check_candidate_markers=False)
         while time.time() < deadline:
             await asyncio.sleep(4)
+            if _STOP_REQUEST.is_set():
+                jr = judge.observe({"aborted": True, "streaming": False,
+                                    "candidate_text": last_candidate})
+                if jr.get("status") == "stopped":
+                    err = RuntimeError("用户已停止当前回合")
+                    err.partial_text = jr.get("text") or ""
+                    err.stopped = True
+                    raise err
             raw = await ev(_POLL_JS)
             try:
                 pv = json.loads(raw) if isinstance(raw, str) else (raw or {})
             except Exception:
                 pv = {"n": 0, "text": str(raw or "")}
             val = (pv.get("text") or "").strip()
+            if val and not _is_transient(val):
+                last_seen_text = val
             if not pv.get("run"):
                 # 执行体停下提问: 「等你回答」卡片在 = 这一轮到此为止, 把题目和
                 # 选项并进回复交给分叉策略(不等"连续两轮稳定", 卡片本身就是终态)。
                 ask = await _ask_state(ev)
                 if ask.get("present"):
-                    return _clean_reply(_compose_ask(val, ask))
+                    jr = judge.observe(
+                        _cb_turn_snapshot(val, False, waiting=True))
+                    if jr.get("status") == "waiting_user":
+                        return _clean_reply(_compose_ask(val, ask))
+                # 页面级阻塞提示(额度/积分耗尽等): 等下去只会白等到超时, 立即失败
+                _notice = ""
+                try:
+                    _notice = await ev(_NOTICE_JS) or ""
+                except Exception:
+                    _notice = ""
+                if _notice:
+                    jr = judge.observe(
+                        _cb_turn_snapshot("", False, error=_notice))
+                    if jr.get("status") == "failed":
+                        raise RuntimeError(
+                            "CodeBuddy 积分额度不足(页面提示): %s" % _notice)
             # 2026-12-14: 必须等「停止生成」按钮消失且文本连续两轮不变才算完成。
             # 一轮回答会分多段渲染(「我先检查一下」→ 工具步骤 → 最终回复), 旧逻辑
             # "条数一增加就返回"会把中间一段当成最终回复, 执行体后面的提问就丢了。
             action, fresh_seen = _poll_verdict(
                 val, int(pv.get("n") or 0), bool(pv.get("run")), prev,
                 fresh_seen, baseline, base_assist_n, prompt_head, text)
-            if action == "done":
+            if action != "wait" and val:
+                last_candidate = val
+            jr = judge.observe(_cb_turn_snapshot(
+                val if action != "wait" else "", bool(pv.get("run"))))
+            if action == "done" and jr.get("status") == "done":
                 if baseline and val.startswith(baseline):
                     val = val[len(baseline):].strip() or val
                 return _clean_reply(val)
             prev = val if action == "again" else ""
-        return ""
+        # 2026-12-18 实机: 复杂 skill 任务 194s 才落盘，180s 超时旧实现返回空串，
+        # 上层把空回复当 done（任务假成功）；改为明确抛出超时，让任务落 failed。
+        partial_src = last_candidate or last_seen_text
+        if partial_src and baseline and partial_src.startswith(baseline):
+            partial_src = partial_src[len(baseline):].strip() or partial_src
+        jr = result_judge.timeout_result(partial_src)
+        partial = jr.get("text") or "" if jr.get("status") == "uncertain" else ""
+        if partial:
+            raise result_judge.PartialTimeout(
+                "CodeBuddy 回复超时(%.0fs)，仅采集到部分正文" % timeout,
+                partial_text=partial, error_code=jr.get("error_code") or "TIMEOUT",
+                uncertain=True)
+        raise TimeoutError(
+            "CodeBuddy 回复超时(%.0fs)，未拿到最终回复" % timeout)
 
 
 async def _select_model_async(name_prefix: str) -> str:
@@ -1177,20 +1359,42 @@ async def _select_model_async(name_prefix: str) -> str:
 
         # 点击选项：优先 DOM click 到 modelItem 行（叶子/mouse 点击在 2026-12
         # 版本不会触发切换）；DOM 失败再退回真实鼠标。
+        # 2026-12-21 实机: 不能按"整帧第一个同名叶子"找 —— 聊天帧里旧回复的模型芯片
+        # (cb-turn-model-chip__name)、别处触发器都可能写着同一个 "Hy4 flash", 排在
+        # 下拉项前面; 点到它们不会报错、芯片却仍是旧模型(切免费档失败 readback=GLM-5.4)。
+        # 用上面 scan 给的下拉项坐标就近认叶子, 且只点带 modelItem 的行。
         clicked = await call("Runtime.evaluate", {
             "expression": """
             (() => {
               const NAME = __NAME__;
-              const d0 = window.frames[0].document;
-              const el = [...d0.querySelectorAll('*')]
-                .filter(e => !e.children.length)
-                .find(e => (e.textContent || '').trim() === NAME);
+              const X = __X__, Y = __Y__;
+              const docs = [];
+              for (let i = 0; i < window.frames.length; i++) {
+                try { docs.push(window.frames[i].document); } catch (e) {}
+              }
+              docs.push(document);
+              let el = null;
+              for (const d of docs) {
+                if (el) break;
+                for (const e of d.querySelectorAll('*')) {
+                  if (e.children.length) continue;
+                  if ((e.textContent || '').trim() !== NAME) continue;
+                  const r = e.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) continue;
+                  if (Math.abs((r.x + r.width / 2) - X) > 8
+                      || Math.abs((r.y + r.height / 2) - Y) > 8) continue;
+                  el = e; break;
+                }
+              }
               if (!el) return 'none';
-              const row = el.closest('[class*="modelItem"]') || el;
+              const row = el.closest('[class*="modelItem"]');
+              if (!row) return 'none';
               row.click();
               return 'clicked';
             })()
-            """.replace("__NAME__", json.dumps(p2["label"])),
+            """.replace("__NAME__", json.dumps(p2["label"]))
+               .replace("__X__", repr(float(p2["x"])))
+               .replace("__Y__", repr(float(p2["y"]))),
             "returnByValue": True})
         if ((clicked.get("result") or {}).get("value") != "clicked"):
             await call("Input.dispatchMouseEvent",
@@ -1897,6 +2101,7 @@ def stop() -> bool:
                                                  "x": p["x"], "y": p["y"],
                                                  "button": "left",
                                                  "clickCount": 1}}))
+            _STOP_REQUEST.set()
             return True
 
     try:

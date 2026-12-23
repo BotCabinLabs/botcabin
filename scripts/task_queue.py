@@ -7,9 +7,11 @@
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +37,8 @@ DATA_DIR = ROOT / "data"
 QUEUE_FILE = DATA_DIR / "inbox.json"
 
 MAX_KEEP = 200  # 最多保留的历史任务数
+_lock = threading.RLock()
+_tmp_seq = itertools.count(1)
 
 
 def _ensure() -> None:
@@ -62,15 +66,23 @@ def _load() -> dict:
 
 def _save(data: dict) -> None:
     _ensure()
-    fd, tmp = tempfile.mkstemp(dir=str(DATA_DIR), suffix=".tmp")
+    tmp = QUEUE_FILE.with_name("%s.%d.%d.%d.tmp" % (
+        QUEUE_FILE.name, os.getpid(), threading.get_ident(), next(_tmp_seq)))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, QUEUE_FILE)
-    finally:
-        if os.path.exists(tmp):
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        for i in range(8):
             try:
-                os.remove(tmp)
+                os.replace(tmp, QUEUE_FILE)
+                return
+            except (PermissionError, OSError):
+                if i == 7:
+                    raise
+                time.sleep(0.02 * (i + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
             except OSError:
                 pass
 
@@ -91,23 +103,24 @@ def add_task(text: str, source: str = "xiaozhi") -> dict:
     text = (text or "").strip()
     if not text:
         raise ValueError("task text is empty")
-    data = _load()
-    status = "pending" if verdict == "auto" else "confirm"
-    task = {
-        "id": uuid.uuid4().hex[:12],
-        "ts": time.time(),
-        "source": source,
-        "text": text,
-        "status": status,          # confirm -> pending -> claimed -> done
-        "gate_note": note,
-        "claimed_by": None,
-        "claimed_ts": None,
-        "result": None,
-        "done_ts": None,
-    }
-    data["tasks"].append(task)
-    data["tasks"] = data["tasks"][-MAX_KEEP:]
-    _save(data)
+    with _lock:
+        data = _load()
+        status = "pending" if verdict == "auto" else "confirm"
+        task = {
+            "id": uuid.uuid4().hex[:12],
+            "ts": time.time(),
+            "source": source,
+            "text": text,
+            "status": status,          # confirm -> pending -> claimed -> done
+            "gate_note": note,
+            "claimed_by": None,
+            "claimed_ts": None,
+            "result": None,
+            "done_ts": None,
+        }
+        data["tasks"].append(task)
+        data["tasks"] = data["tasks"][-MAX_KEEP:]
+        _save(data)
     if status == "confirm":
         try:
             from telemetry import notify
@@ -120,20 +133,21 @@ def add_task(text: str, source: str = "xiaozhi") -> dict:
 
 def confirm_task(task_id: str, ok: bool = True) -> dict:
     """用户在配置页对 confirm 状态任务做出裁决:确认→pending,拒绝→done(拒绝结论)。"""
-    data = _load()
-    for t in data["tasks"]:
-        if t["id"] == task_id and t.get("status") == "confirm":
-            if ok:
-                t["status"] = "pending"
-                t["gate_note"] = "用户已确认"
-            else:
-                t["status"] = "done"
-                t["result"] = "用户在配置页拒绝了该任务,未执行。"
-                t["claimed_by"] = "user:deny"
-                t["done_ts"] = time.time()
-            _save(data)
-            return {"ok": True, "status": t["status"]}
-    return {"ok": False, "message": "任务不存在或不在待确认状态"}
+    with _lock:
+        data = _load()
+        for t in data["tasks"]:
+            if t["id"] == task_id and t.get("status") == "confirm":
+                if ok:
+                    t["status"] = "pending"
+                    t["gate_note"] = "用户已确认"
+                else:
+                    t["status"] = "done"
+                    t["result"] = "用户在配置页拒绝了该任务,未执行。"
+                    t["claimed_by"] = "user:deny"
+                    t["done_ts"] = time.time()
+                _save(data)
+                return {"ok": True, "status": t["status"]}
+        return {"ok": False, "message": "任务不存在或不在待确认状态"}
 
 
 def add_completed_task(text: str, result: str, source: str = "xiaozhi") -> dict:
@@ -144,36 +158,38 @@ def add_completed_task(text: str, result: str, source: str = "xiaozhi") -> dict:
     text = (text or "").strip()
     if not text:
         raise ValueError("task text is empty")
-    data = _load()
-    now = time.time()
-    task = {
-        "id": uuid.uuid4().hex[:12],
-        "ts": now,
-        "source": source,
-        "text": text,
-        "status": "done",
-        "claimed_by": "bridge:auto",
-        "claimed_ts": now,
-        "result": (result or "").strip(),
-        "done_ts": now,
-    }
-    data["tasks"].append(task)
-    data["tasks"] = data["tasks"][-MAX_KEEP:]
-    _save(data)
-    return task
+    with _lock:
+        data = _load()
+        now = time.time()
+        task = {
+            "id": uuid.uuid4().hex[:12],
+            "ts": now,
+            "source": source,
+            "text": text,
+            "status": "done",
+            "claimed_by": "bridge:auto",
+            "claimed_ts": now,
+            "result": (result or "").strip(),
+            "done_ts": now,
+        }
+        data["tasks"].append(task)
+        data["tasks"] = data["tasks"][-MAX_KEEP:]
+        _save(data)
+        return task
 
 
 def claim_task(claimant: str = "agent") -> dict | None:
     """领取最早的 pending 任务(原子:load-modify-replace)。"""
-    data = _load()
-    for t in data["tasks"]:
-        if t.get("status") == "pending":
-            t["status"] = "claimed"
-            t["claimed_by"] = claimant
-            t["claimed_ts"] = time.time()
-            _save(data)
-            return t
-    return None
+    with _lock:
+        data = _load()
+        for t in data["tasks"]:
+            if t.get("status") == "pending":
+                t["status"] = "claimed"
+                t["claimed_by"] = claimant
+                t["claimed_ts"] = time.time()
+                _save(data)
+                return t
+        return None
 
 
 def claim_task_wait(claimant: str = "agent", wait_seconds: float = 0.0,
@@ -195,15 +211,16 @@ def claim_task_wait(claimant: str = "agent", wait_seconds: float = 0.0,
 
 
 def complete_task(task_id: str, result: str) -> dict | None:
-    data = _load()
-    for t in data["tasks"]:
-        if t.get("id") == task_id:
-            t["status"] = "done"
-            t["result"] = (result or "").strip()
-            t["done_ts"] = time.time()
-            _save(data)
-            return t
-    return None
+    with _lock:
+        data = _load()
+        for t in data["tasks"]:
+            if t.get("id") == task_id:
+                t["status"] = "done"
+                t["result"] = (result or "").strip()
+                t["done_ts"] = time.time()
+                _save(data)
+                return t
+        return None
 
 
 def fail_task(task_id: str, reason: str) -> dict | None:
@@ -211,22 +228,23 @@ def fail_task(task_id: str, reason: str) -> dict | None:
 
     不设上限的话,被巡检拒绝的危险任务会「领取→拒绝→放回」无限循环,每 30 秒烧一班。
     """
-    data = _load()
-    for t in data["tasks"]:
-        if t.get("id") == task_id:
-            attempts = int(t.get("attempts") or 0) + 1
-            t["attempts"] = attempts
-            t["last_error"] = (reason or "").strip()[:500]
-            if attempts >= 3:
-                t["status"] = "failed"
-                t["done_ts"] = time.time()
-            else:
-                t["status"] = "pending"
-                t["claimed_by"] = None
-                t["claimed_ts"] = None
-            _save(data)
-            return t
-    return None
+    with _lock:
+        data = _load()
+        for t in data["tasks"]:
+            if t.get("id") == task_id:
+                attempts = int(t.get("attempts") or 0) + 1
+                t["attempts"] = attempts
+                t["last_error"] = (reason or "").strip()[:500]
+                if attempts >= 3:
+                    t["status"] = "failed"
+                    t["done_ts"] = time.time()
+                else:
+                    t["status"] = "pending"
+                    t["claimed_by"] = None
+                    t["claimed_ts"] = None
+                _save(data)
+                return t
+        return None
 
 
 def get_recent_results(limit: int = 3) -> list[dict]:
@@ -234,6 +252,16 @@ def get_recent_results(limit: int = 3) -> list[dict]:
     done = [t for t in data["tasks"] if t.get("status") == "done" and t.get("result")]
     done.sort(key=lambda t: t.get("done_ts") or 0, reverse=True)
     return done[: max(1, min(limit, 10))]
+
+
+def list_tasks() -> list[dict]:
+    """只读返回当前队列任务副本(供控制台任务中心/确认区读取)。"""
+    data = _load()
+    out = []
+    for t in data.get("tasks", []):
+        if isinstance(t, dict):
+            out.append(dict(t))
+    return out
 
 
 def get_task(task_id: str) -> dict | None:

@@ -16,7 +16,9 @@
 """
 from __future__ import annotations
 
+import itertools
 import json
+import os
 import sys
 import threading
 import time
@@ -29,6 +31,37 @@ FIRED = ROOT / "data" / "recurring_fired.json"
 # 风控信号, 立即冻结该 agent 的周期派发(默认 24h), 避免升级为账号风险
 FREEZE_FILE = ROOT / "data" / "recurring_freeze.json"
 GLOBAL_THROTTLE_S = 1.0  # 全局派发最小间隔(上游限速安全)
+
+_lock = threading.RLock()
+_tmp_seq = itertools.count(1)
+
+
+def _atomic_write_json(path: Path, obj, indent=None) -> None:
+    """原子写 JSON(Windows os.replace 被并发读取撞到 WinError 5 时短重试)。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("%s.%d.%d.%d.tmp" % (
+        path.name, os.getpid(), threading.get_ident(), next(_tmp_seq)))
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=indent),
+                       encoding="utf-8")
+        for i in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if i == 7:
+                    raise
+                time.sleep(0.02 * (i + 1))
+            except OSError:
+                if i == 7:
+                    raise
+                time.sleep(0.02 * (i + 1))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def _read_json(path: Path, default):
@@ -50,9 +83,8 @@ def load() -> list:
 
 
 def save(items: list) -> None:
-    DATA.parent.mkdir(parents=True, exist_ok=True)
-    DATA.write_text(json.dumps(items, ensure_ascii=False, indent=1),
-                    encoding="utf-8")
+    with _lock:
+        _atomic_write_json(DATA, items, indent=1)
 
 
 def _fired() -> set:
@@ -60,9 +92,22 @@ def _fired() -> set:
 
 
 def _mark_fired(key: str) -> None:
-    f = _fired()
-    f.add(key)
-    FIRED.write_text(json.dumps(sorted(f)[-500:], indent=0), encoding="utf-8")
+    if not key:
+        return
+    with _lock:
+        f = _fired()
+        f.add(key)
+        _atomic_write_json(FIRED, sorted(f)[-500:], indent=0)
+
+
+def _unmark_fired(key: str) -> None:
+    if not key:
+        return
+    with _lock:
+        f = _fired()
+        if key in f:
+            f.discard(key)
+            _atomic_write_json(FIRED, sorted(f)[-500:], indent=0)
 
 
 def _frozen(agent: str | None) -> str | None:
@@ -120,6 +165,11 @@ def due_items(now: float | None = None) -> list:
     for it in load():
         if not it.get("enabled"):
             continue
+        try:
+            if float(it.get("retry_after_ts") or 0) > now:
+                continue
+        except (TypeError, ValueError):
+            pass
         if it.get("windows"):
             if _wkey(it, now):
                 out.append(it)
@@ -132,6 +182,16 @@ _last_dispatch_ts = 0.0
 
 
 CHECKIN_LOG = ROOT / "data" / "checkin_log.json"
+CHECKIN_SPECS = [
+    ("workbuddy", "WorkBuddy",
+     "每日签到领积分；接口通道，不占用聊天额度"),
+    ("trae", "Trae CN",
+     "每日签到 +100 积分；客户端原生 IPC 通道"),
+    ("doubao", "豆包",
+     "每日签到领额度奖励；后台静默执行，客户端未开时打开后自动补签"),
+    ("doubaowork", "豆包工作",
+     "每日签到领 200 额度；后台静默执行，客户端未开时打开后自动补签"),
+]
 
 
 def _log_checkin(agent: str, result: dict) -> None:
@@ -144,7 +204,8 @@ def _log_checkin(agent: str, result: dict) -> None:
                 "already": bool(result.get("already")),
                 "via": result.get("via") or result.get("clicked") or "ui",
                 "detail": {k: result[k] for k in
-                           ("date", "streak", "reward", "after", "error")
+                           ("date", "streak", "reward", "credit", "credits",
+                            "after", "note", "error")
                            if k in result}})
     CHECKIN_LOG.write_text(json.dumps(log[-60:], ensure_ascii=False, indent=1),
                            encoding="utf-8")
@@ -213,27 +274,94 @@ def dispatch_due(now: float | None = None) -> list:
                 pass
             sent.append("direct:%s:%s" % (it["id"],
                                           "ok" if r.get("ok") else "fail"))
+            # 2026-12-16: 客户端没开导致 quiet 签到失败时, 不能把当天窗口
+            # 永久记为已触发; 撤回 fired 并 60s 后重试，等用户打开应用后
+            # 自动补签(否则 Trae/豆包 打开后也不会再签)。
+            err_txt = str(r.get("error") or "").lower()
+            retryable = (not r.get("ok")
+                         and ("not_running" in err_txt
+                              or "quiet_unsupported" in err_txt))
+            if retryable and wkey:
+                _unmark_fired(wkey)
+            attempt_ts = time.time()
             items = load()
             for x in items:
                 if x.get("id") == it["id"]:
-                    x["last_run_ts"] = time.time()
-                    x.setdefault("runs", 0)
-                    x["runs"] += 1
+                    x["last_run_ts"] = attempt_ts
+                    if retryable:
+                        # 退避: 60s → 120s → 240s → 480s → 最长 15min, 避免
+                        # 客户端整天没开时每 60s 反复探测/刷失败日志;
+                        # 用户点「打开应用」会 clear_checkin_retry 立即触发。
+                        prev_n = int(x.get("retry_count") or 0)
+                        delay = min(900, 60 * (2 ** min(prev_n, 4)))
+                        x["retry_after_ts"] = attempt_ts + delay
+                        x["retry_count"] = prev_n + 1
+                        x["last_retry_reason"] = r.get("error") or "not_running"
+                    else:
+                        x.pop("retry_after_ts", None)
+                        x.pop("retry_count", None)
+                        x.pop("last_retry_reason", None)
+                        x.setdefault("runs", 0)
+                        x["runs"] += 1
             save(items)
             continue
         tid = "rec-%s-%s-%d" % (it["id"], stamp, int(now or time.time()) % 1000)
+        res = None
         try:
-            ar.deliver(tid, it["text"], agent=agent, source="recurring")
+            res = ar.deliver(tid, it["text"], agent=agent, source="recurring")
+        except Exception as e:
+            res = {"ok": False, "speak": "执行失败:%s" % str(e)[:200]}
+        ok = bool(isinstance(res, dict) and res.get("ok"))
+        err = None
+        if not ok:
+            msg = (res.get("speak") if isinstance(res, dict) else "") or "执行失败"
+            try:
+                import agent_errors as _ae
+                err = _ae.classify(msg)
+            except Exception:
+                err = {"code": "UNKNOWN"}
+        attempt_ts = time.time()
+        with _lock:
+            items = load()
+            for x in items:
+                if x.get("id") == it["id"]:
+                    x["last_run_ts"] = attempt_ts
+                    if ok:
+                        x.pop("retry_after_ts", None)
+                        x.pop("retry_count", None)
+                        x.pop("last_retry_reason", None)
+                        x.pop("last_error", None)
+                        x.setdefault("runs", 0)
+                        x["runs"] += 1
+                    else:
+                        # 失败不计入 runs（保证 max_runs 不被失败耗尽），按错误码退避，
+                        # 避免额度耗尽/限流时每个周期反复空跑。
+                        code = (err or {}).get("code") or "UNKNOWN"
+                        prev_n = int(x.get("retry_count") or 0)
+                        if code in ("QUOTA_EXHAUSTED", "LOGIN_WALL", "CREDENTIALS_MISSING"):
+                            base = 1800.0
+                        elif code == "RATE_LIMITED":
+                            base = 300.0
+                        else:
+                            base = 120.0
+                        delay = min(6 * 3600.0, base * (2 ** min(prev_n, 4)))
+                        x["retry_after_ts"] = attempt_ts + delay
+                        x["retry_count"] = prev_n + 1
+                        x["last_retry_reason"] = code
+                        x["last_error"] = str((res or {}).get("speak") or "")[:200] if isinstance(res, dict) else ""
+                        if wkey:
+                            _unmark_fired(wkey)
+            save(items)
+        if ok:
             sent.append(tid)
-        except Exception:
-            pass
-        items = load()
-        for x in items:
-            if x.get("id") == it["id"]:
-                x["last_run_ts"] = time.time()
-                x.setdefault("runs", 0)
-                x["runs"] += 1
-        save(items)
+        else:
+            try:
+                import telemetry
+                telemetry.notify("BotCabin · 周期任务未投递",
+                                 "%s: %s" % ((err or {}).get("label") or "失败",
+                                             ((err or {}).get("hint") or "")[:60]))
+            except Exception:
+                pass
     return sent
 
 
@@ -256,6 +384,126 @@ def detect_wb_plugin_daemons() -> dict:
         except Exception:
             pass
     return out
+
+
+def task_schedules_due(now: float | None = None) -> list:
+    """到期的任务级定时续跑(任务自身 schedule 字段)。"""
+    import task_state as ts
+    now = time.time() if now is None else float(now)
+    out = []
+    for t in ts.tasks_snapshot():
+        sched = t.get("schedule") or {}
+        if not isinstance(sched, dict) or not sched.get("enabled"):
+            continue
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            continue
+        try:
+            due = float(sched.get("next_run_ts") or 0)
+        except Exception:
+            due = 0
+        if due and due <= now:
+            out.append(t)
+    out.sort(key=lambda x: float((x.get("schedule") or {}).get("next_run_ts") or 0))
+    return out
+
+
+def dispatch_task_schedules(now: float | None = None) -> list:
+    """到期的任务级定时续跑: 入跟进队列(FIFO), 受预算/最多次数约束。"""
+    import task_state as ts
+    import agent_router as ar
+    now = time.time() if now is None else float(now)
+    sent = []
+    for t in task_schedules_due(now):
+        tid = t.get("task_id") or ""
+        sched = dict(t.get("schedule") or {})
+        if not tid or not sched:
+            continue
+        # 预算检查: 超限暂停任务并停用定时计划
+        why = ts.budget_exceeded(tid)
+        if why:
+            ts.pause_for_budget(tid, why)
+            sched["enabled"] = False
+            sched["state"] = "budget_paused"
+            sched["updated_ts"] = now
+            ts.set_schedule(tid, sched)
+            try:
+                import tray_notify
+                tray_notify.push("needs_action", "BotCabin · 定时续跑已暂停",
+                                 "预算已达上限：" + why, task_id=tid,
+                                 status="paused")
+            except Exception:
+                pass
+            continue
+        if t.get("status") == ts.CANCELLED:
+            sched["enabled"] = False
+            sched["state"] = "stopped"
+            sched["updated_ts"] = now
+            ts.set_schedule(tid, sched)
+            continue
+        # 最多次数检查
+        if sched.get("max_runs") is not None and \
+                int(sched.get("runs") or 0) >= int(sched["max_runs"]):
+            sched["enabled"] = False
+            sched["state"] = "finished"
+            sched["updated_ts"] = now
+            ts.set_schedule(tid, sched)
+            continue
+        # 本轮还在执行/暂停时先等
+        if t.get("status") in (ts.QUEUED, ts.DISPATCHING, ts.RUNNING, "paused"):
+            continue
+        agent = t.get("active_agent") or t.get("agent") or ""
+        # 执行体近期已知账号级阻塞(额度耗尽/限流/登录墙)时暂停定时续跑，
+        # 不把定时计划变成反复空撞的失败循环。
+        try:
+            import agent_errors as _ae
+            _blk = _ae.known_block(agent, ttl_s=600.0)
+        except Exception:
+            _blk = None
+        if _blk:
+            sched["enabled"] = False
+            sched["state"] = "error_paused"
+            sched["last_error"] = str(_blk.get("code") or "")[:40]
+            sched["updated_ts"] = now
+            ts.set_schedule(tid, sched)
+            try:
+                ts.add_event(tid, "schedule", "定时续跑已暂停",
+                             "%s：%s" % (_blk.get("label") or _blk.get("code") or "执行体不可用",
+                                         _blk.get("hint") or ""))
+                import tray_notify
+                tray_notify.push("needs_action", "BotCabin · 定时续跑已暂停",
+                                 "执行体 %s 当前不可用：%s" % (
+                                     agent, _blk.get("label") or _blk.get("code")),
+                                 task_id=tid, status="paused")
+            except Exception:
+                pass
+            continue
+        latest = ts.latest_task_for_agent(agent) if agent else None
+        if latest and latest.get("task_id") != tid and \
+                latest.get("status") in (ts.QUEUED, ts.DISPATCHING, ts.RUNNING):
+            continue
+        text = str(sched.get("text") or "继续完成剩余部分。").strip()[:500]
+        n = ts.queue_follow_up(tid, text)
+        if n is None or (isinstance(n, int) and n < 0):
+            continue
+        sched["runs"] = int(sched.get("runs") or 0) + 1
+        sched["last_run_ts"] = now
+        sched["next_run_ts"] = now + float(sched.get("interval_min") or 1) * 60
+        sched["state"] = "active"
+        if sched.get("max_runs") is not None and \
+                sched["runs"] >= int(sched["max_runs"]):
+            sched["enabled"] = False
+            sched["state"] = "finished"
+        ts.set_schedule(tid, sched)
+        try:
+            ts.add_event(tid, "schedule", "定时续跑已排队", text[:120])
+        except Exception:
+            pass
+        try:
+            ar.kick_follow_up_worker()
+        except Exception:
+            pass
+        sent.append(tid)
+    return sent
 
 
 class RecurringWorker(threading.Thread):
@@ -284,6 +532,11 @@ class RecurringWorker(threading.Thread):
                     _dbg("recurring dispatched: %s" % tid)
             except Exception as e:
                 _dbg("recurring worker error: %s" % str(e)[:120])
+            try:
+                for tid in dispatch_task_schedules():
+                    _dbg("scheduled continuation queued: %s" % tid)
+            except Exception as e:
+                _dbg("task schedule worker error: %s" % str(e)[:120])
 
     def stop(self) -> None:
         self._stop.set()
@@ -292,10 +545,124 @@ class RecurringWorker(threading.Thread):
 _worker = None
 
 
+def reconcile_checkin_retries(now: float | None = None) -> dict:
+    """修复当天已触发但实际因客户端未运行失败的签到窗口。
+
+    之前 dispatch_due 在尝试前就写 fired; 失败后当天不会再跑, 用户后来
+    打开 Trae/豆包也看不到自动补签。启动 worker 时按今日 checkin_log
+    撤回可重试失败的 fired 键, 并清掉 retry_after。
+    """
+    ts_now = time.time() if now is None else float(now)
+    today = time.strftime("%Y-%m-%d", time.localtime(ts_now))
+    log = _read_json(CHECKIN_LOG, [])
+    latest = {}
+    if isinstance(log, list):
+        for e in log:
+            if not isinstance(e, dict):
+                continue
+            try:
+                ts = float(e.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if time.strftime("%Y-%m-%d", time.localtime(ts)) != today:
+                continue
+            agent = str(e.get("agent") or "")
+            if agent:
+                latest[agent] = e
+    items = load()
+    fired = _fired()
+    f_changed = False
+    i_changed = False
+    for it in items:
+        iid = str(it.get("id") or "")
+        if not iid.startswith("checkin-"):
+            continue
+        agent = str(it.get("agent") or "")
+        e = latest.get(agent)
+        if not e or e.get("ok"):
+            continue
+        detail = e.get("detail") if isinstance(e.get("detail"), dict) else {}
+        err = str(detail.get("error") or "").lower()
+        if "not_running" not in err and "quiet_unsupported" not in err:
+            continue
+        for w in it.get("windows") or []:
+            key = "%s:%s:%s" % (iid, today, w)
+            if key in fired:
+                fired.discard(key)
+                f_changed = True
+        if it.get("retry_after_ts") or it.get("retry_count"):
+            it.pop("retry_after_ts", None)
+            it.pop("retry_count", None)
+            i_changed = True
+    if f_changed:
+        FIRED.write_text(json.dumps(sorted(fired)[-500:], indent=0),
+                         encoding="utf-8")
+    if i_changed:
+        save(items)
+    return {"fired_removed": f_changed, "items_cleared": i_changed}
+
+
+def clear_checkin_retry(agent: str) -> bool:
+    """应用刚被用户打开: 清掉该执行体签到的 60s 退避, 让 worker 下轮重试。"""
+    rid = "checkin-%s" % str(agent or "")
+    items = load()
+    changed = False
+    for x in items:
+        if x.get("id") == rid and (
+                "retry_after_ts" in x or "retry_count" in x):
+            x.pop("retry_after_ts", None)
+            x.pop("retry_count", None)
+            x.pop("last_retry_reason", None)
+            changed = True
+    if changed:
+        save(items)
+    return changed
+
+
+def mark_checkin_done(agent: str, now: float | None = None) -> bool:
+    """手动签到成功后: 把当天窗口记为已触发并清掉重试退避。
+
+    2026-12-21 实机: 手动签到成功(+400)后, 定时器仍按 not_running_quiet 的
+    重试状态用 quiet 模式再试 —— 客户端在后台无可见窗口时失败, 又把最新台账
+    刷成 ok=false, 控制台/概览看起来像没签到。
+    """
+    rid = "checkin-%s" % str(agent or "")
+    ts_now = time.time() if now is None else float(now)
+    day = time.strftime("%Y-%m-%d", time.localtime(ts_now))
+    items = load()
+    fired = _fired()
+    changed = False
+    for x in items:
+        if x.get("id") != rid:
+            continue
+        for w in x.get("windows") or []:
+            key = "%s:%s:%s" % (rid, day, w)
+            if key not in fired:
+                fired.add(key)
+                changed = True
+        for k in ("retry_after_ts", "retry_count", "last_retry_reason"):
+            if k in x:
+                x.pop(k, None)
+                changed = True
+        if ts_now > float(x.get("last_run_ts") or 0):
+            x["last_run_ts"] = ts_now
+            changed = True
+        break
+    if changed:
+        FIRED.write_text(json.dumps(sorted(fired)[-500:], indent=0),
+                         encoding="utf-8")
+        save(items)
+    return changed
+
+
 def start_worker(interval: float = 30.0):
     global _worker
     if _worker and _worker.is_alive():
         return _worker
+    try:
+        reconcile_checkin_retries()
+    except Exception:
+        pass
     _worker = RecurringWorker(interval)
     _worker.start()
     return _worker
@@ -315,6 +682,8 @@ def preset_checkin() -> int:
                ("trae", "完成 Trae 每日签到(每日签到得 100 积分)并领取;"
                 "如果今天已经签到过，只回复「已签到」三个字，不要做别的。"),
                ("doubao", "完成豆包今日签到活动并领取奖励;"
+                "如果今天已经签到过，只回复「已签到」三个字，不要做别的。"),
+               ("doubaowork", "完成豆包工作今日签到活动并领取奖励;"
                 "如果今天已经签到过，只回复「已签到」三个字，不要做别的。")]
     added = 0
     for ag, text in targets:
@@ -326,14 +695,61 @@ def preset_checkin() -> int:
                       "windows": ["10:31"], "jitter_min": 15,
                       "last_run_ts": 0, "runs": 0})
         added += 1
-    # 存量 WB 任务恢复(接口型通道已通, 2026-12-01 billing API 实测)
+    # 存量 WB 任务恢复(接口型通道已通, 2026-12-01 billing API 实测);
+    # 用户在引导/执行体页明确关掉的(user_choice)不再强行恢复。
+    changed = bool(added)
     for x in items:
-        if x.get("id") == "checkin-workbuddy" and not x.get("enabled"):
+        if (x.get("id") == "checkin-workbuddy" and not x.get("enabled")
+                and not x.get("user_choice")):
             x.pop("note", None)
             x["enabled"] = True
-    if added:
+            changed = True
+    if changed:
         save(items)
     return added
+
+
+def checkin_overview() -> list:
+    """给首次引导/控制台的签到能力与当前开关(仅支持每日签到的应用)。"""
+    items = load()
+    by_id = {str(x.get("id") or ""): x for x in items
+             if isinstance(x, dict)}
+    out = []
+    for agent, label, note in CHECKIN_SPECS:
+        it = by_id.get("checkin-%s" % agent)
+        enabled = bool(it.get("enabled", True)) if it else True
+        out.append({"agent": agent, "label": label, "note": note,
+                    "enabled": enabled})
+    return out
+
+
+def set_checkin_prefs(prefs: dict) -> list:
+    """保存用户在引导里勾选的每日自动签到开关(幂等创建预设)。"""
+    if not isinstance(prefs, dict):
+        raise ValueError("签到设置格式错误")
+    preset_checkin()
+    allowed = {a for a, _l, _n in CHECKIN_SPECS}
+    clean = {str(k): bool(v) for k, v in prefs.items() if k in allowed}
+    items = load()
+    changed = False
+    for x in items:
+        iid = str(x.get("id") or "")
+        if not iid.startswith("checkin-"):
+            continue
+        agent = iid[len("checkin-"):]
+        if agent not in clean:
+            continue
+        want = bool(clean[agent])
+        if bool(x.get("enabled")) != want or not x.get("user_choice"):
+            x["enabled"] = want
+            x["user_choice"] = True
+            x.pop("retry_after_ts", None)
+            x.pop("retry_count", None)
+            x.pop("last_retry_reason", None)
+            changed = True
+    if changed:
+        save(items)
+    return checkin_overview()
 
 
 def main() -> None:

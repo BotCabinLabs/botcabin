@@ -1,7 +1,7 @@
 ---
 name: botcabin
 description: BotCabin 本地 AI 插排。语音设备/网页控制台/MCP/定时任务/Webhook 等入口,接入本机桌面 AI/CLI/HTTP/插件执行体;小智(ESP32)语音只是当前入口之一。本文件面向审计与执行体说明:包内程序做什么、数据流是什么、边界在哪里。
-version: 1.0.0-beta.1
+version: 1.0.0-beta.3
 ---
 
 # BotCabin：本地 AI 插排

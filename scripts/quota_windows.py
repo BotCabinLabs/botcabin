@@ -113,7 +113,7 @@ _NATIVES = {"trae": _trae_native}
 # 原生无额度 API 的执行体(2026-12-04 用户定则: Qoder 本身无额度, 基础
 # 功能正常即可, 不做额度 API —— M-2a 已从 roadmap 撤销; WB 原生额度
 # M-2b 保留)。这些执行体不出额度卡, 只出签到/会话信息。
-_NATIVE_TODO = ("codebuddy", "qoder", "doubao")
+_NATIVE_TODO = ("codebuddy", "doubao")
 
 
 def quota_windows() -> dict:
@@ -193,13 +193,16 @@ def quota_windows() -> dict:
             "sources": sources_seen, "scanned_at": int(time.time())}
 
 
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
 def _native_checkins() -> list[dict]:
     """桥内 checkin_log.json → 统一 outcome 状态机(纯原生, 零外部依赖)。
     实际结构: list[entry], entry={agent, ts, ok, already, via, detail}。
     outcome 映射(对齐 magpie 语义):
       ok+already → done | ok → claimed | 无资格/inactive → inactive | 其他 → failed
     """
-    data_dir = Path(__file__).resolve().parent.parent / "data"
+    data_dir = DATA_DIR
     f = data_dir / "checkin_log.json"
     try:
         entries = json.loads(f.read_text(encoding="utf-8", errors="replace"))

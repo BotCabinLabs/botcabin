@@ -32,6 +32,7 @@ DETECT_PATTERNS = {
         r"(以下|下面).{0,10}(选项|方案|方式)",
         r"你希望我怎么处理",
         r"怎么处理[？?]",
+        r"怎么办[？?]",
         # T14 实测(2026-11-28): 命名质疑类选择("你实际想要的是? 1/2/3")
         r"你(实际|具体|到底)?(想要|希望)(的)?是",
         r"(真实|实际)意图",
@@ -258,6 +259,18 @@ def detect(reply_text: str) -> dict:
     for state, pats in _STRONG_COMPILED:
         for pat in pats:
             if pat.search(text):
+                # 2026-12-19 实测修正: 含明确多个编号选项的选择卡(如
+                # "文件不存在，下一步怎么办？\n1. 我来提供内容\n2. 写入占位文本")
+                # 不能被"文件不存在"强信号抢判成 asking_clarification 而丢失选项。
+                if state == "asking_clarification":
+                    opts = _extract_options(text)
+                    if len(opts) >= 2 and (
+                        any(p.search(text) for p in _COMPILED["asking_choice"])
+                        or re.search(r"(怎么办|怎么处理|选哪|哪一种|哪一个|选择|请选择)",
+                                     text)
+                        or re.search(r"^\s*\d+/\d+\s*$", text, re.MULTILINE)
+                    ):
+                        return _build("asking_choice", text)
                 return _build(state, text)
 
     # 2) 学习模式(蒸馏产物,精确匹配)——必须先于基础泛化模式:
@@ -286,6 +299,24 @@ _REQUEST_HINTS = (
 )
 _DONE_HINTS = ("已完成", "任务完成", "已完成任务", "completed", "done.")
 _WELCOME_NOISE = ("今天帮你做些什么", "今天想做点什么", "有什么我可以帮")
+# 条件式"附加服务"从句(2026-12-20 实机): 交付完成后附带"需要清理的话请告诉我",
+# 被"请告诉我"判成澄清分叉 → 任务 failed、原回复被覆盖。从句必须自成一句
+# (以句读为界), 否则会把同句里的直陈索取一起吞掉。
+_OFFER_RE = re.compile(
+    r"(?:如果?|若|假如|要是)?[^。！？?!\n，,；;]{0,24}?(?:需要|想要|想|希望)"
+    r"[^。！？?!\n，,；;]{0,24}?"
+    r"(?:的话|的时候|时[，,]?(?:请|可以|随时|再|欢迎|不妨|直接|告诉|说))"
+    r"(?:都|请|可以|随时|再|欢迎|不妨|直接)*[^。！？?!\n，,；;]{0,6}?"
+    r"(?:告诉|联系|找|问|喊|说|通知|提醒|招呼)"
+    r"|(?:如需|如有需要|如果有需要|若有需要|若需|有需要|必要时|需要的话)"
+    r"[^。！？?!\n]{0,30}?(?:请|可以|随时|再|欢迎|告诉我|联系我|找我|问我|跟我说|和我说)"
+    r"|let me know if you (?:need|want)"
+    r"|if you (?:need|want)[^.!?\n]{0,40}(?:let me know|just ask|feel free)",
+    re.IGNORECASE)
+# 去掉附加服务从句后, 这些说明执行体确实停住了(缺输入/做不下去), 照旧算分叉
+_BLOCK_RE = re.compile(
+    r"不存在|找不到|未找到|没有找到|无法|不能|缺少|缺失|失败|未完成|未能|尚未|"
+    r"需要你|等你|必须|才能")
 
 
 def is_actionable_fork(reply_text: str) -> bool:
@@ -315,6 +346,14 @@ def is_actionable_fork(reply_text: str) -> bool:
     if "?" in tail or "？" in tail:
         return True
     if any(h in tail for h in _REQUEST_HINTS):
+        # 请求词只出现在条件式附加服务里("需要…的话请告诉我"), 且没有问号/
+        # 其余索取/阻塞信号/选项卡: 这是交付后的可选提议, 不是在等用户动作。
+        stripped = _OFFER_RE.sub("", tail)
+        if stripped != tail and "?" not in stripped and "？" not in stripped \
+                and not any(h in stripped for h in _REQUEST_HINTS) \
+                and not _BLOCK_RE.search(stripped) \
+                and not (state == "asking_choice" and fork.get("options")):
+            return False
         return True
     if state == "asking_choice" and fork.get("options"):
         return True
@@ -366,13 +405,25 @@ def _extract_options(text: str) -> list[str]:
         for m in re.finditer(r'(?:我提供|在当前|创建|使用|修改|删除|覆盖)\S{2,30}', text):
             options.append(m.group(0))
 
-    # 去重保序, 最多 5 个
-    seen: set[str] = set()
-    uniq = []
+    # 去重保序, 最多 5 个; 剥离前导序号避免 WorkBuddy DOM 同项产出
+    # "1. 我来提供内容" + "我来提供内容" 导致 3 项膨胀成 5 项、按序号选偏移。
+    def _opt_key(s: str) -> str:
+        return re.sub(r"^\s*\d{1,2}\s*[.、)）]\s*", "", s).strip().lower()
+
+    seen_idx: dict[str, int] = {}
+    uniq: list[str] = []
     for o in options:
-        if o not in seen:
-            seen.add(o)
+        k = _opt_key(o)
+        if not k:
+            continue
+        if k not in seen_idx:
+            seen_idx[k] = len(uniq)
             uniq.append(o)
+        else:
+            # 优先保留不带冗余前导序号的干净文本
+            if re.match(r"^\s*\d{1,2}\s*[.、)）]", uniq[seen_idx[k]]) \
+                    and not re.match(r"^\s*\d{1,2}\s*[.、)）]", o):
+                uniq[seen_idx[k]] = o
     return uniq[:5]
 
 
@@ -439,10 +490,24 @@ _WHITELISTED_DIRS = [
 
 
 def _path_whitelisted(path: str) -> bool:
-    """路径是否落在白名单目录下(统一斜杠, 防 C:/ 与 C:\\ 混用漏判)。"""
-    p = (path or "").replace("\\", "/").rstrip("/").lower()
+    """路径是否落在白名单目录下(规范化 .. 与符号链接，防 Desktop/../../ 绕过)。"""
+    import os
+    raw = (path or "").strip()
+    if not raw:
+        return False
+    p = os.path.normpath(raw.replace("\\", "/")).replace("\\", "/").rstrip("/").lower()
+    if ".." in p.split("/"):
+        return False
+    try:
+        p = os.path.normpath(str(Path(raw).resolve())).replace("\\", "/").rstrip("/").lower()
+    except Exception:
+        pass
     for wd in _WHITELISTED_DIRS:
-        w = wd.replace("\\", "/").rstrip("/").lower()
+        w = os.path.normpath(wd.replace("\\", "/")).replace("\\", "/").rstrip("/").lower()
+        try:
+            w = os.path.normpath(str(Path(wd).resolve())).replace("\\", "/").rstrip("/").lower()
+        except Exception:
+            pass
         if p == w or p.startswith(w + "/"):
             return True
     return False
@@ -514,6 +579,15 @@ def auto_respond(fork: dict, task_text: str = "",
         return None  # 正常等待,不需要自动响应(worker 处理)
 
     if state == "asking_choice":
+        # 2026-12-19 实机修正: 用户原文明确要求“先问我/等我选择/用提问卡问我”时，
+        # 绝不能被历史 remembered_choice 越权自动代选，必须交回用户决策。
+        if re.search(
+            r"(?:先不要动手|不要自己决定|不要自作主张|必须.{0,8}问我|"
+            r"提问卡.{0,8}问我|等我选择|等我确认|让我选|让我来选|先问我|先询问我)",
+            task_text or "",
+        ):
+            _set_rule("user_explicit_choice")
+            return None
         remember = None
         if ctx and ctx.get("agent"):
             try:
@@ -555,12 +629,28 @@ def _auto_select(options: list[str], task_text: str,
     # 策略 0(FR-C11 T14 实测): 选项正文与任务文本重合 → 选它。
     # 场景: WB 质疑命名不匹配("实际想要的是? 1 ts 2 js 3 就是 test_spec.py"),
     # 任务点名 test_spec.py → 唯一含该词的选项才是用户意图;盲选第一个=改名。
+    # 2026-12-18 实机修正: 如果任务原文只是“列出所有选项”导致多个选项都重合,
+    # 这不是用户偏好证据 —— 视为无依据交用户选(有历史选择时按历史选)。
     tt = (task_text or "")
+    learned = remember if (remember and remember in options) else None
+
+    def _opt_core(opt: str) -> str:
+        return re.sub(r"^(就是|直接|改为?|用)\s*", "", opt).strip()
+
+    matched = []
     for opt in options:
-        core = re.sub(r"^(就是|直接|改为?|用)\s*", "", opt).strip()
-        if core and core in tt:
-            _set_rule("option_in_task")
-            return f"选「{opt}」，保持任务文本原样，不要改名。"
+        core = _opt_core(opt)
+        if core and core in tt and opt not in matched:
+            matched.append(opt)
+    if len(matched) == 1:
+        _set_rule("option_in_task")
+        return f"选「{matched[0]}」，保持任务文本原样，不要改名。"
+    if len(matched) >= 2:
+        if learned:
+            _set_rule("learned_preference")
+            return f"按你之前的选择：选「{learned}」。"
+        _set_rule("ambiguous_options")
+        return None
 
     # 策略 0.5(T05 实测 21:38): WB 建了日期新工作区后问"用新还是旧目录"。
     # 只认**问句**里的迁移语义(选项里带"工作区"字样的普通新建分叉不算,
@@ -574,7 +664,6 @@ def _auto_select(options: list[str], task_text: str,
     # 策略 1(任务证据): 任务文本里有路径, 且有"路径类"选项 → 给路径。
     # "路径类"要看准: 2026-12-14 实测卡片选项「我来提供内容」曾被裸词「提供」
     # 误判成路径类, 任务里恰好有路径就答非所问。
-    learned = remember if (remember and remember in options) else None
     if paths and any(k in opt for k in ("路径", "文件位置", "目录位置")
                      for opt in options):
         _set_rule("task_path")

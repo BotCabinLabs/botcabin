@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""agent_adapter.py —— 五执行体标准化可插拔适配层（2026-12-10）。
+"""agent_adapter.py —— 多执行体标准化可插拔适配层（2026-12-10 起）。
 
 设计目标
 --------
@@ -12,7 +12,7 @@
   AdapterRegistry     按 agent 名取适配器
   CapabilityUnsupported  明确“该端没有此能力”，不静默假成功
 
-驱动层（workbuddy/codebuddy/trae/qoder/doubao）保持原样；适配器只做
+驱动层（workbuddy/codebuddy/trae/doubao）保持原样；适配器只做
 能力收敛与 UI 编排，避免重写五套发送/采集逻辑。
 """
 from __future__ import annotations
@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import action_guard
 import model_catalog
 import skill_catalog
 
@@ -77,6 +78,20 @@ async def _ws_eval(ws, expr: str, timeout: float = 30.0):
             return (r.get("result") or {}).get("value")
 
 
+async def _ws_call(ws, method: str, params: dict | None = None,
+                   timeout: float = 15.0):
+    """发送一条 CDP 方法并等待对应 id 的响应(用于 Input 等非 JS 命令)。"""
+    eid = int(time.time() * 1000) % 1000000
+    await ws.send(json.dumps({"id": eid, "method": method,
+                              "params": params or {}}))
+    while True:
+        m = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+        if m.get("id") == eid:
+            if m.get("error"):
+                raise RuntimeError(str(m["error"])[:200])
+            return m.get("result") or {}
+
+
 async def _ws_click(ws, x, y):
     for typ in ("mousePressed", "mouseReleased"):
         await ws.send(json.dumps({
@@ -86,6 +101,53 @@ async def _ws_click(ws, x, y):
                        "button": "left", "clickCount": 1}}))
         # 不等回复，CDP 按序处理
     await asyncio.sleep(0.2)
+
+
+async def _ws_drag_attach(ws, path: str, rect: dict, before: int) -> bool:
+    """CDP 拖拽本地文件到已定位的输入区并校验附件回显(不碰 OS 焦点)。"""
+    import os
+    p = Path(os.path.abspath(str(path)))
+    if not p.is_file():
+        return False
+    data = {
+        "items": [{"mimeType": "text/plain", "data": p.name}],
+        "files": [str(p)],
+        "dragOperationsMask": 1,
+    }
+    try:
+        for typ in ("dragEnter", "dragOver", "drop"):
+            await _ws_call(ws, "Input.dispatchDragEvent",
+                           {"type": typ, "x": int(rect["x"]),
+                            "y": int(rect["y"]), "data": data})
+            await asyncio.sleep(0.12)
+    except Exception:
+        return False
+    return await action_guard.wait_attachment_visible(
+        ws, _ws_eval, str(p), before=before, timeout=6.0, interval=0.4)
+
+
+async def _ws_attach_rect(ws, rect_js: str) -> dict | None:
+    """读取输入区视口中心坐标(JSON 字符串/对象均可)。"""
+    try:
+        raw = await _ws_eval(ws, rect_js)
+        if not raw:
+            return None
+        d = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(d, dict) and d.get("x") is not None and d.get("y") is not None:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+async def _agent_attachment_via_cdp(ws, path: str, before: int,
+                                    rect_js: str, tries: int = 2) -> bool:
+    for _ in range(max(1, tries)):
+        rect = await _ws_attach_rect(ws, rect_js)
+        if rect and await _ws_drag_attach(ws, path, rect, before):
+            return True
+        await asyncio.sleep(0.5)
+    return False
 
 
 async def _ws_click_leaf(ws, text: str, doc_expr: str = "document",
@@ -325,14 +387,31 @@ def strip_echo(reply: str, task_text: str = "") -> str:
     head, tail = tn[:20], tn[-20:]
     sn = _NO_WS.sub("", s)
     span = int(len(tn) * 1.3) + 400
-    ti = sn.rfind(tail)
-    if ti < 0:
-        return s
+    # 2026-12-19 实机修正: 若提问末尾带固定输出模板（如 CODE_1=WB85-83\nSTAGE=1），
+    # 助手遵照格式回复时也会以相同模板结尾。旧逻辑用 sn.rfind(tail) 命中了助手回复
+    # 末尾，一刀切完返回空串 ""。这里先找提问回显段（遇助手分隔符即止），且绝不接受
+    # 切完为空串的 cut。
+    asst_marks = ("WorkBuddy", "CodeBuddy", "TRAE", "豆包", "已完成", "思考过程")
     hi = sn.rfind(head)
     while hi >= 0:
-        if ti > hi and ti - hi <= span:
+        # 只在 hi 之后、且尚未越过助手正文分隔符的窗口内找提问尾 tail
+        win_end = len(sn)
+        for mk in asst_marks:
+            mp = sn.find(mk, hi + len(head))
+            if mp >= 0:
+                win_end = min(win_end, mp)
+        # 也限制时间戳（如 11:54）之后的助手正文不参与回显匹配
+        m_ts = re.search(r"\n\d{1,2}:\d{2}\n", s[_orig_index(s, hi + len(head)):])
+        if m_ts:
+            ts_sn = len(_NO_WS.sub("", s[:_orig_index(s, hi + len(head)) + m_ts.start()]))
+            win_end = min(win_end, ts_sn)
+        search_end = min(win_end, hi + len(head) + span)
+        ti = sn.rfind(tail, hi + len(head), search_end)
+        while ti >= 0:
             cut = _orig_index(s, ti + len(tail))
-            return s[cut:].lstrip("\n")
+            if s[cut:].strip():
+                return s[cut:].lstrip("\n")
+            ti = sn.rfind(tail, hi + len(head), ti)
         hi = sn.rfind(head, 0, hi)     # 这一处头离尾太远(可能是更早的一轮), 往前找
     return s
 
@@ -347,8 +426,8 @@ def clean_reply(reply: str, task_text: str = "") -> str:
     if not s:
         return s
     # 尾部噪声：消耗/免责声明/首页提示
-    for marker in ("\n共消耗", "\n内容由 AI 生成", "\n今天帮你做些什么",
-                   "\n默认权限", "\n@ 添加上下文"):
+    for marker in ("\n共消耗", "\n已消耗", "\n内容由 AI 生成",
+                   "\n今天帮你做些什么", "\n默认权限", "\n@ 添加上下文"):
         idx = s.rfind(marker)
         if idx > 0:
             s = s[:idx]
@@ -364,7 +443,30 @@ def clean_reply(reply: str, task_text: str = "") -> str:
             if idx >= 0:
                 s = s[idx + len(probe):]
                 break
+    tn = _NO_WS.sub("", t)
+
+    def _is_prompt_line(x: str) -> bool:
+        xn = _NO_WS.sub("", x)
+        # 只清掉较长的任务指令回显行；卡片问句/选项往往很短且本身就在任务原文
+        # 里出现，不能被误删（否则 WorkBuddy 确认卡会被清空成空回复）。
+        return bool(len(xn) >= 16 and tn and xn in tn)
+
     lines = [x.rstrip() for x in s.splitlines()]
+    # 复杂任务首轮(2026-12-18 实机): 长提示词回显可能缺开头，strip_echo 的
+    # 头尾匹配失效；逐行去掉仍属于任务原文的行，直到真正的助手正文。
+    while lines:
+        x = lines[0].strip()
+        if (not x
+                or x in ("WorkBuddy", "CodeBuddy", "TRAE", "豆包",
+                         "思考过程")
+                or re.match(r"^\d{1,2}:\d{2}$", x)
+                or re.match(r"^(已完成|任务耗时|已读取|共消耗|已消耗|Tokens?:)", x)
+                or x.startswith("\ufeff")
+                or _is_prompt_line(x)):
+            lines.pop(0)
+            continue
+        break
+    s = "\n".join(lines)
     # CodeBuddy 指标块：积分:/Tokens: 之后都是 UI 统计，不是答案
     for i, ln in enumerate(lines):
         if ln.strip() in ("积分:", "Tokens:") or ln.strip().startswith("Tokens:"):
@@ -381,7 +483,7 @@ def clean_reply(reply: str, task_text: str = "") -> str:
     while lines:
         x = lines[0].strip()
         if (not x
-                or x in ("WorkBuddy", "CodeBuddy", "TRAE", "Qoder", "豆包",
+                or x in ("WorkBuddy", "CodeBuddy", "TRAE", "豆包",
                          "思考过程")
                 or re.match(r"^\d{1,2}:\d{2}$", x)
                 or re.match(r"^(已完成|任务耗时|已读取|共消耗|Tokens?:)", x)
@@ -394,10 +496,24 @@ def clean_reply(reply: str, task_text: str = "") -> str:
         x = lines[-1].strip()
         if (not x or re.match(r"^\d{1,2}:\d{2}$", x)
                 or re.match(r"^\d+(\.\d+)?%$", x)
-                or re.match(r"^(已完成|任务耗时|共消耗)", x)):
+                or re.match(r"^(已完成|任务耗时|共消耗|已消耗)", x)):
             lines.pop()
             continue
         break
+    # WorkBuddy 产物预览卡尾部（2026-12-18 skill 实测）:
+    # skill_demo.docx / 本地 · 5.3 KB / 分享 / 查看所有产物 (1)
+    # 属于界面卡片，不是模型回复正文。
+    for i in range(len(lines) - 1, max(-1, len(lines) - 8), -1):
+        if ("查看所有产物" in lines[i]
+                or re.match(r"^\s*本地\s*·", lines[i])):
+            j = i
+            while j > 0 and lines[j - 1].strip() and \
+                    not lines[j - 1].strip().endswith(("。", "！", "？", "：", ":")):
+                j -= 1
+            lines = lines[:j]
+            while lines and not lines[-1].strip():
+                lines.pop()
+            break
     return "\n".join(lines).strip()
 
 
@@ -490,6 +606,7 @@ class AgentAdapter:
                 "switch": dict(self.TIER_CONTROLS),
                 "note": self._tier_note(),
             },
+            "catalog_meta": model_catalog.catalog_meta(self.name),
         }
 
     def _tier_note(self) -> str:
@@ -505,8 +622,9 @@ class AgentAdapter:
                  "max": "Max"}[k] for k in got))
         return ", ".join(parts)
 
-    _EFFORT_LABELS = {"none": "不思考", "low": "低", "medium": "中",
-                      "high": "高", "ultra": "极高", "max": "最高",
+    _EFFORT_LABELS = {"none": "不思考", "off": "关闭", "minimal": "最低",
+                      "low": "低", "medium": "中", "high": "高",
+                      "auto": "自动", "ultra": "极高", "max": "最高",
                       "xhigh": "超高"}
 
     def _model_details(self) -> list[dict]:
@@ -515,9 +633,13 @@ class AgentAdapter:
         out = []
         for m in model_catalog.catalog_for(self.name):
             mode = rmode
-            if self.name == "doubao" and m["id"] == "自动":
+            if self.name in ("doubao", "doubaowork") and m["id"] == "自动":
                 mode = "auto"
             levels = list(m.get("efforts") or []) if mode == "independent" else []
+            # 逐模型真实能力：执行体级声明 independent，但该模型没有任何可用档
+            # (DSH profile 未声明 / OpenCode 无 variant) 时，该模型如实标 none。
+            if mode == "independent" and not levels:
+                mode = "none"
             blocked = model_catalog.model_blocked(self.name, m)
             p = model_catalog.model_params(m)
             out.append({
@@ -802,7 +924,8 @@ class WorkBuddyAdapter(AgentAdapter):
         # 2026-12-13 实机: 同一入口附加 PNG, Hy4 flash 正确读出图里的数字 →
         # 图片不是"模型声明支持", 而是**客户端入口确实能吃图**, 才在这里声明。
         return {"supported": True, "kinds": ["file", "image"],
-                "method": "add_menu+native_dialog"}
+                "method": "cdp_drag+native_dialog_fallback",
+                "note": "CDP 拖拽免焦点优先; 仅目标已在前台时才用原生对话框兜底"}
 
     def _skills(self):
         # 2026-12-12 实采 `/` 菜单: 技能 26 + 指令 4(/compact /loop 两个表格指令)
@@ -880,7 +1003,16 @@ class WorkBuddyAdapter(AgentAdapter):
                         text, follow_up=True, preserve_attachments=True)
                 return await self.driver._poll_tail_async(snap, timeout)
 
-            return clean_reply(asyncio.run(_run()), text)
+            reply = asyncio.run(_run())
+            # 2026-12-20 实机(S1): 附件路径绕开 deliver_and_collect, 首轮结束后
+            # 从不记会话句柄; 路由层兜底读"侧栏最新卡片"时新会话卡还没进侧栏,
+            # 把上一个会话的标题记成了本任务句柄 → 之后切回原任务打开的是别的
+            # 会话。附件任务与纯文本任务一样在首轮回复后记句柄。
+            try:
+                self.driver.capture_session_title()
+            except Exception:
+                pass
+            return clean_reply(reply, text)
         # 纯文本: 模型切换交给 driver —— 在它新建的会话内、输入文本之前执行。
         # 任务级档位则要先由自己开新会话+选模型, 再切档, 最后让 driver 跳过新建。
         if tiers:
@@ -954,22 +1086,38 @@ class WorkBuddyAdapter(AgentAdapter):
                 await _ws_key(ws, "Enter", "Enter", 13)
             # 技能 chip 会先出现在聊天列；「已完成」出现后再等渲染稳定，
             # 避免只采到 chip/用户消息。
+            # 2026-12-18 实机: 之前用 `"已完成" in tail[idx:]` 判完成，
+            # 任务正文表格里出现「已完成/Alice」时发送当秒就误判完成，采到的是
+            # 工具步骤中间的思考文案；必须认状态行「已完成 46s」。
             deadline = time.time() + timeout
             saw_done = False
             anchor = text.strip()[:12]
+            done_re = re.compile(r"已完成\s*\d+(?:\.\d+)?\s*s")
             while time.time() < deadline:
                 await asyncio.sleep(4)
                 tail = await self.driver._chat_tail_async()
                 idx = tail.rfind(anchor) if anchor else -1
-                if idx >= 0 and "已完成" in tail[idx:]:
+                if idx >= 0 and done_re.search(tail[idx:]):
                     saw_done = True
                     break
             if saw_done:
                 await asyncio.sleep(8)
-            return await self.driver._chat_tail_async()
+            raw = await self.driver._chat_tail_async()
+            if saw_done and re.search(r"已处理\s*\d+|深度思考中|查看文件、|运行校验：", raw):
+                # 状态刚出现时正文可能仍停在工具步骤；再等一轮最终文案。
+                await asyncio.sleep(4)
+                raw = await self.driver._chat_tail_async()
+            return raw
 
         raw = asyncio.run(_run())
         self._last_raw_tail = raw
+        # 2026-12-18 实机: skill 路径绕开 deliver_and_collect, 旧会话柄仍留在
+        # _LAST_ACTIVE_TITLE, 任务会被记成上一个任务的 session_title。完成时
+        # 刷新当前会话标题，保证后续 follow_up 定向到本 skill 任务会话。
+        try:
+            self.driver.capture_session_title()
+        except Exception:
+            pass
         return clean_reply(raw, text)
 
     def attach(self, paths):
@@ -983,37 +1131,92 @@ class WorkBuddyAdapter(AgentAdapter):
         """在刚派发过的那个会话里续发: 以「上一条提示词」为内容标记校验会话
         归属(见 cdp_driver._ensure_session), 校验不过会拒绝盲发并抛错。"""
         marker = (getattr(self, "_last_prompt", "") or "").strip()[:16]
+        kw = {}
+        rid = getattr(self.driver, "last_session_id", lambda: "")() or ""
+        if rid:
+            kw["resume_id"] = rid
         return self.driver.deliver_and_collect(
             text, timeout=timeout, follow_up=True,
             resume_title=self.driver.last_session_title(),
-            resume_marker=marker)
+            resume_marker=marker, **kw)
 
     async def _attach_async(self, paths):
         import websockets
         url = await self.driver._page()
+        rect_js = r"""
+          (() => {
+            const eds = [...document.querySelectorAll('div[contenteditable="true"]')]
+              .filter(e => e.offsetParent !== null);
+            if (!eds.length) return null;
+            eds.sort((a, b) => {
+              const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+              return rb.width * rb.height - ra.width * ra.height;
+            });
+            const r = eds[0].getBoundingClientRect();
+            return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                                   y: Math.round(r.y + r.height / 2)});
+          })()
+        """
         results = []
         async with websockets.connect(url, open_timeout=10,
                                       max_size=20 * 1024 * 1024) as ws:
             for p in paths:
-                await _ws_key(ws, "Escape", "Escape", 27, times=2)
-                await asyncio.sleep(0.3)
-                ok = await _ws_click_selector(ws, ".cr-add-menu__trigger", 5)
-                if not ok:
+                last_fail = {"path": p, "error": "attach not attempted"}
+                attached_ok = False
+                before_visible = await action_guard.dom_attachment_count(
+                    ws, _ws_eval, p)
+                # 1) CDP 拖拽优先: 不打开原生对话框、不抢焦点(2026-12-19 实测)
+                if await _agent_attachment_via_cdp(ws, p, before_visible, rect_js):
+                    results.append({"path": p, "name": Path(p).name,
+                                    "via": "cdp_drag"})
+                    await asyncio.sleep(0.8)
+                    continue
+                # 2) 原生对话框兜底: 仅当用户本来就在使用 WorkBuddy 时才允许,
+                #    不在前台时拒绝为附件抢焦点
+                if not action_guard.foreground_is_image(("workbuddy",)):
                     return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "add menu trigger not found"}]}
-                await asyncio.sleep(0.6)
-                if not await _ws_click_leaf(ws, "添加文件", timeout=3):
+                            "failed": [{"path": p,
+                                        "error": "CDP 拖拽附件未回显; 目标不在前台，已拒绝抢焦点开原生对话框"}]}
+                for attempt in range(3):
+                    await _ws_key(ws, "Escape", "Escape", 27, times=2)
+                    await asyncio.sleep(0.3)
+                    if attempt > 0:
+                        try:
+                            self.driver.ensure_wb(activate=True)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.5)
+                    ok = await _ws_click_selector(ws, ".cr-add-menu__trigger", 5)
+                    if not ok:
+                        last_fail = {"path": p, "error": "add menu trigger not found"}
+                        continue
+                    await asyncio.sleep(0.6)
+                    if not await _ws_click_leaf(ws, "添加文件", timeout=3):
+                        last_fail = {"path": p, "error": "添加文件 not found"}
+                        continue
+                    await asyncio.sleep(0.7)
+                    if not await _ws_click_leaf(ws, "本地文件", timeout=3):
+                        last_fail = {"path": p, "error": "本地文件 not found"}
+                        continue
+                    r = _attach_native([p], self.image)
+                    if r.get("ok"):
+                        seen = await action_guard.wait_attachment_visible(
+                            ws, _ws_eval, p, before=before_visible,
+                            timeout=5.0, interval=0.5)
+                        if seen:
+                            attached_ok = True
+                            results.extend(r.get("attached") or [])
+                            break
+                        last_fail = {"path": p,
+                                     "error": "附件没有出现在输入框(回显校验失败)"}
+                        await asyncio.sleep(0.8)
+                        continue
+                    failures = r.get("failed") or [{"path": p, "error": r}]
+                    last_fail = failures[0] if isinstance(failures, list) and failures else last_fail
+                    await asyncio.sleep(1.0)
+                if not attached_ok:
                     return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "添加文件 not found"}]}
-                await asyncio.sleep(0.7)
-                if not await _ws_click_leaf(ws, "本地文件", timeout=3):
-                    return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "本地文件 not found"}]}
-                r = _attach_native([p], self.image)
-                if not r.get("ok"):
-                    return {"ok": False, "attached": results,
-                            "failed": r.get("failed") or [{"path": p, "error": r}]}
-                results.extend(r.get("attached") or [])
+                            "failed": [last_fail]}
                 await asyncio.sleep(0.8)
         return {"ok": True, "attached": results, "failed": []}
 
@@ -1046,7 +1249,8 @@ class CodeBuddyAdapter(AgentAdapter):
     def _attachments(self):
         # 2026-12-13 实机: 同一入口附加 PNG, Hy4 flash 正确读出图里的数字
         return {"supported": True, "kinds": ["file", "folder", "image"],
-                "method": "context_menu+native_dialog"}
+                "method": "cdp_drag+native_dialog_fallback",
+                "note": "CDP 拖拽免焦点优先; 仅目标已在前台时才用原生对话框兜底"}
 
     def _skills(self):
         # 2026-12-12 实采 `/` 菜单: Skills 9 + 内置指令 9 + Commands 9
@@ -1185,7 +1389,7 @@ class CodeBuddyAdapter(AgentAdapter):
     def send(self, text: str, *, model: str | None = None,
              effort: str | None = None, attachments: list[str] | None = None,
              skill: str | None = None, mode: str | None = None,
-             timeout: float = 180.0, follow_up: bool = False,
+             timeout: float = 300.0, follow_up: bool = False,
              tiers: dict | None = None) -> str:
         if follow_up:
             # CodeBuddy 的驱动本来就发在当前面板: 续发即跟进, 上一轮上下文都在
@@ -1246,38 +1450,81 @@ class CodeBuddyAdapter(AgentAdapter):
         if not target:
             return {"ok": False, "attached": [],
                     "failed": [{"error": "chat panel not found"}]}
+        rect_js = self.driver._doc_js(r"""
+          const ed = shownAll('[contenteditable=true]')[0];
+          if (!ed) return null;
+          const r = ed.getBoundingClientRect();
+          return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                                 y: Math.round(r.y + r.height / 2)});
+        """)
         results = []
         async with websockets.connect(target["webSocketDebuggerUrl"],
                                       max_size=10 * 1024 * 1024) as ws:
             for p in paths:
-                await _ws_key(ws, "Escape", "Escape", 27, times=2)
-                await asyncio.sleep(0.3)
-                ok = await _ws_click_leaf(ws, "上传文件或更多操作",
-                                          doc_expr="window.frames[0].document",
-                                          exact=False, timeout=4)
-                if not ok:
+                attached_ok = False
+                last_fail = {"path": p, "error": "attach not attempted"}
+                before_visible = await action_guard.dom_attachment_count(
+                    ws, _ws_eval, p)
+                # 1) CDP 拖拽优先: 不开原生对话框/不抢焦点(2026-12-19 实测)
+                if await _agent_attachment_via_cdp(ws, p, before_visible, rect_js):
+                    results.append({"path": p, "name": Path(p).name,
+                                    "via": "cdp_drag"})
+                    await asyncio.sleep(1.0)
+                    continue
+                # 2) 原生对话框兜底: 仅当用户本来就在使用 CodeBuddy
+                if not action_guard.foreground_is_image(("codebuddy",)):
+                    return {"ok": False, "attached": results,
+                            "failed": [{"path": p,
+                                        "error": "CDP 拖拽附件未回显; 目标不在前台，已拒绝抢焦点开原生对话框"}]}
+                for attempt in range(3):
+                    await _ws_key(ws, "Escape", "Escape", 27, times=2)
+                    await asyncio.sleep(0.3)
+                    if attempt > 0:
+                        try:
+                            self.driver.ensure_cb()
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.5)
                     ok = await _ws_click_leaf(ws, "上传文件或更多操作",
-                                              exact=False, timeout=2)
-                if not ok:
+                                              doc_expr="window.frames[0].document",
+                                              exact=False, timeout=4)
+                    if not ok:
+                        ok = await _ws_click_leaf(ws, "上传文件或更多操作",
+                                                  exact=False, timeout=2)
+                    if not ok:
+                        last_fail = {"path": p, "error": "upload button not found"}
+                        continue
+                    await asyncio.sleep(0.5)
+                    if not await _ws_click_leaf(ws, "添加上下文",
+                                                doc_expr="window.frames[0].document",
+                                                timeout=3):
+                        last_fail = {"path": p, "error": "添加上下文 not found"}
+                        continue
+                    await asyncio.sleep(0.5)
+                    if not await _ws_click_leaf(ws, "添加本地文件",
+                                                doc_expr="window.frames[0].document",
+                                                timeout=3):
+                        last_fail = {"path": p, "error": "添加本地文件 not found"}
+                        continue
+                    r = _attach_native([p], self.image)
+                    if r.get("ok"):
+                        seen = await action_guard.wait_attachment_visible(
+                            ws, _ws_eval, p, before=before_visible,
+                            timeout=5.0, interval=0.5)
+                        if seen:
+                            attached_ok = True
+                            results.extend(r.get("attached") or [])
+                            break
+                        last_fail = {"path": p,
+                                     "error": "附件没有出现在输入框(回显校验失败)"}
+                        await asyncio.sleep(0.8)
+                        continue
+                    failures = r.get("failed") or [{"path": p, "error": r}]
+                    last_fail = failures[0] if isinstance(failures, list) and failures else last_fail
+                    await asyncio.sleep(1.0)
+                if not attached_ok:
                     return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "upload button not found"}]}
-                await asyncio.sleep(0.5)
-                if not await _ws_click_leaf(ws, "添加上下文",
-                                            doc_expr="window.frames[0].document",
-                                            timeout=3):
-                    return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "添加上下文 not found"}]}
-                await asyncio.sleep(0.5)
-                if not await _ws_click_leaf(ws, "添加本地文件",
-                                            doc_expr="window.frames[0].document",
-                                            timeout=3):
-                    return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "添加本地文件 not found"}]}
-                r = _attach_native([p], self.image)
-                if not r.get("ok"):
-                    return {"ok": False, "attached": results,
-                            "failed": r.get("failed") or [{"path": p, "error": r}]}
-                results.extend(r.get("attached") or [])
+                            "failed": [last_fail]}
                 await asyncio.sleep(1.0)
         return {"ok": True, "attached": results, "failed": []}
 
@@ -1342,7 +1589,8 @@ class TraeAdapter(AgentAdapter):
 
     def _attachments(self):
         return {"supported": True, "kinds": ["file", "feishu_doc"],
-                "method": "attach_menu+native_dialog"}
+                "method": "cdp_drag+native_dialog_fallback",
+                "note": "CDP 拖拽免焦点优先; 仅目标已在前台时才用原生对话框兜底"}
 
     def _skills(self):
         # 2026-12-12 实采 `/` 弹层: 插件 8 + 命令 4(Side Chat/Spec/Plan/Goal) + 技能 53
@@ -1355,8 +1603,11 @@ class TraeAdapter(AgentAdapter):
                 "note": "MCP 设置入口可见；按安全边界不自动改第三方配置"}
 
     def _modes(self):
-        # Trae 的 Agent 是默认形态，没有可切换的工作模式入口
-        return []
+        # Trae 有 IDE / SOLO 两种窗口形态, 以及 Agent 侧入口(2026-12-20 实机)。
+        return ["IDE", "SOLO", "Agent"]
+
+    def set_mode(self, mode: str) -> str:
+        return self.driver.set_mode(mode)
 
     def _permissions(self):
         return ["手动审批", "自动审批", "完全访问", "自定义"]
@@ -1381,6 +1632,9 @@ class TraeAdapter(AgentAdapter):
              timeout: float = 180.0, follow_up: bool = False,
              tiers: dict | None = None) -> str:
         self.ensure()
+        if mode:
+            # 失败即抛出: 不允许模式切换异常被吞后按旧模式继续发送
+            self.set_mode(mode)
         if follow_up:
             # 跟进不点「新任务」: SOLO 的输入框就在当前会话底部, 续发即带上下文
             self.driver.ensure_visible()
@@ -1564,6 +1818,15 @@ class TraeAdapter(AgentAdapter):
     async def _attach_async(self, paths):
         import websockets
         url = await self.driver._page_url()
+        rect_js = r"""
+          (() => {
+            const ed = document.querySelector('.chat-input-v2-input-box-editable');
+            if (!ed || ed.offsetParent === null) return null;
+            const r = ed.getBoundingClientRect();
+            return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                                   y: Math.round(r.y + r.height / 2)});
+          })()
+        """
         results = []
         async with websockets.connect(url, open_timeout=10,
                                       max_size=20 * 1024 * 1024) as ws:
@@ -1574,6 +1837,35 @@ class TraeAdapter(AgentAdapter):
                 await asyncio.sleep(0.4)
             base = 0  # 进入时已清场: 期望芯片数从 0 开始累加
             for p in paths:
+                attached_ok = False
+                last_fail = {"path": p, "error": "attach not attempted"}
+                before_visible = await action_guard.dom_attachment_count(
+                    ws, _ws_eval, p)
+                # 1) CDP 拖拽优先: 不开原生文件对话框/不抢焦点(2026-12-20 实测)
+                if await _agent_attachment_via_cdp(ws, p, before_visible, rect_js):
+                    want = base + len(results) + 1
+                    got = 0
+                    for _ in range(8):
+                        await asyncio.sleep(0.4)
+                        got = await self._chip_count(ws)
+                        if got >= want:
+                            break
+                    if got >= want:
+                        results.append({"path": p, "name": Path(p).name,
+                                        "via": "cdp_drag"})
+                        attached_ok = True
+                    else:
+                        last_fail = {"path": p,
+                                     "error": "CDP 拖拽后芯片数未增加(期望 %d, 实际 %d)"
+                                              % (want, got)}
+                if attached_ok:
+                    await asyncio.sleep(0.4)
+                    continue
+                # 2) 原生对话框兜底: 仅当用户本来就在使用 Trae
+                if not action_guard.foreground_is_image(("trae",)):
+                    return {"ok": False, "attached": results,
+                            "failed": [{"path": p,
+                                        "error": "CDP 拖拽附件未回显; 目标不在前台，已拒绝抢焦点开原生对话框"}]}
                 # 打开「+ → 上传附件」。两个实测坑:
                 # ① 上一轮的原生对话框关闭后菜单可能还开着, 再点触发器会把菜单收起;
                 # ② 对话框刚关闭时窗口正在重新拿焦点, 紧接着的那次点击会被吃掉。
@@ -1647,80 +1939,6 @@ class TraeAdapter(AgentAdapter):
             return {"ok": False, "error": str(e)}
 
 
-# ---------------------------------------------------------------- Qoder
-class QoderAdapter(AgentAdapter):
-    name = "qoder"
-    label = "Qoder"
-    image = "Qoder.exe"
-
-    def __init__(self):
-        import qoder_driver
-        self.driver = qoder_driver
-
-    def _reasoning(self):
-        return {"mode": "model_tier", "levels": ["low", "medium", "high"],
-                "note": "经济/快速/极致是模型/计费档，不是独立思考强度"}
-
-    def _attachments(self):
-        return {"supported": False, "kinds": [],
-                "method": "0.6.2 添加上下文菜单未发现文件入口"}
-
-    def _skills(self):
-        return {"supported": True, "count": 0, "method": "slash_picker",
-                "invoke": False,
-                "examples": ["mode", "skill", "plugin", "connector", "command"]}
-
-    def _mcp(self):
-        return {"supported": True, "method": "connector_menu", "servers": []}
-
-    def _modes(self):
-        return ["目标", "计划", "Forge", "PPT", "站点"]
-
-    def _permissions(self):
-        return ["每次询问", "风险询问", "完全访问"]
-
-    def _blocked(self):
-        return {"code": "model_invalid",
-                "reason": "当前账号模型显示「模型已失效」，切换不回写、发送禁用",
-                "action": "登录/订阅恢复或切换可用模型后重试"}
-
-    def ensure(self):
-        if self.driver.cdp_alive(timeout=2.0):
-            return "cdp-ready"
-        return self.driver.ensure_qoder()
-
-    def _send_text(self, text, timeout):
-        return self.driver.send_and_collect(text, timeout=timeout)
-
-    def select_effort(self, level: str) -> str:
-        m = {"low": "经济", "medium": "快速", "high": "极致"}.get(level)
-        if not m:
-            raise CapabilityUnsupported(self.name, "select_effort", level)
-        return self.driver.select_model(m)
-
-    def set_mode(self, mode: str) -> str:
-        return asyncio.run(self._set_mode_async(mode))
-
-    async def _set_mode_async(self, mode):
-        import websockets
-        url = await self.driver._page_url()
-        async with websockets.connect(url, open_timeout=10,
-                                      max_size=20 * 1024 * 1024) as ws:
-            if not await _ws_click_leaf(ws, "添加上下文", timeout=4):
-                raise CapabilityUnsupported(self.name, "mode",
-                                            "添加上下文 not found")
-            await asyncio.sleep(0.8)
-            if not await _ws_click_leaf(ws, mode, timeout=3):
-                raise RuntimeError("Qoder 模式菜单没有 " + mode)
-            await asyncio.sleep(0.5)
-            return "selected:" + mode
-
-    def attach(self, paths):
-        raise CapabilityUnsupported(
-            self.name, "attachments",
-            "Qoder 0.6.2 添加上下文菜单未发现文件/附件入口；已保留能力位")
-
-
 # ---------------------------------------------------------------- Doubao
 class DoubaoAdapter(AgentAdapter):
     name = "doubao"
@@ -1741,7 +1959,8 @@ class DoubaoAdapter(AgentAdapter):
 
     def _attachments(self):
         return {"supported": True, "kinds": ["file", "image", "folder"],
-                "method": "plus_menu+native_dialog"}
+                "method": "cdp_drag+native_dialog_fallback",
+                "note": "CDP 拖拽免焦点优先; 仅目标已在前台时才用原生对话框兜底"}
 
     def _skills(self):
         # 2026-12-12 实采「更多技能」面板: 快捷功能 4 + 技能 35(菜单标 38,
@@ -1753,9 +1972,38 @@ class DoubaoAdapter(AgentAdapter):
         return {"supported": False, "method": "插件体系未标 MCP", "servers": []}
 
     def _modes(self):
-        # 2026-12-12 实测新版 UI: 「工作」是唯一能做任务/选模型的页面;
-        # 「对话」页只有 快速/专家、没有模型芯片, 不当作任务模式暴露。
-        return ["工作"]
+        # 2026-12-19: 支持「对话 / 工作」两种页面模式。
+        # 「对话」适合简单问答(无模型芯片/技能/附件/思考档)；
+        # 「工作」适合文件/代码/技能/模型选择等复杂任务。
+        return ["对话", "工作"]
+
+    _MODE_ALIASES = {
+        "chat": "对话", "对话": "对话", "simple": "对话", "简单": "对话",
+        "work": "工作", "工作": "工作", "complex": "工作", "复杂": "工作",
+    }
+    _COMPLEX_MARKERS = re.compile(
+        r"文件|目录|文件夹|桌面|保存|写入|创建|修改|删除|代码|脚本|程序|项目|"
+        r"仓库|测试|运行|执行|命令|终端|附件|上传|技能|表格|excel|word|ppt|"
+        r"pdf|文档|报告|分析|对比|多步|步骤|然后|依次|批量|整理|归档|网页|"
+        r"浏览器|搜索|联网|工具", re.I)
+    # “不要调用工具/不用联网”是简单任务的约束，不应把 工具/联网 当成复杂信号
+    _NEGATED_MARKER_RE = re.compile(
+        r"(?:不要|不用|别|禁止|请勿|勿|不能|无需|不需要|无须)\s*"
+        r"(?:调用|使用|借助|通过|打开|查)?\s*(?:任何)?\s*"
+        r"(?:外部)?(?:工具|函数|脚本|程序|命令|终端|联网|网络|搜索|浏览器|网页)"
+        r"(?:调用|操作)?", re.I)
+
+    @classmethod
+    def recommend_mode(cls, text: str, *, attachments=None, skill=None,
+                       effort=None, model=None, tiers=None) -> str:
+        """按任务特征推荐豆包模式：简单文本 → 对话；复杂/带资产 → 工作。"""
+        if attachments or skill or effort or model or tiers:
+            return "工作"
+        t = str(text or "").strip()
+        scan = cls._NEGATED_MARKER_RE.sub("", t).strip()
+        if len(scan) <= 90 and not cls._COMPLEX_MARKERS.search(scan):
+            return "对话"
+        return "工作"
 
     def _permissions(self):
         return ["按需确认"]
@@ -1781,6 +2029,25 @@ class DoubaoAdapter(AgentAdapter):
             return "cdp-ready"
         return self.driver.ensure_doubao()
 
+    def _fg_keys(self):
+        return ("doubao",)
+
+    def _driver_page_mode(self):
+        """读当前豆包页面真实模式；无探针的最小测试驱动返回 None 跳过校验。"""
+        fn = getattr(self.driver, "page_mode", None)
+        if callable(fn):
+            try:
+                return str(fn() or "unknown")
+            except Exception:
+                return "unknown"
+        fn2 = getattr(self.driver, "_on_work_page", None)
+        if callable(fn2):
+            try:
+                return "work" if fn2() else "dialogue"
+            except Exception:
+                return "unknown"
+        return None
+
     def _send_text(self, text, timeout):
         return self.driver.send_and_collect(text, timeout=timeout)
 
@@ -1790,18 +2057,70 @@ class DoubaoAdapter(AgentAdapter):
              timeout: float = 180.0, follow_up: bool = False,
              tiers: dict | None = None) -> str:
         self.ensure()
+        raw_mode = str(mode or "").strip()
+        norm_mode = ""
+        if raw_mode.lower() in ("auto", "自动", "自适应"):
+            norm_mode = self.recommend_mode(
+                text, attachments=attachments, skill=skill, effort=effort,
+                model=model, tiers=tiers)
+        elif raw_mode:
+            norm_mode = self._MODE_ALIASES.get(raw_mode.lower(), raw_mode)
+            if norm_mode not in ("对话", "工作"):
+                raise CapabilityUnsupported(self.name, "mode",
+                                            "不支持的豆包模式: %s" % raw_mode[:40])
         if follow_up:
-            # 豆包驱动本来就发在当前对话里: 续发即跟进
-            return clean_reply(self._send_follow_up(text, timeout), text)
-        if mode:
-            self.set_mode(mode)
+            # 豆包续聊: 保留任务当前页面模式，不强制切工作页/不新建任务
+            return clean_reply(self._send_follow_up(text, timeout,
+                                                    mode=norm_mode or None), text)
+        if not norm_mode:
+            norm_mode = "工作"  # 兼容既有默认工作页行为
+        if norm_mode == "对话":
+            if attachments or skill or effort or tiers or model is not None:
+                raise CapabilityUnsupported(
+                    self.name, "mode",
+                    "豆包「对话」模式不支持附件/技能/思考强度/模型选择，请改用「工作」模式")
+            last_page = None
+            for _attempt in range(3):
+                try:
+                    self.set_mode("对话")
+                except Exception:
+                    pass
+                chat_new = getattr(self.driver, "new_chat_dialogue", None)
+                if chat_new:
+                    try:
+                        chat_new()
+                    except Exception:
+                        pass
+                time.sleep(0.8)
+                last_page = self._driver_page_mode()
+                if last_page in (None, "dialogue"):
+                    break
+                time.sleep(0.6)
+            if last_page not in (None, "dialogue"):
+                raise RuntimeError(
+                    "豆包对话页切换未生效(当前页面=%s)，已拒绝发送" % last_page)
+            return clean_reply(self.driver.send_and_collect(
+                text, timeout=timeout, keep_mode="对话"), text)
+        if raw_mode:
+            try:
+                self.set_mode("工作")
+            except Exception:
+                pass
         # 新任务从空对话开始(2026-12-12 之前所有任务都接在同一个对话里,
         # 上下文越滚越大; 入口不可用时沿用当前对话, 不阻断)
-        try:
-            self.new_chat()
-            time.sleep(1.0)
-        except CapabilityUnsupported:
-            pass
+        last_work_page = None
+        for _attempt in range(3):
+            try:
+                self.new_chat()
+            except CapabilityUnsupported:
+                pass
+            time.sleep(0.8)
+            last_work_page = self._driver_page_mode()
+            if last_work_page in (None, "work"):
+                break
+            time.sleep(0.6)
+        if last_work_page == "dialogue":
+            raise RuntimeError("豆包工作页切换未生效(当前仍为对话页)，已拒绝发送")
         # 普通任务默认低价档(注册表 tiers.simple[0]); 显式 model 优先。
         # 豆包的新对话不会沿用上一轮的模型芯片, 所以必须在进了新对话之后切。
         model = model or registry_default_model(self.name)
@@ -1823,8 +2142,15 @@ class DoubaoAdapter(AgentAdapter):
                 text, timeout=timeout, skill=skill), text)
         return clean_reply(self.driver.send_and_collect(text, timeout=timeout), text)
 
-    def _send_follow_up(self, text: str, timeout: float) -> str:
+    def _send_follow_up(self, text: str, timeout: float,
+                        mode: str | None = None) -> str:
         """在当前对话里续发(豆包的输入框就在同一对话底部)。"""
+        fn = getattr(self.driver, "send_and_collect_follow_up", None)
+        if fn:
+            try:
+                return fn(text, timeout=timeout, mode=mode)
+            except TypeError:
+                return fn(text, timeout=timeout)
         return self.driver.send_and_collect(text, timeout=timeout)
 
     def new_chat(self) -> bool:
@@ -1841,29 +2167,82 @@ class DoubaoAdapter(AgentAdapter):
     async def _attach_async(self, paths):
         import websockets
         url = self.driver._chat_url()
+        rect_js = r"""
+          (() => {
+            const eds = [...document.querySelectorAll('.tiptap.ProseMirror, div[contenteditable="true"]')]
+              .filter(e => e.offsetParent !== null);
+            if (!eds.length) return null;
+            eds.sort((a, b) => {
+              const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+              return rb.width * rb.height - ra.width * ra.height;
+            });
+            const r = eds[0].getBoundingClientRect();
+            return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                                   y: Math.round(r.y + r.height / 2)});
+          })()
+        """
         results = []
         async with websockets.connect(url, open_timeout=10,
                                       max_size=20 * 1024 * 1024) as ws:
             for p in paths:
+                before_visible = await action_guard.dom_attachment_count(
+                    ws, _ws_eval, p)
+                # 1) CDP 拖拽优先: 不开原生文件对话框、不抢焦点(2026-12-19 实测)
+                if await _agent_attachment_via_cdp(ws, p, before_visible, rect_js):
+                    results.append({"path": p, "name": Path(p).name,
+                                    "via": "cdp_drag"})
+                    await asyncio.sleep(0.8)
+                    continue
+                # 2) 原生对话框兜底: 仅当用户本来就在使用豆包
+                if not action_guard.foreground_is_image(self._fg_keys()):
+                    return {"ok": False, "attached": results,
+                            "failed": [{"path": p,
+                                        "error": "CDP 拖拽附件未回显; 目标不在前台，已拒绝抢焦点开原生对话框"}]}
                 await _ws_key(ws, "Escape", "Escape", 27, times=2)
                 await asyncio.sleep(0.3)
-                ok = await _ws_click_selector(ws, '[data-testid="upload_file_button"]', 4)
-                if not ok:
+                attached_ok = False
+                last_fail = {"path": p, "error": "attach not attempted"}
+                for attempt in range(3):
+                    if attempt > 0:
+                        try:
+                            self.driver.ensure_doubao()
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.5)
+                    ok = await _ws_click_selector(ws, '[data-testid="upload_file_button"]', 4)
+                    if not ok:
+                        last_fail = {"path": p, "error": "upload button not found"}
+                        continue
+                    await asyncio.sleep(0.8)
+                    if not await _ws_click_leaf(ws, "上传文件或图片", timeout=3):
+                        last_fail = {"path": p, "error": "上传文件或图片 not found"}
+                        continue
+                    r = _attach_native([p], self.image)
+                    if r.get("ok"):
+                        seen = await action_guard.wait_attachment_visible(
+                            ws, _ws_eval, p, before=before_visible,
+                            timeout=5.0, interval=0.5)
+                        if seen:
+                            attached_ok = True
+                            results.extend(r.get("attached") or [])
+                            break
+                        last_fail = {"path": p,
+                                     "error": "附件没有出现在输入框(回显校验失败)"}
+                        await asyncio.sleep(0.8)
+                        continue
+                    failures = r.get("failed") or [{"path": p, "error": r}]
+                    last_fail = failures[0] if isinstance(failures, list) and failures else last_fail
+                    await asyncio.sleep(1.0)
+                if not attached_ok:
                     return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "upload button not found"}]}
-                await asyncio.sleep(0.8)
-                if not await _ws_click_leaf(ws, "上传文件或图片", timeout=3):
-                    return {"ok": False, "attached": results,
-                            "failed": [{"path": p, "error": "上传文件或图片 not found"}]}
-                r = _attach_native([p], self.image)
-                if not r.get("ok"):
-                    return {"ok": False, "attached": results,
-                            "failed": r.get("failed") or [{"path": p, "error": r}]}
-                results.extend(r.get("attached") or [])
+                            "failed": [last_fail]}
                 await asyncio.sleep(1.0)
         return {"ok": True, "attached": results, "failed": []}
 
     def set_mode(self, mode: str) -> str:
+        fn = getattr(self.driver, "set_mode", None)
+        if fn:
+            return fn(mode)
         return asyncio.run(self._set_mode_async(mode))
 
     async def _set_mode_async(self, mode):
@@ -1900,7 +2279,7 @@ class DoubaoAdapter(AgentAdapter):
                     if bool(chip_now.strip()) == expected_chip:
                         return "already:" + mode
                     raise CapabilityUnsupported(self.name, "mode",
-                                                "%s 入口 not found" % mode)
+                                                "找不到豆包「%s」模式入口" % mode)
                 p = json.loads(raw)
                 await _ws_click(ws, p["x"], p["y"])
             await asyncio.sleep(1.8)
@@ -1917,6 +2296,268 @@ class DoubaoAdapter(AgentAdapter):
         return self.driver.checkin()
 
 
+# ---------------------------------------------------------------- 豆包工作
+class DoubaoWorkAdapter(DoubaoAdapter):
+    """豆包工作(DoubaoWork.exe, CDP 9229)；复用豆包驱动的 profile 门面。
+
+    与豆包桌面版共享同一套模型面板/推理强度/技能 UI；通过
+    doubaowork_driver 的 contextvar profile 隔离访问 9229 与
+    doubaowork-chat/chat 页面，不复制发送/采集代码。
+    """
+
+    name = "doubaowork"
+    label = "豆包工作"
+    image = "DoubaoWork.exe"
+
+    def __init__(self):
+        import doubaowork_driver
+        self.driver = doubaowork_driver
+
+    def _fg_keys(self):
+        return ("doubaowork",)
+
+    def _skills(self):
+        # 豆包工作与豆包桌面版同一套技能面板(UI 实见「技能」入口)；目录复用豆包采集。
+        return _skills_block(
+            "doubao", "slash_picker",
+            note="豆包工作与豆包桌面版同一套技能菜单；键入 / 过滤后选择")
+
+    def _checkin_supported(self):
+        return True
+
+    def _quota_supported(self):
+        return False
+
+
+# ---------------------------------------------------------------- DeepSeek Harness
+class DeepSeekHarnessAdapter(AgentAdapter):
+    """DeepSeek Harness headless CLI 适配器（模型/推理档通过临时 --patch 覆盖）。
+
+    模型与推理档来自 desktop profile 的 provider/models 与 agent-default-model；
+    每个任务通过独立的 --patch 覆盖，不改用户 profile 文件。
+    """
+
+    name = "deepseek-harness"
+    label = "DeepSeek Harness"
+    image = ""
+    TIER_READ = False
+    TIER_CONTROLS = {"context": False, "thinking": False, "max": False}
+
+    def __init__(self):
+        import dsh_driver
+        self.driver = dsh_driver
+
+    def _reasoning(self):
+        rows = []
+        try:
+            rows = self.driver.list_models()
+        except Exception:
+            rows = []
+        found = set()
+        for r in rows:
+            try:
+                effs = self.driver.effective_efforts(r)
+            except Exception:
+                effs = (r.get("efforts") or [])
+            for e in effs:
+                found.add(str(e).lower())
+        levels = [x for x in ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+                  if x in found]
+        if not levels:
+            return {"mode": "none", "levels": [],
+                    "note": "DSH profile 未声明可用的推理档；模型仍可选择"}
+        return {
+            "mode": "independent", "levels": levels,
+            "note": "DSH 按模型声明的 reasoningEffort；随本次任务写入临时 --patch，不改 desktop profile",
+        }
+
+    def _attachments(self):
+        return {"supported": False, "kinds": [], "method": "",
+                "note": "DSH headless CLI 无附件参数；请在任务文本中给出本机路径"}
+
+    def _skills(self):
+        return {"supported": False, "count": 0, "method": "",
+                "examples": [], "invoke": False,
+                "note": "DSH headless CLI 未暴露技能菜单"}
+
+    def _mcp(self):
+        return {"supported": False, "method": "", "servers": [],
+                "note": "DSH headless CLI 未接通 MCP 控制"}
+
+    def _modes(self):
+        return []
+
+    def _permissions(self):
+        return []
+
+    def _tier_note(self):
+        return "模型与推理档写入本次 headless 补丁（--patch），不改用户 DSH 配置"
+
+    def ensure(self):
+        if not self.driver._find_exe():
+            raise RuntimeError("未找到 DeepSeek Harness 安装")
+        return "cli-ready"
+
+    def send(self, text: str, *, model: str | None = None,
+             effort: str | None = None, attachments: list[str] | None = None,
+             skill: str | None = None, mode: str | None = None,
+             timeout: float = 180.0, follow_up: bool = False,
+             tiers: dict | None = None) -> str:
+        if attachments:
+            raise CapabilityUnsupported(self.name, "attachments",
+                                        "DSH headless CLI 无附件参数")
+        if skill:
+            raise CapabilityUnsupported(self.name, "skills",
+                                        "DSH headless CLI 未暴露技能菜单")
+        if mode:
+            raise CapabilityUnsupported(self.name, "mode",
+                                        "DSH headless CLI 无模式切换")
+        if tiers:
+            # 声明不支持的产品档位必须显式拒绝，绝不静默忽略
+            try:
+                self.apply_task_tiers(model, tiers)
+            except RuntimeError as e:
+                raise CapabilityUnsupported(self.name, "tiers", str(e))
+        self.ensure()
+        if follow_up:
+            return clean_reply(self.driver.send_and_collect_follow_up(
+                text, timeout=timeout, model=model, effort=effort), text)
+        return clean_reply(self.driver.send_and_collect(
+            text, timeout=timeout, model=model, effort=effort), text)
+
+
+# ---------------------------------------------------------------- OpenCode
+class OpenCodeAdapter(AgentAdapter):
+    """OpenCode CLI 适配器（`run --format json --model provider/model[#variant]`）。
+
+    模型目录与推理档来自用户本机 OpenCode 配置/CLI 动态发现；未指定模型时
+    不传 --model，沿用 OpenCode 自身默认模型。
+    """
+
+    name = "opencode"
+    label = "OpenCode"
+    image = ""
+    TIER_READ = False
+    TIER_CONTROLS = {"context": False, "thinking": False, "max": False}
+
+    def __init__(self):
+        import opencode_driver
+        self.driver = opencode_driver
+
+    def _reasoning(self):
+        found = set()
+        for m in model_catalog.catalog_for(self.name):
+            for e in (m.get("efforts") or []):
+                found.add(str(e).lower())
+        levels = [x for x in ("off", "none", "minimal", "low", "medium",
+                              "high", "xhigh", "max") if x in found]
+        if not levels:
+            return {"mode": "none", "levels": [],
+                    "note": "OpenCode CLI 无推理强度档位参数；用模型选择切换能力"}
+        return {"mode": "independent", "levels": levels,
+                "note": "OpenCode 通过 --model provider/model#variant 传推理档；逐模型可用档见模型详情"}
+
+    def _attachments(self):
+        return {"supported": False, "kinds": [], "method": "",
+                "note": "当前适配层尚未转发 --file 附件"}
+
+    def _skills(self):
+        return {"supported": False, "count": 0, "method": "",
+                "examples": [], "invoke": False,
+                "note": "OpenCode CLI 无技能菜单"}
+
+    def _mcp(self):
+        return {"supported": False, "method": "", "servers": [],
+                "note": "OpenCode MCP 由自身配置管理，未接通自动调用"}
+
+    def _modes(self):
+        return []
+
+    def _permissions(self):
+        return []
+
+    def _tier_note(self):
+        return "模型通过 --model 传入；无上下文/推理强度产品档位"
+
+    def ensure(self):
+        if not self.driver._oc_exe():
+            raise RuntimeError("未找到可执行文件 opencode CLI(https://opencode.ai 安装)")
+        return "cli-ready"
+
+    def send(self, text: str, *, model: str | None = None,
+             effort: str | None = None, attachments: list[str] | None = None,
+             skill: str | None = None, mode: str | None = None,
+             timeout: float = 180.0, follow_up: bool = False,
+             tiers: dict | None = None) -> str:
+        if attachments:
+            raise CapabilityUnsupported(self.name, "attachments",
+                                        "当前适配层尚未转发 --file 附件")
+        if skill:
+            raise CapabilityUnsupported(self.name, "skills",
+                                        "OpenCode CLI 无技能菜单")
+        if mode:
+            raise CapabilityUnsupported(self.name, "mode",
+                                        "OpenCode CLI 无模式切换")
+        if tiers:
+            try:
+                self.apply_task_tiers(model, tiers)
+            except RuntimeError as e:
+                raise CapabilityUnsupported(self.name, "tiers", str(e))
+        self.ensure()
+        catalog_ids = {m["id"] for m in model_catalog.catalog_for(self.name)}
+        base_model = model
+        eff_req = str(effort or "").strip().lower() or None
+        if base_model and "#" in base_model:
+            base_part, var_part = base_model.split("#", 1)
+            base_model = base_part
+            var_part = var_part.strip().lower()
+            if eff_req and eff_req != var_part:
+                raise CapabilityUnsupported(
+                    self.name, "reasoning",
+                    "模型串里的 variant 与推理档不一致: %s vs %s"
+                    % (var_part, eff_req))
+            eff_req = eff_req or var_part
+        if base_model and base_model not in catalog_ids:
+            raise CapabilityUnsupported(
+                self.name, "model",
+                "OpenCode 模型不在目录中: %s（新增模型请先补模型目录/校验）"
+                % base_model)
+        send_model = base_model
+        if eff_req:
+            base_model = base_model or self.driver._default_model()
+            if not base_model:
+                raise CapabilityUnsupported(
+                    self.name, "reasoning",
+                    "OpenCode 选择推理档前需要先指定模型")
+            if base_model not in catalog_ids:
+                raise CapabilityUnsupported(
+                    self.name, "model",
+                    "OpenCode 默认模型不在目录中: %s" % base_model)
+            allowed = model_catalog.efforts_for(self.name, base_model)
+            if not allowed:
+                raise CapabilityUnsupported(
+                    self.name, "reasoning",
+                    "模型 %s 没有可用的推理档（variant）" % base_model)
+            if eff_req not in allowed:
+                raise CapabilityUnsupported(
+                    self.name, "reasoning",
+                    "模型 %s 不支持推理档 %s（可选：%s）"
+                    % (base_model, eff_req, "/".join(allowed)))
+            send_model = "%s#%s" % (base_model, eff_req)
+        # 空模型显式复位，避免上一轮 select_model 的全局值串到自动任务；
+        # 跟进未指定模型时保留上一轮模型（会话延续），不误复位到默认档。
+        if send_model or not follow_up:
+            try:
+                self.driver.select_model(send_model or "")
+            except Exception:
+                pass
+        if follow_up:
+            return clean_reply(self.driver.send_and_collect_follow_up(
+                text, timeout=timeout, model=send_model), text)
+        return clean_reply(self.driver.send_and_collect(
+            text, timeout=timeout, model=send_model), text)
+
+
 # ---------------------------------------------------------------- QwenWork
 class QwenWorkAdapter(AgentAdapter):
     """QwenWorkCN 已登录客户端 GUI 适配（窗口坐标 + 剪贴板）。
@@ -1927,14 +2568,18 @@ class QwenWorkAdapter(AgentAdapter):
     name = "qwenwork"
     label = "QwenWork"
     image = "QwenWorkCN.exe"
+    TIER_READ = True
+    TIER_CONTROLS = {"context": False, "thinking": True, "max": False}
 
     def __init__(self):
         import qwenwork_gui_driver
         self.driver = qwenwork_gui_driver
 
     def _reasoning(self):
-        return {"mode": "none", "levels": [],
-                "note": "GUI 不暴露独立推理/思考档；「标准/高级」是模型与计费档，具体模型见 models"}
+        return {"mode": "independent",
+                "levels": ["low", "auto", "high"],
+                "note": "QwenWork 2.7.1 实测：指定模型悬浮出思考强度 低/自动/高；"
+                        "标准/高级/Ling-3.1-Flash 无思考强度控件"}
 
     def _attachments(self):
         return {"supported": True, "kinds": ["file", "folder"],
@@ -1960,15 +2605,18 @@ class QwenWorkAdapter(AgentAdapter):
         return ["自动批准"]
 
     def _blocked(self):
+        # 未打开客户端是正常的「已安装未打开」状态(可自动拉起), 不是能力阻塞;
+        # 只有窗口存在但状态异常才报告, 避免下拉/能力表显示驱动原文错误。
         try:
+            if not self.driver.window_alive():
+                return None
             self.driver.status()
             return None
         except Exception as e:
-            return {"code": "client_not_running", "reason": str(e)[:160]}
+            return {"code": "client_unavailable", "reason": str(e)[:160]}
 
     def ensure(self):
-        self.driver.status()
-        return "gui-ready"
+        return self.driver.ensure_qwenwork()
 
     # 目录是唯一来源(scripts/model_catalog.QWENWORK_MODELS: 上下文/模态取厂商口径);
     # 这里的三元组沿用旧习惯(模型名, 显示名, 界面上的计费档文案)
@@ -1984,17 +2632,20 @@ class QwenWorkAdapter(AgentAdapter):
         c["models_detail"] = []
         for mid, disp, credits in self._GUI_MODELS:
             d = dict(by_id.get(mid) or {"id": mid})
+            levels = list(d.get("thinking_levels") or [])
+            rmode = "independent" if levels else "none"
             d.update({
                 "display": disp, "credits": credits, "free": mid == "标准",
-                "note": "GUI 实测模型菜单；键盘序号选择 + OCR 回读芯片文字" + (
-                    "" if mid in ("标准", "高级") else "，15 项全量"),
-                "reasoning": {"mode": "none", "levels": [], "labels": [],
-                              "tiers": ["标准", "高级"],
-                              "source": "GUI 模型菜单/模型设置 2026-12-11",
-                              "product": {"levels": d.get("thinking_levels") or [],
-                                          "source": d.get("thinking_source") or "",
-                                          "read": bool(d.get("thinking_read")),
-                                          "driven": False}},
+                "note": "GUI 实测模型菜单；CDP 定位/回读芯片（2026-12-23 2.7.1 复核 16 项）",
+                "reasoning": {
+                    "mode": rmode, "levels": levels,
+                    "labels": [self._EFFORT_LABELS.get(x, x) for x in levels],
+                    "tiers": ["标准", "高级"],
+                    "source": "GUI 模型菜单/思考强度子菜单 2026-12-23",
+                    "product": {"levels": levels,
+                                "source": d.get("thinking_source") or "",
+                                "read": bool(d.get("thinking_read")),
+                                "driven": bool(levels)}},
                 "attachments": True, "skills": True, "mcp": True,
                 "tool_calls": None,
                 "capability_scope": "agent-level", "blocked": None})
@@ -2027,16 +2678,25 @@ class QwenWorkAdapter(AgentAdapter):
              timeout: float = 300.0, follow_up: bool = False,
              tiers: dict | None = None) -> str:
         self.ensure()
+        tl = None
+        if tiers:
+            if tiers.get("context_tier"):
+                raise RuntimeError("qwenwork 不支持切上下文档位")
+            if tiers.get("max_mode") is not None:
+                raise RuntimeError("qwenwork 不支持 Max 开关")
+            tl = str(tiers.get("thinking_level") or "").strip() or None
         if follow_up:
             # 不新建任务, 在当前任务的输入框里续发; 上一轮内容模型都看得到
+            # 2026-12-23: model/thinking_level 透传到驱动, 续发可在底部 composer 切
             return self.driver.send_and_collect(
-                text, timeout=timeout, follow_up=True)
+                text, timeout=timeout, follow_up=True,
+                model=model, thinking_level=tl)
         # 普通任务默认用低价档: 「标准」是会员限免的自动档(见 registry tiers)
         explicit_model = model is not None
         model = model or registry_default_model(self.name)
         return self.driver.send_and_collect(
             text, timeout=timeout, attachments=attachments, model=model,
-            skill=skill, strict_model=explicit_model)
+            skill=skill, strict_model=explicit_model, thinking_level=tl)
 
     def list_skills(self):
         # 目录条目为准; 驱动里没有对应菜单行的条目(GUI 坐标表)不对外暴露
@@ -2199,9 +2859,10 @@ _ADAPTERS = {
     "workbuddy": WorkBuddyAdapter,
     "codebuddy": CodeBuddyAdapter,
     "trae": TraeAdapter,
-    "qoder": QoderAdapter,
     "doubao": DoubaoAdapter,
-    "doubaox": DoubaoAdapter,
+    "doubaowork": DoubaoWorkAdapter,
+    "deepseek-harness": DeepSeekHarnessAdapter,
+    "opencode": OpenCodeAdapter,
     "qwenwork": QwenWorkAdapter,
     "qwenwork-cli": QwenWorkCliAdapter,
 }
@@ -2220,8 +2881,8 @@ def get_adapter(agent: str) -> AgentAdapter:
 
 def all_capabilities() -> dict:
     out = {}
-    for name in ("workbuddy", "codebuddy", "trae", "qoder", "doubao",
-                 "qwenwork"):
+    for name in ("workbuddy", "codebuddy", "trae", "doubao", "doubaowork",
+                 "qwenwork", "deepseek-harness", "opencode"):
         try:
             out[name] = get_adapter(name).capabilities()
         except Exception as e:

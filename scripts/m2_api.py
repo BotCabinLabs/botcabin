@@ -18,6 +18,7 @@ configure_token.Handler(几行分发), 实现全部在本模块, 可独立测试
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import uuid
@@ -30,6 +31,12 @@ DATA = ROOT / "data"
 # 在后台线程; 控制台靠 /api/tasks 轮询进度, 不把浏览器请求挂住。
 _handoff_lock = threading.Lock()
 _handoff_inflight: set[str] = set()
+# B3-05 对比轮: 同任务串行跑两个执行体，HTTP 立即返回 accepted，后台线程执行
+_compare_lock = threading.Lock()
+_compare_inflight: set[str] = set()
+# 多 Agent 复核 v1: 任务完成后由另一个执行体只读复核，后台线程执行
+_review_lock = threading.Lock()
+_review_inflight: set[str] = set()
 
 
 def _j(ok: bool, **kw) -> str:
@@ -52,7 +59,7 @@ _DOUBAO_MODELS = ["豆包 2.1 Lite", "豆包 2.1 Pro", "DeepSeek V4.1 Flash",
 
 
 def capabilities_overview() -> str:
-    """五执行体能力快照（2026-12-10，标准适配层）。"""
+    """全部已支持执行体能力快照（标准适配层；含豆包工作/DSH/OpenCode）。"""
     try:
         import agent_adapter
         return _j(True, agents=agent_adapter.all_capabilities())
@@ -80,11 +87,15 @@ def upload_file(name: str, data: bytes) -> str:
 
 def models_overview() -> str:
     try:
-        reg = json.loads((ROOT / "scripts" / "agent_registry.json")
-                         .read_text(encoding="utf-8"))
-        agents = reg.get("agents", reg)
+        import agent_router
+        agents = agent_router._registry()
     except Exception:
-        agents = {}
+        try:
+            reg = json.loads((ROOT / "scripts" / "agent_registry.json")
+                             .read_text(encoding="utf-8"))
+            agents = reg.get("agents", reg)
+        except Exception:
+            agents = {}
     out = {}
     for name, r in agents.items():
         if not isinstance(r, dict):
@@ -92,19 +103,36 @@ def models_overview() -> str:
         m = r.get("models")
         if isinstance(m, dict) and m.get("named"):
             out[name] = {"named": m["named"], "source": "registry"}
-        elif name == "doubao":
+        elif name in ("doubao", "doubaowork"):
             out[name] = {"named": {k.lower(): k for k in _DOUBAO_MODELS},
                          "source": "builtin"}
         else:
             out[name] = {"named": {}, "source": "none"}
     # M-8(2026-12-05): 模型能力目录 —— 每模型 上下文窗口/支持推理档/
-    # 计费倍率/免费标记(magpie CN_MODELS schema 对齐, 数据全部实测)
+    # 计费倍率/免费标记；DSH/OpenCode 等动态/插件执行体也走同一目录。
     try:
         import model_catalog
-        for name in list(out.keys()) + [a for a in model_catalog.CATALOGS
-                                        if a not in out]:
+        import agent_adapter
+        caps = agent_adapter.all_capabilities()
+        names = list(out.keys()) + [a for a in list(model_catalog.CATALOGS)
+                                    + list(caps) if a not in out]
+        for name in names:
+            if not name:
+                continue
             out[name] = out.get(name, {"named": {}, "source": "none"})
-            out[name]["catalog"] = model_catalog.catalog_for(name)
+            cat = model_catalog.catalog_for(name)
+            out[name]["catalog"] = cat
+            try:
+                out[name]["meta"] = model_catalog.catalog_meta(name)
+            except Exception:
+                pass
+            if cat:
+                named = dict(out[name].get("named") or {})
+                for x in cat:
+                    mid = x.get("id")
+                    if mid:
+                        named.setdefault(str(mid).lower(), mid)
+                out[name]["named"] = named
     except Exception:
         pass
     return _j(True, agents=out)
@@ -163,7 +191,39 @@ def netdiag() -> str:
               all_ok=all(s["ok"] for s in steps))
 
 
+def _org_unit_meta(obj) -> dict | None:
+    """组织层 v1: 清洗请求里的 program 链接; 不合法返回 None(不影响任务本身)。"""
+    try:
+        import org_layer
+        return org_layer.clean_unit_meta(obj)
+    except Exception:
+        return None
+
+
 # ---------------- D5 logs/tail ----------------
+def _explicit_free_model(agent: str, model: str | None) -> bool:
+    """本次派发是否显式点名了该执行体目录里的免费模型(纯查表)。"""
+    if not agent or not model:
+        return False
+    try:
+        import model_catalog
+        mi = model_catalog.model_info(agent, model)
+        return bool(mi and mi.get("free"))
+    except Exception:
+        return False
+
+
+def _auto_free_model(agent: str, text: str = "") -> str | None:
+    """该执行体目录里的免费模型(多个时取装得下这段文本的); 没有返回 None。纯查表。"""
+    if not agent:
+        return None
+    try:
+        import model_catalog
+        return model_catalog.free_model(agent, text or "")
+    except Exception:
+        return None
+
+
 def dispatch(payload: dict) -> str:
     """新建任务投递(console「新建任务」入口, 2026-12-02)。
 
@@ -224,11 +284,114 @@ def dispatch(payload: dict) -> str:
             _v, _n = "pass", ""
         if _v == "deny":
             return _j(False, message="任务被安全闸拒绝:" + _n)
+        # 2026-12-19 修正: 控制台受理前即做输入长度闸预检，避免 100,008 字超长文本
+        # 先返回 ok=True 创建垃圾任务再在后台线程里失败。
+        if agent:
+            try:
+                import model_catalog as _mc
+                _fit = _mc.fits(agent, model, text)
+                if _fit.get("level") == "block":
+                    _why = "；".join(_fit.get("reasons") or ["输入超过执行体上限"])
+                    return _j(False, code="INPUT_TOO_LONG",
+                              message="输入过长未发出:" + _why)
+            except Exception:
+                pass
+        # 2026-12-19: 额度耗尽/限流/登录墙等账号级阻塞态派发前止损。
+        # 10 分钟 TTL 内直接返回真实错误码，避免空等超时；用户处理后可用 force=true 立即重试。
+        _force = payload.get("force")
+        if isinstance(_force, str):
+            _force = _force.strip().lower() in ("1", "true", "yes", "on")
+        _auto_switched_from = None
+        if agent and not _force:
+            try:
+                import agent_errors as _ae
+                _blk = _ae.known_block(agent, ttl_s=600.0)
+            except Exception:
+                _blk = None
+            if _blk:
+                _code = _blk.get("code") or "AGENT_BLOCKED"
+                _label = _blk.get("label") or _code
+                _hint = _blk.get("hint") or ""
+                if _code == "QUOTA_EXHAUSTED":
+                    # 2026-12-21: 额度/积分耗尽后别再拿付费档去跑第二个任务(确定性规则, 纯查表):
+                    #   显式点名免费档 → 放行;
+                    #   没点名模型 → 自动改用该执行体目录里的免费档(记 model_fallback/事件);
+                    #   显式点名了付费档 → 仍拒绝并提示(尊重显式选择; 可改免费档或 force);
+                    #   该执行体目录里没有免费档 → 拒绝并说明, 不静默重试。
+                    if _explicit_free_model(agent, model):
+                        pass
+                    elif not model:
+                        _fm = _auto_free_model(agent, text)
+                        if _fm:
+                            _auto_switched_from = ""
+                            model = _fm
+                        else:
+                            return _j(False, code=_code, agent=agent, hint=_hint,
+                                      label=_label,
+                                      message="执行体 %s 最近失败：%s（%s）；该执行体没有可用的"
+                                              "免费模型，请充值/签到或改用其他执行体。"
+                                              % (agent, _label, _hint))
+                    else:
+                        return _j(False, code=_code, agent=agent, hint=_hint,
+                                  label=_label,
+                                  message="执行体 %s 最近失败：%s（%s）；付费档额度未恢复，"
+                                          "可改用该执行体免费档、改用其他执行体，或传 force=true 重试。"
+                                          % (agent, _label, _hint))
+                else:
+                    return _j(False, code=_code, agent=agent, hint=_hint,
+                              label=_label,
+                              message="执行体 %s 最近失败：%s（%s）；处理后重试，"
+                                      "或改用其他执行体；确需立即重试可传 force=true。"
+                                      % (agent, _label, _hint))
+        # 文本明确承接上一个任务（“继续上一个任务/接着刚才的…”）→ 接回原任务，
+        # 不新建 pending 任务、不另开 WorkBuddy 会话（2026-12-18）。
+        # 组织层 v1(2026-12-20 实机): 带 program 的是显式新工作单元(如独立复核),
+        # 一律不走延续判定 —— 复核提示词里的“上一轮…结果”曾把复核要求追加到
+        # 一个无关的旧任务上(规则过度应用), 复核人必须在全新会话里独立工作。
+        _unit = _org_unit_meta(payload.get("program"))
+        _continuation_extras = bool(
+            attachments or skill or mode or context_tier or model or effort
+            or thinking_level or max_mode is not None or _unit)
+        if not _continuation_extras:
+            _cont = None
+            try:
+                _resolver = getattr(ts, "resolve_continuation", None)
+                if _resolver:
+                    _cont = _resolver(text, agent=agent)
+            except Exception:
+                _cont = None
+            if _cont:
+                _raw = follow_up({"task_id": _cont.get("task_id") or "",
+                                  "text": text})
+                try:
+                    _jr = json.loads(_raw)
+                except Exception:
+                    _jr = {"ok": False, "message": "继续原任务失败"}
+                if not isinstance(_jr, dict):
+                    _jr = {"ok": False, "message": "继续原任务失败"}
+                _jr.setdefault("task_id", _cont.get("task_id") or "")
+                _jr["continued"] = True
+                if _jr.get("ok"):
+                    _jr.setdefault("status", _cont.get("status"))
+                    _jr.setdefault("message", "已接到原任务继续")
+                return json.dumps(_jr, ensure_ascii=False)
         tid = _new_task_id()
         # 立即登记(任务中心可见 pending), deliver 会接管状态机
         ts.create_task(tid, agent or "", text, model)
         ts.set_status(tid, "pending")
         ts.set_meta(tid, "source", "console")
+        if _auto_switched_from is not None:
+            try:
+                ts.set_meta(tid, "model_fallback", {
+                    "from": _auto_switched_from, "to": model or "",
+                    "reason": "QUOTA_EXHAUSTED", "ts": time.time()})
+                ts.add_event(tid, "model", "付费额度已耗尽，自动改用免费档",
+                             str(model or ""))
+            except Exception:
+                pass
+        # 组织层 v1(2026-12-20): 任务 → 工作单元链接(create_task 会保留该字段)
+        if _unit:
+            ts.set_meta(tid, "unit", _unit)
         if effort:
             ts.set_meta(tid, "effort", effort)
         if skill:
@@ -252,7 +415,7 @@ def dispatch(payload: dict) -> str:
                   model=model or "auto", attachments=attachments,
                   skill=skill or "", mode=mode or "",
                   context_tier=context_tier or "", thinking_level=thinking_level or "",
-                  max_mode=max_mode,
+                  max_mode=max_mode, unit=_unit,
                   message="已受理, 执行进度可在任务中心跟踪")
     except Exception as e:
         return _j(False, message=str(e)[:160])
@@ -273,11 +436,21 @@ def _dispatch_worker(tid: str, text: str, agent: str | None,
         ar.deliver(tid, text, agent=agent, model_override=model, effort=effort,
                    source="console", attachments=attachments, skill=skill,
                    mode=mode, context_tier=context_tier,
-                   thinking_level=thinking_level, max_mode=max_mode)
+                   thinking_level=thinking_level, max_mode=max_mode,
+                   auto_continue=False)
     except Exception as e:
         try:
+            import agent_errors
+            import agent_router as ar
             import task_state as ts
-            ts.set_status(tid, "failed", "执行失败:%s" % str(e)[:140])
+            msg = "执行失败:%s" % str(e)[:140]
+            cur_t = ts.get_task(tid) or {}
+            if cur_t.get("status") not in ("cancelled", "paused"):
+                ts.set_status(tid, "failed", msg)
+                ts.set_meta(tid, "error", agent_errors.classify(msg))
+            tgt = cur_t.get("active_agent") or cur_t.get("agent") or agent or ar.default_agent()
+            if tgt and cur_t.get("status") not in ("cancelled", "paused"):
+                agent_errors.record_health(tgt, False, msg, source="dispatch")
         except Exception:
             pass
 
@@ -325,14 +498,21 @@ def sessions_export() -> str:
     w = csv.writer(buf)
     cols = ["ts", "task_id", "agent", "status", "speak", "seconds"]
     w.writerow(cols)
+    def _csv_safe(v):
+        s = str(v if v is not None else "")
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
     for r in rows:
-        w.writerow([r.get(c, "") for c in cols])
+        w.writerow([_csv_safe(r.get(c, "")) for c in cols])
     return buf.getvalue()
 
 
 # ---------------- D3 follow_up ----------------
 def _continue_preflight(t: dict) -> str:
     """继续历史任务前检查可恢复会话; 返回拒绝原因(空串=可继续)。"""
+    if t.get("seed_context"):
+        return ""  # 分叉任务: 首轮用 seed_context 开新会话, 不依赖旧会话
     task_id = t.get("task_id") or ""
     sess = {}
     try:
@@ -370,6 +550,15 @@ def follow_up(payload: dict) -> str:
         if st == "paused":
             return _j(False, code="TASK_PAUSED",
                       message="任务已暂停，请先恢复再继续。")
+        why_budget = ts.budget_exceeded(tid)
+        if why_budget:
+            try:
+                ts.set_meta(tid, "paused_from", st)
+            except Exception:
+                pass
+            ts.pause_for_budget(tid, why_budget)
+            return _j(False, code="BUDGET_EXCEEDED",
+                      message="任务已达到预算上限，已暂停：" + why_budget)
         agent_req = str(payload.get("agent") or "").strip()
         cur_agent = t.get("active_agent") or t.get("agent") or ""
         if agent_req and cur_agent and agent_req != cur_agent:
@@ -377,11 +566,15 @@ def follow_up(payload: dict) -> str:
                       message="换执行体请走「接力」：需要确认把任务上下文发送给 %s。"
                               % agent_req)
         # 历史任务(已完成/失败/已停止)继续 = 同一任务追加回合(2026-12-14)
-        waiting_turn = st in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED)
+        waiting_turn = st in ("pending", "queued", ts.DISPATCHING, ts.RUNNING)
         if st in (ts.DONE, ts.FAILED, ts.CANCELLED):
             why = _continue_preflight(t)
             if why:
                 return _j(False, code="SESSION_LOST", message=why)
+        # 组织层 v1: 回修/续发轮次同样带上单元链接(attempt 为当前尝试序号)
+        _unit = _org_unit_meta(payload.get("program"))
+        if _unit:
+            ts.set_meta(tid, "unit", _unit)
         n = ts.queue_follow_up(tid, text)
         if n is None or (isinstance(n, int) and n < 0):
             return _j(False, message="任务不存在, 无法入跟进队列: %s" % tid)
@@ -391,6 +584,10 @@ def follow_up(payload: dict) -> str:
             # 自动降级为新任务, 原任务保持完成态(历史不被改写)。
             try:
                 ts.set_meta(tid, "needs_action", None)
+                ts.set_meta(tid, "turn_result", None)
+                # 续发/重新采集排队时清掉过期错误，避免任务仍显示待确认且允许
+                # 与正在排队的新回合竞态；新一轮若再失败会重新落 error。
+                ts.set_meta(tid, "error", None)
             except Exception:
                 pass
             ts.add_event(tid, "continue", "已提交继续", text[:160])
@@ -406,25 +603,61 @@ def follow_up(payload: dict) -> str:
         return _j(False, message=str(e)[:160])
 
 
-def _handoff_worker(tid: str, agent: str, text: str) -> None:
+def _handoff_worker(tid: str, agent: str, text: str,
+                    model: str | None = None) -> None:
     """后台执行接力; 失败由 handoff_task 自己落到任务状态/错误里。"""
     try:
         import agent_router as ar
-        ar.handoff_task(tid, agent, text)
+        res = ar.handoff_task(tid, agent, text, model=model)
+        if isinstance(res, dict) and res.get("ok") is False:
+            try:
+                import task_state as ts
+                msg = str(res.get("speak") or res.get("message") or "接力失败")[:300]
+                err = res.get("error")
+                if not isinstance(err, dict):
+                    try:
+                        import agent_errors
+                        err = agent_errors.classify(msg)
+                    except Exception:
+                        err = None
+                if not isinstance(err, dict) or not err.get("code") or err.get("code") == "UNKNOWN":
+                    err = {"code": res.get("code") or "HANDOFF_FAILED",
+                           "category": "flow", "label": "接力失败",
+                           "hint": msg, "rule": "handoff"}
+                cur = ts.get_task(tid) or {}
+                if cur.get("status") not in ("cancelled", "paused"):
+                    ts.set_status(tid, ts.FAILED, msg)
+                    ts.set_meta(tid, "error", err)
+            except Exception:
+                pass
     except Exception as e:
         try:
             import task_state as ts
-            ts.set_status(tid, ts.FAILED, "接力失败:%s" % str(e)[:240])
+            msg = "接力失败:%s" % str(e)[:240]
+            cur = ts.get_task(tid) or {}
+            if cur.get("status") not in ("cancelled", "paused"):
+                ts.set_status(tid, ts.FAILED, msg)
+                try:
+                    import agent_errors
+                    err = agent_errors.classify(msg)
+                    if not err.get("code") or err.get("code") == "UNKNOWN":
+                        err = {"code": "HANDOFF_FAILED", "category": "flow",
+                               "label": "接力失败", "hint": msg, "rule": "handoff"}
+                    ts.set_meta(tid, "error", err)
+                except Exception:
+                    pass
         except Exception:
             pass
     finally:
-        with _handoff_lock:
-            _handoff_inflight.discard(tid)
+        # 先清 pending 再释放 inflight：外部/测试看到 inflight 消失时表示
+        # 这个后台线程已不再触碰 task_state，避免 teardown 后晚到的写入。
         try:
             import task_state as ts
             ts.set_meta(tid, "handoff_pending", None)
         except Exception:
             pass
+        with _handoff_lock:
+            _handoff_inflight.discard(tid)
 
 
 def handoff(payload: dict) -> str:
@@ -448,33 +681,374 @@ def handoff(payload: dict) -> str:
             return _j(False, message="任务不存在: %s" % tid)
         if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
             return _j(False, code="TASK_CLOSED", message="任务已归档，不能接力。")
+        cur_agent = t.get("active_agent") or t.get("agent") or ""
+        if cur_agent and agent == cur_agent:
+            return _j(False, code="SAME_AGENT",
+                      message="当前任务已经由 %s 负责，直接继续/跟进即可，"
+                              "不需要接力。" % cur_agent)
+        try:
+            import agent_router as _ar_reg
+            _reg = (_ar_reg._registry() or {}).get(agent) or {}
+            if not _reg or not _reg.get("enabled"):
+                return _j(False, code="AGENT_NOT_ENABLED",
+                          message="执行体 %s 不存在或未启用，无法接力。" % agent)
+        except Exception:
+            pass
         st = t.get("status")
-        if st in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED):
+        if st in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED, "pending"):
             return _j(False, code="TASK_RUNNING",
                       message="这一轮还在执行，等它结束后再接力（避免两边同时改同一份东西）。")
+        if st == "paused":
+            return _j(False, code="TASK_PAUSED",
+                      message="任务已暂停，请先恢复后再接力。")
         if not bool(payload.get("confirm_context")):
             return _j(False, code="NEED_CONFIRM",
                       message="接力会把任务上下文发送给 %s，请先确认。" % agent)
+        why_budget = ts.budget_exceeded(tid)
+        if why_budget:
+            try:
+                ts.set_meta(tid, "paused_from", st)
+            except Exception:
+                pass
+            ts.pause_for_budget(tid, why_budget)
+            return _j(False, code="BUDGET_EXCEEDED",
+                      message="任务已达到预算上限，已暂停：" + why_budget)
+        model_req = str(payload.get("model") or "").strip() or None
         try:
             import agent_router as ar
             if ar.agent_busy(agent):
                 return _j(False, code="BUSY",
-                          message="执行器 %s 正在处理上一条任务，请稍后再接力。" % agent)
+                          message="执行体 %s 正在处理上一条任务，请稍后再接力。" % agent)
         except Exception:
             pass
         with _handoff_lock:
             if tid in _handoff_inflight:
                 return _j(False, code="HANDOFF_INFLIGHT",
                           message="这个任务已经在接力中，等它开始执行。")
-            _handoff_inflight.add(tid)
+            with _compare_lock:
+                if tid in _compare_inflight:
+                    return _j(False, code="COMPARE_INFLIGHT",
+                              message="这个任务正在对比中，等它完成后再接力。")
+                with _review_lock:
+                    if tid in _review_inflight:
+                        return _j(False, code="REVIEW_INFLIGHT",
+                                  message="这个任务正在独立复核中，等它完成后再接力。")
+                _handoff_inflight.add(tid)
         try:
             ts.set_meta(tid, "handoff_pending", {"agent": agent, "ts": time.time()})
         except Exception:
             pass
-        threading.Thread(target=_handoff_worker, args=(tid, agent, text),
-                         daemon=True, name="handoff").start()
+        try:
+            threading.Thread(target=_handoff_worker, args=(tid, agent, text, model_req),
+                             kwargs={}, daemon=True, name="handoff").start()
+        except Exception as te:
+            with _handoff_lock:
+                _handoff_inflight.discard(tid)
+            return _j(False, message="启动接力线程失败:%s" % str(te)[:120])
         return _j(True, accepted=True, agent=agent,
                   message="已开始接力给 %s" % agent)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def _review_worker(tid: str, agent: str) -> None:
+    """后台执行独立复核；失败落在 review 元数据里，不改写原作者结果状态。"""
+    try:
+        import agent_router as ar
+        res = ar.review_task(tid, agent)
+        if isinstance(res, dict) and res.get("ok") is False:
+            try:
+                import task_state as ts
+                cur = ts.get_task(tid) or {}
+                rv = cur.get("review") if isinstance(cur.get("review"), dict) else {}
+                if rv.get("status") != "failed":
+                    msg = str(res.get("speak") or res.get("message")
+                              or "独立复核失败")[:300]
+                    ts.set_meta(tid, "review", {
+                        "id": res.get("review_id") or rv.get("id") or "",
+                        "status": "failed", "reviewer": agent,
+                        "error": msg, "finished_ts": time.time()})
+                    ts.add_event(tid, "review", "独立复核失败", msg[:160])
+            except Exception:
+                pass
+    except Exception as e:
+        try:
+            import task_state as ts
+            msg = "独立复核失败:%s" % str(e)[:240]
+            rv = (ts.get_task(tid) or {}).get("review") or {}
+            if not isinstance(rv, dict) or rv.get("status") != "failed":
+                ts.set_meta(tid, "review", {
+                    "status": "failed", "reviewer": agent,
+                    "error": msg, "finished_ts": time.time()})
+                ts.add_event(tid, "review", "独立复核失败", msg[:160])
+        except Exception:
+            pass
+    finally:
+        try:
+            import task_state as ts
+            ts.set_meta(tid, "review_pending", None)
+        except Exception:
+            pass
+        with _review_lock:
+            _review_inflight.discard(tid)
+
+
+def review(payload: dict) -> str:
+    """多 Agent 复核 v1: 任务完成后让另一个执行体只读复核当前结果。
+
+    复核会把原任务与当前回复发给另一个执行体，必须 confirm_context 严格为 true；
+    同任务正在接力/对比/复核时拒绝并发；不自动修改任务结论。
+    """
+    try:
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        agent = str(payload.get("agent") or "").strip()
+        if not tid or not agent:
+            return _j(False, message="缺少 task_id 或 agent")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED", message="任务已归档，不能发起复核。")
+        cur_agent = t.get("active_agent") or t.get("agent") or ""
+        if cur_agent and agent == cur_agent:
+            return _j(False, code="SAME_AGENT",
+                      message="复核需要另一个执行体，不能由原执行体自评。")
+        st = t.get("status")
+        if st in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED, "pending"):
+            return _j(False, code="TASK_RUNNING",
+                      message="这一轮还在执行，等它结束后再复核。")
+        if st == "paused":
+            return _j(False, code="TASK_PAUSED",
+                      message="任务已暂停，请先恢复后再复核。")
+        if st != ts.DONE:
+            return _j(False, code="TASK_NOT_DONE",
+                      message="只有已完成的任务可以复核。")
+        try:
+            import agent_router as _ar_reg
+            _reg = (_ar_reg._registry() or {}).get(agent) or {}
+            if not _reg or not _reg.get("enabled"):
+                return _j(False, code="AGENT_NOT_ENABLED",
+                          message="执行体 %s 不存在或未启用，无法复核。" % agent)
+        except Exception:
+            pass
+        if payload.get("confirm_context") is not True:
+            return _j(False, code="NEED_CONFIRM",
+                      message="复核会把原任务和当前回复发给另一个执行体，请先确认。")
+        with _handoff_lock:
+            if tid in _handoff_inflight:
+                return _j(False, code="HANDOFF_INFLIGHT",
+                          message="这个任务正在接力中，等它完成后再复核。")
+            with _compare_lock:
+                if tid in _compare_inflight:
+                    return _j(False, code="COMPARE_INFLIGHT",
+                              message="这个任务正在对比中，等它完成后再复核。")
+                with _review_lock:
+                    if tid in _review_inflight:
+                        return _j(False, code="REVIEW_INFLIGHT",
+                                  message="这个任务已经在复核中，等它完成。")
+                    _review_inflight.add(tid)
+        try:
+            ts.set_meta(tid, "review_pending", {
+                "reviewer": agent, "ts": time.time()})
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=_review_worker, args=(tid, agent),
+                             daemon=True, name="review").start()
+        except Exception as te:
+            with _review_lock:
+                _review_inflight.discard(tid)
+            return _j(False, message="启动复核线程失败:%s" % str(te)[:120])
+        return _j(True, accepted=True, task_id=tid, agent=agent,
+                  message="已开始独立复核：%s 只读检查 %s 的结果"
+                          % (agent, cur_agent or "当前"))
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def _compare_worker(tid: str, agent: str, text: str,
+                    include_context: bool = True) -> None:
+    """后台执行对比轮；失败落在任务 compare/error 元数据里，不抛出。"""
+    try:
+        import agent_router as ar
+        res = ar.compare_task(tid, agent, text, include_context=include_context)
+        if isinstance(res, dict) and res.get("ok") is False:
+            try:
+                import task_state as ts
+                cur = ts.get_task(tid) or {}
+                if cur.get("status") not in ("cancelled", "paused"):
+                    msg = str(res.get("speak") or res.get("message")
+                              or "对比轮失败")[:300]
+                    ts.set_meta(tid, "compare", {
+                        "id": res.get("compare_group") or "",
+                        "status": "failed", "error": msg,
+                        "finished_ts": time.time(),
+                        "results": res.get("results") or []})
+                    ts.add_event(tid, "compare", "对比轮失败", msg[:160])
+            except Exception:
+                pass
+    except Exception as e:
+        try:
+            import task_state as ts
+            cur = ts.get_task(tid) or {}
+            if cur.get("status") not in ("cancelled", "paused"):
+                msg = "对比轮失败:%s" % str(e)[:240]
+                ts.set_status(tid, ts.FAILED, msg)
+                try:
+                    import agent_errors
+                    err = agent_errors.classify(msg)
+                    if not err.get("code") or err.get("code") == "UNKNOWN":
+                        err = {"code": "COMPARE_FAILED", "category": "flow",
+                               "label": "对比轮失败", "hint": msg,
+                               "rule": "compare"}
+                    ts.set_meta(tid, "error", err)
+                except Exception:
+                    pass
+                ts.set_meta(tid, "compare", {
+                    "status": "failed", "error": msg,
+                    "finished_ts": time.time()})
+                ts.add_event(tid, "compare", "对比轮失败", msg[:160])
+        except Exception:
+            pass
+    finally:
+        try:
+            import task_state as ts
+            ts.set_meta(tid, "compare_pending", None)
+        except Exception:
+            pass
+        with _compare_lock:
+            _compare_inflight.discard(tid)
+
+
+def compare(payload: dict) -> str:
+    """B3-05 对比轮 v1: 同一问题串行发给当前执行体与指定执行体。
+
+    安全边界: 只有 payload 显式为 true 的 include_context 才带当前任务上下文，
+    且必须 confirm_context 严格为 true；缺省 false（只发显式问题）；
+    未归档、非运行中；目标不能是当前执行体；不自动循环。
+    """
+    try:
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        agent = str(payload.get("agent") or "").strip()
+        text = str(payload.get("text") or "").strip()
+        if not tid or not agent:
+            return _j(False, message="缺少 task_id 或 agent")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED", message="任务已归档，不能发起对比。")
+        cur_agent = t.get("active_agent") or t.get("agent") or ""
+        if cur_agent and agent == cur_agent:
+            return _j(False, code="SAME_AGENT",
+                      message="请选择另一个执行体进行对比。")
+        st = t.get("status")
+        if st in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED, "pending"):
+            return _j(False, code="TASK_RUNNING",
+                      message="这一轮还在执行，等它结束后再发起对比。")
+        if st == "paused":
+            return _j(False, code="TASK_PAUSED",
+                      message="任务已暂停，请先恢复后再发起对比。")
+        try:
+            import agent_router as _ar_reg
+            _reg = (_ar_reg._registry() or {}).get(agent) or {}
+            if not _reg or not _reg.get("enabled"):
+                return _j(False, code="AGENT_NOT_ENABLED",
+                          message="执行体 %s 不存在或未启用，无法对比。" % agent)
+        except Exception:
+            pass
+        include_context = payload.get("include_context") is True
+        if include_context and payload.get("confirm_context") is not True:
+            return _j(False, code="NEED_CONFIRM",
+                      message="对比会把当前任务上下文发送给两个执行体，请先确认。")
+        if not include_context and not text:
+            return _j(False, code="NEED_QUESTION",
+                      message="不附带上下文时请先输入要对比的问题。")
+        with _handoff_lock:
+            if tid in _handoff_inflight:
+                return _j(False, code="HANDOFF_INFLIGHT",
+                          message="这个任务正在接力中，等它完成后再对比。")
+            with _compare_lock:
+                if tid in _compare_inflight:
+                    return _j(False, code="COMPARE_INFLIGHT",
+                              message="这个任务已经在对比中，等它完成。")
+                with _review_lock:
+                    if tid in _review_inflight:
+                        return _j(False, code="REVIEW_INFLIGHT",
+                                  message="这个任务正在独立复核中，等它完成后再对比。")
+                _compare_inflight.add(tid)
+        try:
+            ts.set_meta(tid, "compare_pending", {
+                "agents": [cur_agent, agent], "include_context": include_context,
+                "ts": time.time()})
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=_compare_worker,
+                             args=(tid, agent, text, include_context),
+                             daemon=True, name="compare").start()
+        except Exception as te:
+            with _compare_lock:
+                _compare_inflight.discard(tid)
+            return _j(False, message="启动对比线程失败:%s" % str(te)[:120])
+        return _j(True, accepted=True, task_id=tid, agent=agent,
+                  include_context=include_context,
+                  message="已开始对比轮：将串行发给 %s 与 %s" % (cur_agent, agent))
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def choose_compare(payload: dict) -> str:
+    """采用某个对比轮结果：记录 compare_choice，并把任务 last_reply 设为选中回复。"""
+    try:
+        import agent_observability as obs
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        agent = str(payload.get("agent") or "").strip()
+        try:
+            turn = int(payload.get("turn"))
+        except Exception:
+            turn = 0
+        if not tid or not agent or turn < 1:
+            return _j(False, message="缺少 task_id/agent/turn")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED",
+                      message="任务已归档，不能采用对比结果")
+        cm = t.get("compare") if isinstance(t.get("compare"), dict) else {}
+        if cm.get("status") != "done":
+            return _j(False, message="对比轮尚未完成或没有对比结果")
+        chosen = None
+        for r in reversed(obs._read_all()):
+            if (r.get("task_id") == tid and r.get("kind") == "compare"
+                    and r.get("agent") == agent
+                    and int(r.get("turn") or 0) == turn):
+                chosen = r
+                break
+        if not chosen:
+            return _j(False, message="找不到该对比回合")
+        reply = str(chosen.get("reply") or "")
+        cur_agent = t.get("active_agent") or t.get("agent") or ""
+        choice = {"compare_group": chosen.get("compare_group") or cm.get("id") or "",
+                  "turn": turn, "agent": agent, "reply": reply[:2000],
+                  "same_agent": bool(agent == cur_agent), "ts": time.time()}
+        try:
+            ts.set_meta(tid, "compare_choice", choice)
+            if t.get("status") not in ("cancelled", "paused"):
+                ts.set_status(tid, t.get("status") or ts.DONE, reply)
+            ts.add_event(tid, "compare", "采用对比结果",
+                         "%s · 第 %d 轮" % (agent, turn))
+        except Exception:
+            pass
+        return _j(True, adopted=True, task_id=tid, agent=agent, turn=turn,
+                  same_agent=choice["same_agent"],
+                  reply_preview=reply[:120],
+                  message=("已采用当前执行体的对比结果" if choice["same_agent"]
+                           else "已采用该对比结果"))
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -485,9 +1059,202 @@ def close_task(payload: dict) -> str:
         tid = str(payload.get("task_id") or "").strip()
         if not tid:
             return _j(False, message="缺少 task_id")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("status") in (ts.QUEUED, ts.DISPATCHING, ts.RUNNING, "pending"):
+            return _j(False, code="TASK_RUNNING",
+                      message="任务正在执行，请先停止再归档。")
         if not ts.close_task(tid):
             return _j(False, message="任务不存在: %s" % tid)
         return _j(True, message="已归档")
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def set_task_budget(payload: dict) -> str:
+    """设置任务级预算(轮次/积分上限)。"""
+    try:
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        if not tid:
+            return _j(False, message="缺少 task_id")
+        _cur = ts.get_task(tid)
+        if not _cur:
+            return _j(False, message="任务不存在: %s" % tid)
+        if _cur.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED",
+                      message="任务已归档，不能修改预算。")
+        t = ts.set_budget(tid, payload.get("max_turns"),
+                          payload.get("max_credits"))
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        return _j(True, message="预算已保存",
+                  budget=t.get("budget") or {})
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def set_task_schedule(payload: dict) -> str:
+    """设置定时持续任务: 按间隔自动续跑, 可选最多次数/指令/预算。"""
+    try:
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        if not tid:
+            return _j(False, message="缺少 task_id")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED",
+                      message="任务已归档，不能设置定时续跑。")
+        enabled = bool(payload.get("enabled"))
+        old = t.get("schedule") or {}
+        raw_interval = payload.get("interval_min")
+        if raw_interval in (None, ""):
+            raw_interval = old.get("interval_min") or 0
+        if isinstance(raw_interval, bool):
+            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+        try:
+            interval = float(raw_interval)
+        except (TypeError, ValueError):
+            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+        if not math.isfinite(interval) or interval < 0 or \
+                (enabled and interval <= 0):
+            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+        raw_max_runs = payload.get("max_runs")
+        if raw_max_runs in (None, ""):
+            raw_max_runs = old.get("max_runs")
+        if raw_max_runs not in (None, ""):
+            if isinstance(raw_max_runs, bool):
+                return _j(False, message="最多次数必须是 >= 1 的整数")
+            try:
+                if isinstance(raw_max_runs, float) and not raw_max_runs.is_integer():
+                    raise ValueError("bad")
+                max_runs = int(raw_max_runs)
+            except (TypeError, ValueError):
+                return _j(False, message="最多次数必须是 >= 1 的整数")
+            if max_runs < 1:
+                return _j(False, message="最多次数必须 >= 1")
+        else:
+            max_runs = None
+        text = str(payload.get("text") or old.get("text")
+                   or "继续完成剩余部分。").strip()[:500]
+        now = time.time()
+        schedule = {
+            "enabled": enabled,
+            "interval_min": interval,
+            "max_runs": max_runs,
+            "text": text,
+            "runs": int(old.get("runs") or 0),
+            "last_run_ts": float(old.get("last_run_ts") or 0),
+            "next_run_ts": 0,
+            "updated_ts": now,
+        }
+        if enabled:
+            # 重新启用或修改间隔时从现在起算; 仅改指令/次数则保留原计划时间
+            if (not old.get("enabled") or old.get("interval_min") != interval
+                    or not old.get("next_run_ts")):
+                schedule["next_run_ts"] = now + interval * 60
+            else:
+                _next = float(old.get("next_run_ts") or 0)
+                if math.isfinite(_next) and _next > 0:
+                    schedule["next_run_ts"] = _next
+                else:
+                    schedule["next_run_ts"] = now + interval * 60
+        ts.set_schedule(tid, schedule)
+        return _j(True, message="定时续跑已启用" if enabled else "定时续跑已暂停",
+                  schedule=schedule)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def fork_task(payload: dict) -> str:
+    """从历史某一轮分叉出新任务, 原任务不受影响。"""
+    try:
+        import task_state as ts
+        import agent_observability as obs
+        tid = str(payload.get("task_id") or "").strip()
+        src = ts.get_task(tid)
+        if not src:
+            return _j(False, message="任务不存在: %s" % tid)
+        history = obs.task_turns(tid)
+        if not history:
+            detail = src.get("turns_detail") or []
+            if detail:
+                history = []
+                for i, td in enumerate(detail, 1):
+                    history.append({
+                        "turn": int(td.get("turn") or i),
+                        "prompt": td.get("prompt") or "",
+                        "reply": td.get("reply") or "",
+                        "agent": src.get("active_agent") or src.get("agent") or "",
+                    })
+            else:
+                history = [{
+                    "turn": 1,
+                    "prompt": src.get("first_prompt") or src.get("text") or "",
+                    "reply": src.get("last_reply") or "",
+                    "agent": src.get("agent") or "",
+                }]
+        raw_turn = payload.get("turn")
+        if raw_turn in (None, ""):
+            turn = len(history)
+        else:
+            if isinstance(raw_turn, bool):
+                return _j(False, message="分叉轮次必须是正整数")
+            try:
+                if isinstance(raw_turn, float) and not raw_turn.is_integer():
+                    raise ValueError("bad")
+                turn = int(raw_turn)
+            except (TypeError, ValueError):
+                return _j(False, message="分叉轮次必须是正整数")
+            if turn <= 0:
+                return _j(False, message="分叉轮次必须是正整数")
+        if turn > len(history):
+            return _j(False, message="分叉轮次超出范围(共 %d 轮)" % len(history))
+        upto = history[:turn]
+        seed_lines = ["以下是原任务的历史上下文（从第 %d 轮分叉）：" % turn]
+        for i, h in enumerate(upto, 1):
+            seed_lines.append("第 %d 轮 用户：%s" % (i, (h.get("prompt") or "")[:1500]))
+            seed_lines.append("第 %d 轮 助手：%s" % (i, (h.get("reply") or "")[:1500]))
+        seed_lines.append(
+            "（截至第 %d 轮的最新结果如下，请以最新一轮为准，不要回退使用更早轮次的数值）：\n%s"
+            % (turn, (upto[-1].get("reply") or "").strip()[:600])
+        )
+        seed_full = "\n".join(seed_lines)
+        seed = ("...\n" + seed_full[-7996:]) if len(seed_full) > 8000 else seed_full
+        agent = src.get("active_agent") or src.get("agent") or ""
+        orig = src.get("first_prompt") or src.get("text") or ""
+        new_id = "fork-%s-%s-%s" % (
+            tid[-8:], time.strftime("%m%d-%H%M%S"), uuid.uuid4().hex[:6])
+        ts.create_task(new_id, agent, orig, src.get("model"))
+        detail_src = (src.get("turns_detail") or [])
+        detail_out = []
+        for i, h in enumerate(upto, 1):
+            detail_out.append({
+                "turn": i,
+                "prompt": (h.get("prompt") or "")[:500],
+                "reply": (h.get("reply") or "")[:500],
+                "seconds": 0,
+                "ts": h.get("ts") or time.time(),
+            })
+        fields = {
+            "status": ts.DONE,
+            "phase": ts.DONE,
+            "turns": turn,
+            "turns_detail": detail_out,
+            "last_reply": (upto[-1].get("reply") or "")[:2000],
+            "forked_from": {"task_id": tid, "turn": turn, "ts": time.time()},
+            "seed_context": seed,
+            "source": src.get("source") or "console",
+        }
+        # 分叉是新的任务分支，预算计数从新任务重新开始；不继承原任务已消耗预算
+        ts.update_task(new_id, **fields)
+        ts.add_event(new_id, "fork", "从第 %d 轮分叉" % turn,
+                     "来源任务 %s" % tid)
+        return _j(True, new_task_id=new_id, turn=turn,
+                  forked_from=tid, message="已从第 %d 轮分叉出新任务" % turn)
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -510,30 +1277,148 @@ def redeliver(payload: dict) -> str:
         new_id = "rd-%s-%s" % (old_id.rsplit("-", 1)[-1][:8],
                                time.strftime("%m%d-%H%M%S"))
         r = ar.deliver(new_id, text, agent=agent,
-                       source=(t.get("source") or "console"))
+                       source=(t.get("source") or "console"),
+                       auto_continue=False)
+        if not r.get("ok"):
+            return _j(False, new_task_id=new_id, agent=agent,
+                      status=r.get("status"),
+                      message=str(r.get("speak") or "重派任务未成功")[:200])
         return _j(True, new_task_id=new_id, agent=agent,
                   status=r.get("status"), message="已重派")
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
 
+# ---------------- B3-01 T4 待确认（uncertain）处置 ----------------
+def task_uncertain(payload: dict) -> str:
+    """对超时后「待确认（可能已完成）」的任务执行用户选择的动作。
+
+    action:
+      accept    — 按完成处理（保留已采集的部分正文并落 done）
+      recollect — 同会话重新采集（要求执行体复述已有结论，不重做任务）
+      retry     — 新任务重试（走既有 redeliver 语义，保留原任务记录）
+    """
+    try:
+        import task_state as ts
+        tid = str(payload.get("task_id") or "").strip()
+        action = str(payload.get("action") or "").strip()
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+            return _j(False, code="TASK_CLOSED",
+                      message="任务已归档，不能处理待确认结果")
+        tr = t.get("turn_result") if isinstance(t.get("turn_result"), dict) else {}
+        err = t.get("error") if isinstance(t.get("error"), dict) else {}
+        if tr.get("status") != "uncertain" and err.get("code") != "UNCERTAIN":
+            return _j(False, message="任务当前没有待确认结果")
+        if action == "accept":
+            if t.get("status") == "cancelled" or t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+                return _j(False, message="任务已停止或已归档，不能按完成处理")
+            if t.get("status") in (ts.RUNNING, ts.DISPATCHING, ts.QUEUED,
+                                   "pending", "awaiting_input"):
+                return _j(False, message="任务正在执行或等待中，不能按完成处理")
+            if tr.get("status") != "uncertain" and err.get("code") != "UNCERTAIN":
+                return _j(False, message="任务当前没有待确认结果")
+            keep = str(tr.get("keep_partial") or t.get("last_reply") or "")
+            ts.set_status(tid, ts.DONE, keep)
+            for k, v in (("error", None), ("needs_action", None),
+                         ("turn_result", None)):
+                try:
+                    ts.set_meta(tid, k, v)
+                except Exception:
+                    pass
+            try:
+                ts.set_meta(tid, "uncertain_resolved", {
+                    "action": "accept", "ts": time.time()})
+            except Exception:
+                pass
+            ts.add_event(tid, "confirm", "已按完成处理", "保留已采集的部分正文")
+            try:
+                import agent_errors
+                agent_errors.record_health(
+                    t.get("active_agent") or t.get("agent") or "",
+                    True, source="uncertain_accept")
+            except Exception:
+                pass
+            return _j(True, status=ts.DONE, message="已按完成处理")
+        if action == "recollect":
+            if t.get("status") == "cancelled" or t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
+                return _j(False, message="任务已停止或已归档，不能重新采集")
+            r = json.loads(follow_up({
+                "task_id": tid,
+                "text": "请把刚才已经生成的完整结论重新输出一遍。"
+                        "只复述已有结论，不要重做任务，也不要调用工具。"}))
+            if r.get("ok"):
+                try:
+                    ts.set_meta(tid, "uncertain_resolved", {
+                        "action": "recollect", "ts": time.time()})
+                except Exception:
+                    pass
+                ts.add_event(tid, "continue", "重新采集已提交",
+                             "同会话复述已有结论，不重做任务")
+            return json.dumps(r, ensure_ascii=False)
+        if action == "retry":
+            r = json.loads(redeliver({
+                "task_id": tid,
+                "agent": t.get("active_agent") or t.get("agent") or None}))
+            if r.get("ok"):
+                try:
+                    ts.set_meta(tid, "uncertain_resolved", {
+                        "action": "retry", "ts": time.time(),
+                        "new_task_id": r.get("new_task_id") or ""})
+                except Exception:
+                    pass
+                ts.add_event(tid, "retry", "已重试为新任务",
+                             str(r.get("new_task_id") or ""))
+            return json.dumps(r, ensure_ascii=False)
+        return _j(False, message="未知动作: %s" % action)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
 # ---------------- D9 agents start/stop ----------------
 _DRIVER_MODS = {"cdp": "cdp_driver", "cb": "codebuddy_driver",
-                "trae": "trae_driver", "qoder": "qoder_driver",
+                "trae": "trae_driver",
                 "doubao": "doubao_driver",
+                "doubaowork": "doubaowork_driver",
                 "qwenwork": "qwenwork_gui_driver"}
+
+
+def _agent_entry(name: str) -> dict | None:
+    """内置注册表优先, 再查插件 manifest(module 驱动可启停/探测)。"""
+    try:
+        reg = json.loads((ROOT / "scripts" / "agent_registry.json")
+                         .read_text(encoding="utf-8-sig"))
+        agents = reg.get("agents", reg)
+        if isinstance(agents, dict) and isinstance(agents.get(name), dict):
+            return agents.get(name)
+    except Exception:
+        pass
+    try:
+        import agent_plugin
+        p = agent_plugin.load_plugins(force=True).get(name)
+        return p if isinstance(p, dict) else None
+    except Exception:
+        return None
+
+
+def _agent_driver_module(r: dict) -> str:
+    drv = str(r.get("driver") or "")
+    if drv.startswith("module:"):
+        return drv[7:]
+    if drv == "generic_cdp":
+        return "cdp_generic_driver"
+    return _DRIVER_MODS.get(drv, "")
 
 
 def agent_start(name: str) -> str:
     try:
         import importlib
-        reg = json.loads((ROOT / "scripts" / "agent_registry.json")
-                         .read_text(encoding="utf-8"))
-        agents = reg.get("agents", reg)
-        r = agents.get(name)
+        r = _agent_entry(name)
         if not r:
             return _j(False, message="未知执行体: %s" % name)
-        mod_name = _DRIVER_MODS.get(r.get("driver", ""))
+        mod_name = _agent_driver_module(r)
         if not mod_name:
             return _j(False, message="驱动 %s 不支持启停" % r.get("driver"))
         mod = importlib.import_module(mod_name)
@@ -543,8 +1428,6 @@ def agent_start(name: str) -> str:
             state = mod.ensure_qwenwork()
         elif hasattr(mod, "ensure_trae"):
             state = mod.ensure_trae()
-        elif hasattr(mod, "ensure_qoder"):
-            state = mod.ensure_qoder()
         elif hasattr(mod, "ensure_cb"):
             state = mod.ensure_cb()
         elif hasattr(mod, "ensure_wb"):
@@ -553,7 +1436,23 @@ def agent_start(name: str) -> str:
             state = mod.ensure()
         else:
             return _j(False, message="驱动无 ensure 入口")
-        return _j(True, state=str(state), message="%s 已就绪" % name)
+        try:
+            import agent_router
+            agent_router.invalidate_overview_cache()
+        except Exception:
+            pass
+        try:
+            import recurring
+            recurring.clear_checkin_retry(name)
+        except Exception:
+            pass
+        labels = {"workbuddy": "WorkBuddy", "codebuddy": "CodeBuddy",
+                  "trae": "Trae CN", "qwenwork": "千问办公", "doubao": "豆包",
+                  "doubaowork": "豆包工作",
+                  "deepseek-harness": "DeepSeek Harness", "opencode": "OpenCode"}
+        label = labels.get(name, name)
+        return _j(True, opened=True, state="ready", driver_state=str(state),
+                  message="%s 已打开" % label)
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -561,18 +1460,20 @@ def agent_start(name: str) -> str:
 def agent_stop(name: str) -> str:
     try:
         import importlib
-        reg = json.loads((ROOT / "scripts" / "agent_registry.json")
-                         .read_text(encoding="utf-8"))
-        agents = reg.get("agents", reg)
-        r = agents.get(name)
+        r = _agent_entry(name)
         if not r:
             return _j(False, message="未知执行体: %s" % name)
-        mod_name = _DRIVER_MODS.get(r.get("driver", ""))
+        mod_name = _agent_driver_module(r)
         if not mod_name:
             return _j(False, message="驱动 %s 不支持" % r.get("driver"))
         mod = importlib.import_module(mod_name)
         if hasattr(mod, "stop"):
             ok = mod.stop()
+            try:
+                import agent_router
+                agent_router.invalidate_overview_cache()
+            except Exception:
+                pass
             return _j(True, stopped=bool(ok),
                       message="停止指令已发(%s)" % ("生效" if ok else "无运行回合"))
         return _j(False, message="驱动无 stop 入口")
@@ -589,11 +1490,54 @@ def tasks_view() -> str:
             import task_queue
         except Exception:
             task_queue = None
-        data = json.loads((DATA / "task_state.json").read_text(
-            encoding="utf-8", errors="replace")) if (DATA / "task_state.json") \
-            .exists() else {}
+        # 优先走 task_state 内存快照(自动校验 mtime)，避免浏览器轮询直接打开
+        # task_state.json 与原子 os.replace 在 Windows 下产生 WinError 5 竞争。
+        if getattr(ts, "STATE_FILE", None) and Path(ts.STATE_FILE).parent == Path(DATA):
+            data = ts.load_snapshot()
+        else:
+            data = json.loads((DATA / "task_state.json").read_text(
+                encoding="utf-8-sig", errors="replace")) if (DATA / "task_state.json") \
+                .exists() else {}
         tasks = data.get("tasks", {}) if isinstance(data, dict) else {}
         chains = data.get("chains", {}) if isinstance(data, dict) else {}
+        # 对话记录(beta.2 Round1): 从 sessions 一次分组读出每单全部轮次,
+        # 供任务详情展示「对话流」; 字段均来自本机已有记录, 不新增采集。
+        _conv: dict = {}
+        _credits_by_tid: dict[str, float] = {}
+        try:
+            import agent_observability as _obs_conv
+            for _r in _obs_conv._read_all():
+                _tid0 = str(_r.get("task_id") or "")
+                if not _tid0:
+                    continue
+                _u = _r.get("usage") or {}
+                if _u.get("kind") == "credit" and isinstance(_u.get("amount"), (int, float)):
+                    _credits_by_tid[_tid0] = _credits_by_tid.get(_tid0, 0.0) + float(_u["amount"])
+                _pr = str(_r.get("prompt") or "").strip()
+                _rp = str(_r.get("reply") or "").strip()
+                if not (_pr or _rp):
+                    continue
+                _lst = _conv.setdefault(_tid0, [])
+                try:
+                    _tno = int(_r.get("turn") or (len(_lst) + 1))
+                except Exception:
+                    _tno = len(_lst) + 1
+                _lst.append({
+                    "turn": _tno,
+                    "prompt": _pr[:1000],
+                    "reply": _rp[:4000],
+                    "agent": _r.get("agent") or "",
+                    "model": _r.get("model") or "",
+                    "seconds": _r.get("seconds") or 0,
+                    "ts": _r.get("ts") or 0,
+                    "kind": _r.get("kind") or "normal",
+                    "compare_group": _r.get("compare_group") or "",
+                })
+            for _lst in _conv.values():
+                _lst.sort(key=lambda x: (float(x.get("ts") or 0),
+                                         int(x.get("turn") or 0)))
+        except Exception:
+            _conv = {}
         out = []
         for tid, t in tasks.items():
             if not isinstance(t, dict):
@@ -602,41 +1546,97 @@ def tasks_view() -> str:
             _err = t.get("error") if isinstance(t.get("error"), dict) else {}
             _cid = t.get("chain_id") or ""
             _ch = chains.get(_cid) if _cid else None
-            _fork = meta.get("fork_pending") or {}
+            _fork = t.get("fork_pending") or meta.get("fork_pending") or {}
             _na = t.get("needs_action") or {}
+            _tr = t.get("turn_result") if isinstance(t.get("turn_result"), dict) \
+                else (meta.get("turn_result") if isinstance(meta.get("turn_result"), dict)
+                      else {})
+            _uncertain = bool(_tr.get("status") == "uncertain"
+                              or _err.get("code") == "UNCERTAIN")
+            _waiting_user = bool(_tr.get("status") == "waiting_user")
             _need_kind = _na.get("kind") or (
-                "choice" if _fork else
-                ("confirm" if _err.get("code") == "CONFIRM_REQUIRED" else
-                 ("permission" if _err.get("code") == "SEND_FAIL" else
-                  ("info" if _err.get("code") == "MISSING_INFO" else ""))))
-            _need_reason = (_na.get("reason") or _fork.get("question")
+                "uncertain" if _uncertain else
+                ("answer" if _waiting_user else
+                 ("choice" if _fork else
+                  ("confirm" if _err.get("code") == "CONFIRM_REQUIRED" else
+                   ("permission" if _err.get("code") == "SEND_FAIL" else
+                    ("info" if _err.get("code") == "MISSING_INFO" else ""))))))
+            _need_reason = (_na.get("reason") or _tr.get("reason")
+                            or _fork.get("question")
                             or _err.get("hint") or "")
+            _err_action = {}
+            if _err.get("code"):
+                try:
+                    import agent_errors as _ae_tv
+                    _err_action = _ae_tv.action_for(_err)
+                except Exception:
+                    _err_action = {}
+            _closed = t.get("lifecycle") == ts.LIFECYCLE_CLOSED
+            if _closed:
+                # 归档任务只读：不再向控制台暴露待处理动作/继续入口（历史与回复保留）
+                _uncertain = False
+                _waiting_user = False
+                _need_kind = ""
+                _need_reason = ""
+                _err_action = {}
+            _credits_used = round(_credits_by_tid.get(tid, 0.0), 2)
             out.append({
                 "task_id": tid,
                 "prompt": (t.get("first_prompt") or "").strip(),
                 "reply": (t.get("last_reply") or "").strip(),
+                # KI-01(2026-12-20): 超长回复全文工件(摘要仍为 2000 字符)
+                "reply_chars": int(t.get("reply_chars") or len(t.get("last_reply") or "")),
+                "reply_artifact": ((t.get("reply_artifact") or {}).get("path")
+                                   if isinstance(t.get("reply_artifact"), dict) else ""),
+                "reply_artifact_turn": ((t.get("reply_artifact") or {}).get("turn")
+                                        if isinstance(t.get("reply_artifact"), dict) else None),
                 "status": t.get("status") or "",
                 # 运行态(2026-12-14): 当前阶段 + 过程事件时间线
                 "phase": t.get("phase") or "",
                 "events": (t.get("events") or [])[-20:],
                 "agent": t.get("agent") or "",
                 "model": t.get("model") or "",
+                # 额度耗尽自动降级记录(2026-12-21): {from,to,reason,ts} 或 None
+                "model_fallback": t.get("model_fallback") or None,
+                "mode": t.get("mode") or "",
                 "effort": t.get("effort") or "",
                 "created_ts": t.get("created_ts") or t.get("updated_ts") or 0,
                 "ts": t.get("updated_ts") or t.get("created_ts") or 0,
-                "fork_pending": bool(meta.get("fork_pending")),
+                "fork_pending": bool(_fork),
                 # 需要用户处理(控制台横幅/任务中心「需处理」)
-                "needs_action": bool(_na) or (t.get("status") == "awaiting_input")
-                                 or bool(_need_kind),
+                "needs_action": (not _closed) and (
+                    bool(_na) or (t.get("status") == "awaiting_input")
+                    or bool(_need_kind)),
                 "needs_action_kind": _need_kind,
                 "needs_action_reason": _need_reason[:200],
                 "error_code": _err.get("code"),
                 # 错误的人话标签/处理指引(登录墙/模型失效/额度不足等)
                 "error_label": _err.get("label") or "",
                 "error_hint": _err.get("hint") or "",
+                # B3-03: 统一错误动作映射 {code, action, label}
+                "error_action": _err_action,
+                # beta.3 B3-01 T4: TurnJudge 终态（waiting_user / uncertain）
+                "turn_result": _tr,
+                "uncertain": _uncertain,
+                "waiting_user": _waiting_user,
+                "keep_partial": str(_tr.get("keep_partial") or ""),
+                # beta.3 B3-05: 对比轮状态/结果（无则 None）
+                "compare": (t.get("compare") if isinstance(t.get("compare"), dict)
+                            else None),
+                "compare_pending": t.get("compare_pending") or None,
+                "compare_choice": (t.get("compare_choice")
+                                   if isinstance(t.get("compare_choice"), dict)
+                                   else None),
+                # 多 Agent 复核 v1: 独立复核结果/状态（无则 None）
+                "review": (t.get("review") if isinstance(t.get("review"), dict)
+                           else None),
+                "version_untested": (t.get("version_untested")
+                                     if isinstance(t.get("version_untested"), dict)
+                                     else None),
                 # v2.8 补同步: 多轮历史/链/会话柄/跟进队列(此前未同步)
                 "turns": int(t.get("turns") or 0),
                 "turns_detail": (t.get("turns_detail") or [])[:20],
+                "conversation": (_conv.get(tid) or [])[-20:],
                 "chain_id": _cid,
                 # 任务链 = 累积任务记忆的骨架(同链多轮/多任务)
                 "chain": ({
@@ -644,7 +1644,10 @@ def tasks_view() -> str:
                     "title": _ch.get("title") or "",
                     "turns": len(_ch.get("members") or []),
                     "status": _ch.get("status") or "",
+                    "program_id": _ch.get("program_id") or "",
                 } if isinstance(_ch, dict) else None),
+                # 组织层 v1: 任务所属的 Program / WorkUnit(没有 plan 的旧任务为 None)
+                "unit": (dict(t["unit"]) if isinstance(t.get("unit"), dict) else None),
                 "session_title": t.get("session_title") or "",
                 # 项目记忆携带记录(memory.md)
                 "memory": t.get("memory") or {},
@@ -671,6 +1674,12 @@ def tasks_view() -> str:
                 # 等你选择时的候选项(卡上直接列出来, 回复序号即可)
                 "fork_options": [str(o)[:80] for o in
                                  ((t.get("fork_pending") or {}).get("options") or [])][:6],
+                # 任务级预算 / 定时续跑 / 分叉来源 / 已用积分
+                "budget": t.get("budget") or {},
+                "budget_blocked": t.get("budget_blocked") or "",
+                "schedule": t.get("schedule") or {},
+                "forked_from": t.get("forked_from") or None,
+                "credits_used": _credits_used,
             })
         # task_queue 确认区(pending/confirm 状态的桥队列任务)
         if task_queue is not None:
@@ -680,6 +1689,7 @@ def tasks_view() -> str:
                         continue
                     st = q.get("status") or ""
                     if st in ("pending", "confirm"):
+                        _is_confirm = (st == "confirm")
                         out.append({
                             "task_id": q.get("id") or "",
                             "prompt": (q.get("text") or "").strip(),
@@ -687,16 +1697,75 @@ def tasks_view() -> str:
                             "agent": q.get("agent") or "",
                             "model": "", "ts": q.get("created_ts") or 0,
                             "fork_pending": False, "error_code": None,
-                            "needs_action": True,
-                            "needs_action_kind": "confirm",
-                            "needs_action_reason": q.get("gate_note")
-                                                     or "任务需要你确认后执行",
+                            "needs_action": _is_confirm,
+                            "needs_action_kind": "confirm" if _is_confirm else "",
+                            "needs_action_reason": (
+                                (q.get("gate_note") or "任务需要你确认后执行")
+                                if _is_confirm else ""),
                         })
             except Exception:
                 pass
         return _j(True, tasks=out)
     except Exception as e:
         return _j(False, tasks=[], message=str(e)[:160])
+
+
+def task_artifact(task_id: str) -> str:
+    """KI-01: 读取超长回复落盘的全文工件(只允许 task_state 工件目录下文件)。"""
+    try:
+        import task_state as ts
+        tid = str(task_id or "").strip()
+        if not tid:
+            return _j(False, message="缺少 task_id")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        ra = t.get("reply_artifact") or {}
+        if not isinstance(ra, dict) or not ra.get("path"):
+            return _j(False, message="该任务没有回复工件(回复未超过摘要上限)")
+        base = Path(ts.STATE_FILE).parent.resolve() / "artifacts"
+        p = (Path(ts.STATE_FILE).parent / str(ra["path"])).resolve()
+        if p != base and base not in p.parents:
+            return _j(False, message="工件路径非法")
+        if not p.is_file():
+            return _j(False, message="工件文件不存在")
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return _j(True, task_id=tid, turn=ra.get("turn"),
+                  path=str(ra["path"]), chars=len(text), text=text)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def programs_view(limit=50) -> str:
+    """组织层 v1: Program 概览列表(只读)。"""
+    try:
+        import org_layer
+        return _j(True, programs=org_layer.list_programs(limit))
+    except Exception as e:
+        return _j(False, programs=[], message=str(e)[:160])
+
+
+def program_get(program_id: str) -> str:
+    """组织层 v1: 单个 Program 详情(单元/证据/事件)。"""
+    try:
+        import org_layer
+        p = org_layer.get_program(str(program_id or "").strip())
+        if not p:
+            return _j(False, message="program 不存在")
+        return _j(True, program=p)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def program_decide(payload: dict) -> str:
+    """组织层 v1: L0 人工裁决 —— accept / rework / retry / cancel。"""
+    try:
+        import org_layer
+        return _j(True, program=org_layer.human_decision(
+            payload.get("program_id"), payload.get("unit_id"),
+            payload.get("decision"), str(payload.get("note") or "")))
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
 
 
 def tasks_status() -> str:
@@ -768,7 +1837,7 @@ def agent_ops_overview() -> str:
         tf = DATA / "task_state.json"
         if tf.exists():
             try:
-                d = json.loads(tf.read_text(encoding="utf-8",
+                d = json.loads(tf.read_text(encoding="utf-8-sig",
                                             errors="replace"))
                 for tid, t in (d.get("tasks") or {}).items():
                     if not isinstance(t, dict):
@@ -806,22 +1875,49 @@ def agent_ops_overview() -> str:
                     day = time.strftime("%Y-%m-%d",
                                         time.localtime(e.get("ts") or 0))
                     if day == today:
-                        checkin[e.get("agent")] = {
-                            "ok": e.get("ok"), "already": e.get("already"),
-                            "via": e.get("via") or ""}
+                        detail = e.get("detail") if isinstance(
+                            e.get("detail"), dict) else {}
+                        item = {
+                            "ok": bool(e.get("ok")),
+                            "already": bool(e.get("already")),
+                            "via": e.get("via") or "",
+                            "ts": float(e.get("ts") or 0),
+                        }
+                        # 记录奖励/积分/连续天数, 执行体卡片展示今日签到前后差异
+                        for k in ("reward", "credit", "streak"):
+                            val = e.get(k) if e.get(k) is not None else detail.get(k)
+                            if isinstance(val, (int, float)):
+                                item[k] = val
+                            elif isinstance(val, str) and val.strip():
+                                item[k] = val.strip()[:40]
+                        err = detail.get("error") or e.get("error")
+                        if err:
+                            item["error"] = str(err)[:80]
+                        checkin[e.get("agent")] = item
             except Exception:
                 pass
 
         try:
             reg = json.loads((ROOT / "scripts" / "agent_registry.json")
-                             .read_text(encoding="utf-8"))
+                             .read_text(encoding="utf-8-sig"))
             ragents = reg.get("agents", reg)
         except Exception:
             ragents = {}
 
+        try:
+            import agent_versions as _av
+            _rtmap = (_av.runtime_snapshot(force=False).get("agents") or {})
+        except Exception:
+            _rtmap = {}
         for a in agents:
             name = a.get("name")
             a["latest_task"] = tasks.get(name)
+            _rtrow = _rtmap.get(name)
+            if isinstance(_rtrow, dict):
+                a["version"] = str(_rtrow.get("version") or "")
+                a["runtime"] = dict(_rtrow)
+                if _rtrow.get("compat"):
+                    a["compat"] = dict(_rtrow["compat"])
             h = health.get(name)
             if h:
                 a["health"] = {"ok": h.get("ok"),
@@ -834,14 +1930,32 @@ def agent_ops_overview() -> str:
             rm = (ragents.get(name) or {}).get("models")
             if isinstance(rm, dict) and rm.get("named"):
                 a["models"] = list(rm["named"].values())[:8]
-            # 输入上限与实测上下文边界(2026-12-13): 执行体卡片「能发多长」的数据源
+            # 完整模型目录（含豆包工作/DSH/OpenCode 等动态/插件执行体）
             try:
                 import model_catalog
+                cat = model_catalog.catalog_for(name)
+                if cat:
+                    a["models"] = [m.get("id") for m in cat if m.get("id")]
                 lim = model_catalog.agent_limits(name)
                 if lim:
                     a["limits"] = lim
             except Exception:
                 pass
+        # 统一可用性口径(2026-12-17): 安装/未打开/CLI 可用/未安装/已停用
+        try:
+            import agent_roster
+            rmap = {x["name"]: x for x in (agent_roster.snapshot().get("agents") or [])
+                    if isinstance(x, dict) and x.get("name")}
+            for a in agents:
+                r = rmap.get(a.get("name"))
+                if not r:
+                    continue
+                for k in ("kind", "supported", "catalog_status", "plugin",
+                          "installed", "running", "phase", "label"):
+                    if k in r:
+                        a[k] = r[k]
+        except Exception:
+            pass
         return _j(True, agents=agents)
     except Exception as e:
         return _j(False, agents=[], message=str(e)[:160])
@@ -897,12 +2011,20 @@ def checkin_run(agent: str) -> str:
         try:
             import recurring
             recurring._log_checkin(name, result)
+            if isinstance(result, dict) and result.get("ok"):
+                recurring.mark_checkin_done(name)
+        except Exception:
+            pass
+        try:
+            import agent_errors as _ae
+            ok = bool(isinstance(result, dict) and result.get("ok"))
+            err = ((result.get("error") or result.get("err") or result.get("note")
+                    or "checkin ok") if isinstance(result, dict) else "checkin ok")
+            _ae.record_health(name, ok, str(err), source="checkin")
         except Exception:
             pass
 
     try:
-        if agent in ("workbuddy", "doubaox"):
-            agent = "workbuddy" if agent == "doubaox" else agent
         if agent == "workbuddy":
             import workbuddy_api
             r = workbuddy_api.checkin()
@@ -913,13 +2035,40 @@ def checkin_run(agent: str) -> str:
             r = doubao_driver.checkin()
             _log("doubao", r)
             return _j(True, agent="doubao", result=r)
+        if agent == "doubaowork":
+            import doubaowork_driver
+            r = doubaowork_driver.checkin()
+            _log("doubaowork", r)
+            return _j(True, agent="doubaowork", result=r)
         if agent == "trae":
             import trae_driver
             r = trae_driver.checkin()
             _log("trae", r)
             return _j(True, agent="trae", result=r)
-        return _j(False, message="%s 无签到通道(qoder/codebuddy 无签到活动)"
+        return _j(False, message="%s 无签到通道(codebuddy 无签到活动)"
                   % agent)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def checkin_prefs_json() -> str:
+    """每日自动签到的支持列表与当前开关(引导/执行体页共用)。"""
+    try:
+        import recurring
+        return _j(True, items=recurring.checkin_overview())
+    except Exception as e:
+        return _j(False, items=[], message=str(e)[:160])
+
+
+def checkin_prefs_set(payload: dict) -> str:
+    """按勾选结果更新每日自动签到开关; 只接受三个支持的应用。"""
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, dict) or not items:
+        return _j(False, message="缺少签到设置")
+    try:
+        import recurring
+        opts = recurring.set_checkin_prefs(items)
+        return _j(True, message="自动签到设置已保存", items=opts)
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -941,19 +2090,45 @@ def tasks_control(payload: dict) -> str:
     import agent_router as ar
     op = payload.get("op") or ""
     tid = payload.get("task_id") or ""
+    if op == "stop_all":
+        try:
+            r = ar.stop_all_tasks()
+            if not r.get("ok"):
+                return _j(False, message=r.get("speak") or "停止没有生效")
+            return _j(True, stopped=r.get("stopped") or [],
+                      count=r.get("count") or 0,
+                      queued_cleared=r.get("queued_cleared") or 0,
+                      message=r.get("speak") or "已停止全部任务")
+        except Exception as e:
+            return _j(False, message=str(e)[:160])
     if not tid or op not in ("stop", "pause", "resume"):
         return _j(False, message="需要 op + task_id")
     try:
         if op == "stop":
-            r = ar.stop_task(tid)
-            return _j(True, stopped=bool(r.get("ok")),
+            r = ar.stop_task(tid) or {}
+            if not r.get("ok"):
+                _kw = {"message": (r.get("speak") or "停止失败")[:120]}
+                if r.get("code"):
+                    _kw["code"] = r["code"]
+                return _j(False, **_kw)
+            return _j(True, stopped=True,
                       message=(r.get("speak") or "停止指令已发")[:120])
         elif op == "pause":
-            ar.pause_task(tid)
-            return _j(True, message="已暂停")
+            r = ar.pause_task(tid) or {}
+            if not r.get("ok"):
+                _kw = {"message": (r.get("speak") or "暂停失败")[:120]}
+                if r.get("code"):
+                    _kw["code"] = r["code"]
+                return _j(False, **_kw)
+            return _j(True, message=(r.get("speak") or "已暂停")[:120])
         else:
-            ar.resume_task(tid)
-            return _j(True, message="已继续")
+            r = ar.resume_task(tid) or {}
+            if not r.get("ok"):
+                _kw = {"message": (r.get("speak") or "继续失败")[:120]}
+                if r.get("code"):
+                    _kw["code"] = r["code"]
+                return _j(False, **_kw)
+            return _j(True, message=(r.get("speak") or "已继续")[:120])
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -1077,6 +2252,31 @@ def discovery_scan(save: bool = True) -> dict:
     except Exception as e:
         return {"ok": False, "candidates": [], "builtin": [], "found": 0,
                 "ts": time.time(), "message": str(e)[:160]}
+
+
+def agent_catalog_json() -> str:
+    """本机 Agent 支持表扫描结果(GET /api/agent-catalog)。"""
+    try:
+        import agent_catalog
+        return agent_catalog.catalog_json()
+    except Exception as e:
+        return _j(False, installed=[], message=str(e)[:160])
+
+
+def agent_catalog_refresh(payload: dict) -> str:
+    """从官网刷新支持表(POST /api/agent-catalog/refresh, 仅元数据)。"""
+    try:
+        import agent_catalog
+        r = agent_catalog.refresh_remote()
+        if r.get("ok"):
+            try:
+                return agent_catalog.catalog_json()
+            except Exception:
+                pass
+        return _j(bool(r.get("ok")), message=r.get("message") or "刷新失败",
+                  installed=[], version=r.get("version"))
+    except Exception as e:
+        return _j(False, installed=[], message=str(e)[:160])
 
 
 def plugins_scan(payload: dict) -> str:

@@ -14,7 +14,9 @@
 
 存储: data/task_state.json(原子写),内存缓存+锁。
 """
+import itertools
 import json
+import math
 import os
 import re
 import threading
@@ -24,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STATE_FILE = ROOT / "data" / "task_state.json"
 _lock = threading.Lock()
+_tmp_seq = itertools.count(1)
 _cache = None
 
 # 任务状态
@@ -73,28 +76,132 @@ def _event_append(t: dict, kind: str, label: str, detail: str = "",
 # 延续意图标记(任务文本以此类词开头 → 判为延续而非全新)
 _CONTINUATION_PAT = re.compile(
     r"^\s*(继续|接着|再把|然后|追加|另外在|同一个|该任务|那个任务|这个任务)")
+# 文本继承判定(2026-12-18): 除了开头“继续/接着”，还要识别明确的回指
+# （“继续上一个任务/接着刚才那个/在原任务基础上…”）。
+_CONTINUATION_LEAD_RE = re.compile(
+    r"^\s*(?:请|麻烦|帮我|那就|好的?[，,、\s]*)?"
+    r"(?:继续|接着|往下|续上|延续)")
+_CONTINUATION_VERB_RE = re.compile(r"(继续|接着|往下|续上|延续)")
+_CONTINUATION_REF_RE = re.compile(
+    r"(上(?:一)?(?:个|条|步|轮|单)|上一轮|上一次|上次|"
+    r"上面(?:的)?(?:一?个|那?个|这?个|一?条)?|上文|前文|"
+    r"刚才|刚刚|前面|之前|原任务|原(?:来)?的?(?:任务|对话)|"
+    r"这个任务|该任务|同一(?:个)?任务|这条任务|那条任务)")
+_NEW_TASK_BREAK_RE = re.compile(
+    r"(重新(?:开始|做|写|来)|换(?:一个|个)?任务|另(?:一|外)(?:个|件)?(?:任务|事)|新任务)")
+# 否定式回指（“请忽略之前所有数字”“不要参考刚才的方案”）不是延续旧任务的证据
+_NEGATED_REF_RE = re.compile(
+    r"(?:忽略|忘记|无视|不要管|别管|不用管|不参考|不沿用|抛开|不要用|别用|不要看|别看)"
+    r"[^，,。！!？?\n]{0,8}"
+    r"(?:刚才|刚刚|上面|上文|前文|之前|上次|上一条|上一轮|上一个|原任务|旧任务)")
+# 真实任务用语(2026-12-18 从 data/sessions.jsonl 1050 轮抽取): “刚才的答案再加
+# 10 是多少”“刚才创建的文件行数”“把刚才的任务结论再报一遍”等没有“继续/接着”
+# 动词，但强回指上一轮结果，也应接回同一任务；避免把“等我回复后再继续”这类
+# 条件句误判(它不含回指词)。
+_CONTINUATION_BACKREF_RE = re.compile(
+    r"(?:刚才|刚刚|上面|上文|前文|之前|上次|上一条|上一轮|上一个|原任务)"
+    r"[^，,。！!？?\n]{0,10}?"
+    r"(?:答案|结果|结论|回复|输出|内容|任务|文件|方案|步骤|数值|数字|"
+    r"计算|创建|生成|修改|写|说|做|报|列举|列出)")
+
+CONTINUATION_OPEN_S = 86400.0     # 已有未完结任务可继续的窗口(运行中/等待中)
+CONTINUATION_RECENT_S = 1800.0    # 泛“继续/接着”指向刚结束任务的窗口
+CONTINUATION_EXPLICIT_S = 86400.0  # 明确回指上一个任务时的窗口
 
 
 def _now() -> float:
     return time.time()
 
 
+_cache_mtime_ns: int | None = None
+_cache_path: Path | None = None
+
+
+def _file_mtime_ns(p: Path) -> int | None:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def _load() -> dict:
-    global _cache
+    global _cache, _cache_mtime_ns, _cache_path
     with _lock:
-        if _cache is None:
-            for i in range(5):
-                try:
-                    _cache = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                    break
-                except FileNotFoundError:
-                    _cache = {"tasks": {}}
-                    break
-                except Exception:
-                    # 文件正被别的进程替换的瞬间可能读到空/半截: 退避重试
-                    time.sleep(0.03 * (2 ** i))
-                    _cache = {"tasks": {}}
+        cur_path = STATE_FILE
+        disk_mt = _file_mtime_ns(cur_path)
+        if _cache is not None and _cache_path == cur_path and disk_mt is not None \
+                and _cache_mtime_ns == disk_mt:
+            return _cache
+        for i in range(5):
+            try:
+                _cache = json.loads(cur_path.read_text(encoding="utf-8-sig"))
+                _cache_mtime_ns = _file_mtime_ns(cur_path)
+                _cache_path = cur_path
+                break
+            except FileNotFoundError:
+                _cache = {"tasks": {}}
+                _cache_mtime_ns = None
+                _cache_path = cur_path
+                break
+            except Exception:
+                # 文件正被别的进程替换的瞬间可能读到空/半截: 退避重试
+                time.sleep(0.03 * (2 ** i))
+                _cache = {"tasks": {}}
+                _cache_mtime_ns = None
+                _cache_path = cur_path
         return _cache
+
+
+# 2026-12-20 KI-01: 任务回复摘要仍保持 2000 字符(控制台列表/事件用),
+# 超出部分落盘为全文工件, 供 API/用户回看, 避免长 JSON/表格/审计结论被截断。
+REPLY_KEEP = 2000
+ARTIFACT_MAX_TURNS = 20
+_safe_id_re = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def artifact_root() -> Path:
+    return Path(STATE_FILE).parent / "artifacts"
+
+
+def _save_reply_artifact(task_id: str, turn: int, reply: str) -> dict | None:
+    """把超长回复全文写入 data/artifacts/<task_id>/turn-N.txt, 返回工件元数据。"""
+    n = len(reply or "")
+    if n <= REPLY_KEEP:
+        return None
+    try:
+        safe = _safe_id_re.sub("_", str(task_id or "task"))[:80] or "task"
+        d = artifact_root() / safe
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            turn_n = max(1, int(turn or 1))
+        except (TypeError, ValueError):
+            turn_n = 1
+        fname = "turn-%d.txt" % turn_n
+        (d / fname).write_text(reply, encoding="utf-8")
+    except Exception:
+        return None
+    return {
+        "turn": turn_n,
+        "path": "artifacts/%s/%s" % (safe, fname),
+        "chars": n,
+    }
+
+
+def _apply_reply_artifact(t: dict, task_id: str, turn: int, reply: str) -> None:
+    """调用方已持锁: 更新 reply_chars / reply_artifact / reply_artifacts。"""
+    n = len(reply or "")
+    t["reply_chars"] = n
+    art = _save_reply_artifact(task_id, turn, reply or "")
+    if not art:
+        return
+    t["reply_artifact"] = art
+    arr = t.get("reply_artifacts")
+    if not isinstance(arr, list):
+        arr = []
+    arr = [x for x in arr if not (isinstance(x, dict)
+                                  and x.get("turn") == art["turn"])]
+    arr.append(art)
+    t["reply_artifacts"] = arr[-ARTIFACT_MAX_TURNS:]
 
 
 def _save(data: dict) -> None:
@@ -108,19 +215,24 @@ def _save(data: dict) -> None:
          WinError 5/32（不是 POSIX 的原子 rename 语义）。
     所以临时文件名带上 pid+毫秒，替换失败按指数退避重试。
     """
+    global _cache, _cache_mtime_ns, _cache_path
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_name("task_state.tmp.%d.%d" % (
-        os.getpid(), int(time.time() * 1000) % 1_000_000))
+    seq = next(_tmp_seq)
+    tmp = STATE_FILE.with_name("task_state.tmp.%d.%d.%d" % (
+        os.getpid(), seq, int(time.time() * 1000) % 1_000_000))
     payload = json.dumps(data, ensure_ascii=False, indent=1)
     tmp.write_text(payload, encoding="utf-8")
     last: OSError | None = None
-    for i in range(6):
+    for i in range(8):
         try:
             os.replace(str(tmp), str(STATE_FILE))
+            _cache = data
+            _cache_path = STATE_FILE
+            _cache_mtime_ns = _file_mtime_ns(STATE_FILE)
             return
         except OSError as e:
             last = e
-            time.sleep(0.04 * (2 ** i))
+            time.sleep(0.03 * (2 ** min(i, 5)))
     try:
         tmp.unlink()
     except Exception:
@@ -135,61 +247,123 @@ def create_task(task_id: str, agent: str, text: str,
     data = _load()
     with _lock:
         now = _now()
-        data["tasks"][task_id] = {
+        # 异步 dispatch 先建 pending 记录，后台 deliver 再调 create_task 接管状态。
+        # 这期间用户/探针可能已经入队 follow-up：不能在重置记录时静默丢掉，
+        # 否则任务结束时队列为空，跟进永远不执行（2026-12-19 实机复现）。
+        _old = data["tasks"].get(task_id) or {}
+        _queued = list(_old.get("follow_ups_queued") or [])
+        _rec = {
             "task_id": task_id,
             "agent": agent,
             "active_agent": agent,
             "status": DISPATCHING,
             "phase": "accepted",
-            "lifecycle": LIFECYCLE_OPEN,
+            "lifecycle": _old.get("lifecycle") or LIFECYCLE_OPEN,
             "turns": 1,
             "first_prompt": (text or "")[:300],
             "model": model,
             "created_ts": now,
             "updated_ts": now,
-            "follow_ups_queued": [],
+            "follow_ups_queued": _queued,
             "last_reply": "",
+            # 归属进程(2026-12-20): 桥重启后据此判断活跃任务是否已成孤儿
+            "owner_pid": os.getpid(),
             "agent_runs": [{"agent": agent, "model": model,
                             "started_ts": now, "outcome": ""}],
             "events": [{"ts": now, "kind": "accepted", "label": "已受理",
                         "detail": agent or ""}],
         }
+        # 组织层 v1(2026-12-20): 任务 → 工作单元的轻量链接也要跨 create_task 保留,
+        # 否则 dispatch 先写的 unit 元数据会被这里的重置抹掉。
+        for _keep in ("budget", "schedule", "source", "unit"):
+            if _old.get(_keep) is not None:
+                _rec[_keep] = _old[_keep]
+        data["tasks"][task_id] = _rec
         _save(data)
     return get_task(task_id)
 
 
 def set_status(task_id: str, status: str,
-               last_reply: str | None = None) -> dict | None:
+               last_reply: str | None = None,
+               event_label: str | None = None) -> dict | None:
     data = _load()
     with _lock:
         t = data["tasks"].get(task_id)
         if not t:
             return None
+        # 归档只读(2026-12-22): 已归档任务不允许被续发/接力/对比等重新置为活跃态
+        if t.get("lifecycle") == LIFECYCLE_CLOSED and status in OPEN_STATES:
+            return t
         t["status"] = status
         t["phase"] = status
+        if status in (RUNNING, DISPATCHING):
+            # 续发/接力可能在本进程里重新激活旧任务: 归属进程跟着更新
+            t["owner_pid"] = os.getpid()
         if last_reply is not None:
-            t["last_reply"] = (last_reply or "")[:2000]
-        _event_append(t, "status", _STATUS_LABEL.get(status, status),
+            t["last_reply"] = (last_reply or "")[:REPLY_KEEP]
+            _apply_reply_artifact(t, t.get("task_id") or task_id,
+                                  int(t.get("turns") or 1), last_reply or "")
+        _event_append(t, "status", event_label or _STATUS_LABEL.get(status, status),
                       (last_reply or "")[:300])
         _save(data)
     return t
 
 
+def record_first_turn(task_id: str, prompt: str, reply: str,
+                      seconds: float = 0.0) -> dict | None:
+    """记录首轮对话到 turns_detail（首轮建任务时 turns 已为 1，不能再 +1）。"""
+    data = _load()
+    with _lock:
+        t = data["tasks"].get(task_id)
+        if not t:
+            return None
+        detail = t.setdefault("turns_detail", [])
+        if any(isinstance(x, dict) and int(x.get("turn") or 0) == 1
+               for x in detail):
+            return t
+        detail.insert(0, {
+            "turn": 1,
+            "prompt": (prompt or "")[:500],
+            "reply": (reply or "")[:500],
+            "seconds": round(float(seconds or 0), 1),
+            "ts": _now(),
+        })
+        del detail[:-20]
+        _apply_reply_artifact(t, t.get("task_id") or task_id, 1, reply or "")
+        _save(data)
+    return t
+
+
 def append_turn(task_id: str, reply: str, seconds: float,
-                new_status: str = AWAITING_INPUT) -> dict | None:
+                new_status: str = AWAITING_INPUT,
+                prompt: str = "", agent: str | None = None,
+                kind: str = "", compare_group: str = "") -> dict | None:
     data = _load()
     with _lock:
         t = data["tasks"].get(task_id)
         if not t:
             return None
         t["turns"] = int(t.get("turns") or 1) + 1
-        t["status"] = new_status
-        t["phase"] = new_status
-        t["last_reply"] = (reply or "")[:2000]
+        # 用户已停止/暂停时不覆盖其控制态（对比/续发等后台回合收尾不能把
+        # cancelled/paused 改回 running/done）。
+        if t.get("status") not in ("cancelled", "paused"):
+            t["status"] = new_status
+            t["phase"] = new_status
+        t["last_reply"] = (reply or "")[:REPLY_KEEP]
+        _apply_reply_artifact(t, t.get("task_id") or task_id, t["turns"], reply or "")
         detail = t.setdefault("turns_detail", [])
-        detail.append({"turn": t["turns"], "reply": (reply or "")[:500],
-                       "seconds": round(float(seconds or 0), 1),
-                       "ts": _now()})
+        entry = {"turn": t["turns"], "reply": (reply or "")[:500],
+                 "seconds": round(float(seconds or 0), 1),
+                 "ts": _now()}
+        if prompt:
+            entry["prompt"] = (prompt or "")[:500]
+        if agent:
+            entry["agent"] = agent
+        if kind:
+            entry["kind"] = kind
+        if compare_group:
+            entry["compare_group"] = compare_group
+        detail.append(entry)
         del detail[:-20]
         _event_append(t, "turn", "第 %d 轮完成" % t["turns"],
                       "耗时 %.1fs" % seconds if seconds else "")
@@ -199,6 +373,110 @@ def append_turn(task_id: str, reply: str, seconds: float,
 
 def get_task(task_id: str) -> dict | None:
     return _load().get("tasks", {}).get(task_id)
+
+
+def tasks_snapshot() -> list:
+    """Return a detached copy of all tasks for read-only workers/tests."""
+    return json.loads(json.dumps(list(_load().get("tasks", {}).values()),
+                                  ensure_ascii=False))
+
+
+def load_snapshot() -> dict:
+    """线程安全读取完整状态(tasks + chains)，避免外部二次获取非重入 _lock。"""
+    data = _load()
+    return {
+        "tasks": dict(data.get("tasks") or {}),
+        "chains": dict(data.get("chains") or {}),
+    }
+
+
+def update_task(task_id: str, **fields) -> dict | None:
+    """Atomically update explicit task fields (used by fork/schedule)."""
+    data = _load()
+    with _lock:
+        t = data["tasks"].get(task_id)
+        if not t:
+            return None
+        t.update(fields)
+        t["updated_ts"] = _now()
+        _save(data)
+    return t
+
+
+def set_budget(task_id: str, max_turns=None, max_credits=None) -> dict | None:
+    """设置任务级预算: 轮次上限 / 积分上限(None 表示不限)。"""
+    mt = None
+    if max_turns not in (None, ""):
+        if isinstance(max_turns, bool):
+            raise ValueError("最大轮次必须是正整数")
+        try:
+            if isinstance(max_turns, float) and not max_turns.is_integer():
+                raise ValueError("最大轮次必须是正整数")
+            mt = int(max_turns)
+        except (TypeError, ValueError):
+            raise ValueError("最大轮次必须是正整数")
+        if mt < 1:
+            raise ValueError("最大轮次必须 >= 1")
+    mc = None
+    if max_credits not in (None, ""):
+        if isinstance(max_credits, bool):
+            raise ValueError("积分上限必须是大于等于 0 的有限数字")
+        try:
+            mc = float(max_credits)
+        except (TypeError, ValueError):
+            raise ValueError("积分上限必须是大于等于 0 的有限数字")
+        if not math.isfinite(mc) or mc < 0:
+            raise ValueError("积分上限必须是大于等于 0 的有限数字")
+    data = _load()
+    with _lock:
+        t = data["tasks"].get(task_id)
+        if not t:
+            return None
+        t["budget"] = {"max_turns": mt, "max_credits": mc}
+        t.pop("budget_blocked", None)
+        _event_append(t, "budget", "已更新任务预算",
+                      ("轮次 %s · 积分 %s" % (mt if mt is not None else "不限",
+                                              mc if mc is not None else "不限"))[:120])
+        _save(data)
+    return t
+
+
+def budget_exceeded(task_id: str) -> str:
+    """返回超限原因(空串=未超限)。在继续/接力/定时续跑前调用。"""
+    t = get_task(task_id)
+    if not t:
+        return ""
+    b = t.get("budget") or {}
+    mt = b.get("max_turns")
+    turns = int(t.get("turns") or 1)
+    if mt and turns >= int(mt):
+        return "轮次已达上限(%d/%d)" % (turns, int(mt))
+    mc = b.get("max_credits")
+    if mc is not None:
+        try:
+            import agent_observability as obs
+            used = float(obs.task_credits_used(task_id) or 0.0)
+        except Exception:
+            used = 0.0
+        if used >= float(mc):
+            return "积分已达上限(%.2f/%.2f)" % (used, float(mc))
+    return ""
+
+
+def pause_for_budget(task_id: str, reason: str) -> dict | None:
+    """预算超限: 暂停任务 + 记录原因 + 通知标记(通知由调用方/托盘读取)。"""
+    t = set_status(task_id, "paused")
+    if not t:
+        return None
+    data = _load()
+    with _lock:
+        cur = data["tasks"].get(task_id)
+        if not cur:
+            return None
+        cur["budget_blocked"] = reason[:200]
+        _event_append(cur, "budget", "达到任务预算上限，已暂停", reason)
+        _save(data)
+    return cur
 
 
 def set_meta(task_id: str, key: str, value) -> dict | None:
@@ -236,6 +514,12 @@ def set_lifecycle(task_id: str, lifecycle: str) -> dict | None:
         if not t:
             return None
         t["lifecycle"] = lc
+        if lc == LIFECYCLE_CLOSED:
+            # 归档时一并清理残留排队跟进并停用定时计划，避免僵尸队列/后续误触发
+            if t.get("follow_ups_queued"):
+                t["follow_ups_queued"] = []
+            if isinstance(t.get("schedule"), dict) and t["schedule"].get("enabled"):
+                t["schedule"] = dict(t["schedule"], enabled=False)
         _event_append(t, "lifecycle",
                       "任务归档" if lc == LIFECYCLE_CLOSED else "任务恢复可继续")
         _save(data)
@@ -245,6 +529,24 @@ def set_lifecycle(task_id: str, lifecycle: str) -> dict | None:
 def close_task(task_id: str) -> dict | None:
     """归档: 之后不再出现在"可继续"列表, 但历史与回复保留。"""
     return set_lifecycle(task_id, LIFECYCLE_CLOSED)
+
+
+def set_schedule(task_id: str, schedule: dict | None) -> dict | None:
+    """设置任务的定时续跑计划; schedule=None 清除。"""
+    data = _load()
+    with _lock:
+        t = data["tasks"].get(task_id)
+        if not t:
+            return None
+        if schedule is None:
+            t.pop("schedule", None)
+        else:
+            t["schedule"] = schedule
+        _event_append(t, "schedule",
+                      "已更新定时续跑" if schedule else "已清除定时续跑",
+                      (str(schedule) if schedule else "")[:160])
+        _save(data)
+    return t
 
 
 def append_agent_run(task_id: str, agent: str, *, model: str | None = None,
@@ -301,6 +603,29 @@ def latest_task_for_agent(agent: str) -> dict | None:
     return best
 
 
+# "进行中"的任务态: 正在排队/派发/执行/等待首轮开始
+_ACTIVE_STATUSES = ("pending", "queued", DISPATCHING, RUNNING)
+
+
+def has_other_active_task(agent: str, exclude_task_id: str = "") -> bool:
+    """该执行体除 exclude_task_id 之外, 是否还有任务处在进行中?
+
+    给跟进 worker / follow_up 的跨进程守卫用(2026-12-20 实机教训): 进程内的
+    _busy 旗标看不见另一个进程(relay 守护 / 控制台桥)里正在跑的任务, 任务状态
+    才是两边共享的事实。此前 worker 用 latest_task_for_agent(按 updated_ts)
+    判断"最新任务在跑", 而入队操作本身会刷新本任务的 updated_ts —— 守卫被绕过。
+    """
+    if not agent:
+        return False
+    for t in _load().get("tasks", {}).values():
+        if t.get("task_id") == exclude_task_id:
+            continue
+        a = t.get("active_agent") or t.get("agent") or ""
+        if a == agent and t.get("status") in _ACTIVE_STATUSES:
+            return True
+    return False
+
+
 def open_task_for_agent(agent: str) -> dict | None:
     """该执行体最近的**未完结**任务(可被延续/跟进的对象)。"""
     best = None
@@ -313,23 +638,103 @@ def open_task_for_agent(agent: str) -> dict | None:
 
 # ---------------- 意图分类(系统性判定,替代拍脑袋) ----------------
 
-def classify_request(text: str, agent: str) -> dict:
-    """新请求系统性判定:延续已有任务 or 全新任务。
+def _task_recency(t: dict) -> float:
+    try:
+        return float(t.get("updated_ts") or t.get("created_ts") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    判据(全部显式,可解释):
-      ① 文本以延续标记开头(继续/接着/再把/追加/然后…);
-      ② 该执行体存在 30 分钟内的未完结任务;
-      两者同时成立 → follow_up(同会话续发);
-      否则 → new(走新任务隔离,不串上下文)。
+
+def resolve_continuation(text: str, agent: str | None = None,
+                         now: float | None = None) -> dict | None:
+    """文本继承判定(2026-12-18): 把“继续上一个任务/接着刚才的”绑定到已有任务。
+
+    与旧 classify_request 不同:
+      · 未完结任务(queued/dispatching/running/awaiting_input)优先，窗口放宽到 24h，
+        避免长任务跑过 30 分钟后再跟进被误开新任务；
+      · 明确回指(“上一个任务/刚才那个/原任务”)可继续 24h 内刚 done/failed/cancelled
+        的任务，仍保持“同一任务追加回合”，不新建；
+      · 泛开头“继续/接着”无语义回指时，仅匹配 30 分钟内的任务，避免误吞新主题；
+      · agent 仅在调用方显式点名时传入，作为过滤条件；未点名时跨执行体找最近任务。
+    返回 None 表示全新任务; 否则 {task_id, task, status, agent, reason}。
     """
-    t = text or ""
-    open_t = open_task_for_agent(agent)
-    recent = bool(open_t and (_now() - open_t.get("updated_ts", 0)) < 1800)
-    is_continuation = bool(re.match(_CONTINUATION_PAT, t)) and recent and open_t
+    t = (text or "").strip()
+    if not t:
+        return None
+    # 2026-12-19 修正: 明确声明“新任务/换一个任务/重新开始”必须无条件断开，
+    # 不能被否定式回指（“新任务，请忽略之前所有数字”）绕过而劫持旧任务。
+    if _NEW_TASK_BREAK_RE.search(t):
+        return None
+    t_scan = _NEGATED_REF_RE.sub("", t)
+    lead = bool(_CONTINUATION_LEAD_RE.search(t_scan))
+    has_ref = bool(_CONTINUATION_REF_RE.search(t_scan))
+    has_verb = bool(_CONTINUATION_VERB_RE.search(t_scan))
+    strong_backref = bool(_CONTINUATION_BACKREF_RE.search(t_scan))
+    explicit_ref = has_ref and (has_verb or strong_backref)
+    if not (lead or explicit_ref):
+        return None
+    cur = float(now if now is not None else _now())
+    items = []
+    for tid, task in _load().get("tasks", {}).items():
+        if not isinstance(task, dict):
+            continue
+        if task.get("lifecycle") == LIFECYCLE_CLOSED:
+            continue
+        status = task.get("status")
+        if status not in (QUEUED, DISPATCHING, RUNNING, AWAITING_INPUT,
+                          DONE, FAILED, CANCELLED, "paused"):
+            continue
+        owner = task.get("active_agent") or task.get("agent") or ""
+        if agent and owner != agent:
+            continue
+        ts = _task_recency(task)
+        if ts <= 0:
+            continue
+        items.append((ts, task, owner))
+    if not items:
+        return None
+    items.sort(key=lambda x: x[0], reverse=True)
+    open_cut = cur - CONTINUATION_OPEN_S
+    open_tasks = [x for x in items
+                  if x[1].get("status") in OPEN_STATES and x[0] >= open_cut]
+    picked, reason = None, ""
+    if open_tasks:
+        picked, reason = open_tasks[0], "open_task"
+    elif explicit_ref:
+        recent = [x for x in items if x[0] >= cur - CONTINUATION_EXPLICIT_S]
+        if recent:
+            picked, reason = recent[0], "explicit_reference"
+    elif lead:
+        recent = [x for x in items if x[0] >= cur - CONTINUATION_RECENT_S]
+        if recent:
+            picked, reason = recent[0], "recent_task"
+    if not picked:
+        return None
+    ts, task, owner = picked
     return {
-        "intent": "follow_up" if is_continuation else "new",
-        "target_task_id": open_t.get("task_id") if open_t else None,
-        "open_task_status": open_t.get("status") if open_t else None,
+        "task_id": task.get("task_id"),
+        "task": task,
+        "status": task.get("status"),
+        "agent": owner,
+        "reason": reason,
+        "age_s": round(max(0.0, cur - ts), 1),
+    }
+
+
+def classify_request(text: str, agent: str) -> dict:
+    """新请求系统性判定:延续已有任务 or 全新任务（统一委托 resolve_continuation）。"""
+    cont = resolve_continuation(text, agent=agent)
+    if cont:
+        return {
+            "intent": "follow_up",
+            "target_task_id": cont.get("task_id"),
+            "open_task_status": cont.get("status"),
+            "reason": cont.get("reason"),
+        }
+    return {
+        "intent": "new",
+        "target_task_id": None,
+        "open_task_status": None,
     }
 
 
@@ -388,12 +793,20 @@ def tasks_with_pending_follow_ups() -> list:
 
 
 def requeue_front(task_id: str, text: str) -> int:
-    """瞬态失败回队首(worker 重试用);返回队列长度,任务不存在返回 -1。"""
+    """瞬态失败回队首(worker 重试用);返回队列长度,任务不存在返回 -1。
+
+    2026-12-20 实机: 任务被停止/归档后, worker 手里的旧跟进失败仍会 requeue,
+    导致已取消任务反复重试并点击/切换旧会话, 干扰后续任务(会话抖动→连续超时)。
+    已归档/已取消/已暂停的任务拒绝回队。
+    """
     data = _load()
     with _lock:
         t = data["tasks"].get(task_id)
         if not t:
             return -1
+        if t.get("lifecycle") == LIFECYCLE_CLOSED or \
+                t.get("status") in (CANCELLED, "paused"):
+            return 0
         t.setdefault("follow_ups_queued", []).insert(
             0, {"text": text[:1000], "queued_ts": _now()})
         t["updated_ts"] = _now()
@@ -424,6 +837,10 @@ def create_chain(chain_id: str, title: str, first_task: str, agent: str) -> dict
         t = data["tasks"].get(first_task)
         if t:
             t["chain_id"] = chain_id
+            # 组织层 v1: 链头任务属于某个 Program 时, 把 program_id 挂到链上
+            _unit = t.get("unit")
+            if isinstance(_unit, dict) and _unit.get("program_id"):
+                ch["program_id"] = str(_unit["program_id"])[:64]
         _save(data)
     return ch
 
@@ -536,6 +953,84 @@ def expire_stale_active(hours: float = 12.0) -> int:
             t["updated_ts"] = _now()
             t["last_reply"] = ("[过期治理] 活跃态超过 %g 小时无更新"
                                "(服务重启后残留), 自动关闭" % hours)
+            n += 1
+        if n:
+            _save(data)
+    return n
+
+
+def pid_alive(pid: int) -> bool:
+    """进程是否还存在(Windows 用 OpenProcess 查询; 不用 os.kill, 它在 Windows 上会终止进程)。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                # 5 = 拒绝访问(进程存在但无权限); 87 = 参数无效(进程不存在)
+                return k32.GetLastError() == 5
+            k32.CloseHandle(h)
+            return True
+        except Exception:
+            return True         # 无法确认时保守地当作存活
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return True
+
+
+def orphan_active() -> list:
+    """归属进程已不存在的活跃任务(running/dispatching/queued/pending)。
+
+    2026-12-20: 桥重启时只清理“超过 15 分钟”的活跃任务, 重启前刚开跑的任务会永远
+    停在 running(没有任何周期清扫会再碰它)。任务记录带 owner_pid 后可以精确判断:
+    执行线程随进程而死, 归属进程不在了就一定是孤儿, 与时间无关, 也不会误伤
+    其它存活进程(如 relay)正在执行的任务。
+    """
+    out = []
+    me = os.getpid()
+    for tid, t in _load().get("tasks", {}).items():
+        if not isinstance(t, dict):
+            continue
+        if t.get("status") not in (RUNNING, DISPATCHING, QUEUED, "pending"):
+            continue
+        opid = t.get("owner_pid")
+        if isinstance(opid, int) and not isinstance(opid, bool) \
+                and opid > 0 and opid != me and not pid_alive(opid):
+            out.append(tid)
+    return out
+
+
+def cancel_tasks(task_ids, label: str, note: str = "") -> int:
+    """把指定任务置为 cancelled(保留原回复, 只追加事件)。返回实际关闭数。"""
+    want = {str(x) for x in (task_ids or [])}
+    if not want:
+        return 0
+    data = _load()
+    n = 0
+    with _lock:
+        for tid in want:
+            t = data.get("tasks", {}).get(tid)
+            if not isinstance(t, dict):
+                continue
+            if t.get("status") not in (RUNNING, DISPATCHING, QUEUED, "pending"):
+                continue
+            t["status"] = CANCELLED
+            t["phase"] = CANCELLED
+            t["updated_ts"] = _now()
+            _event_append(t, "expired", str(label)[:120], str(note)[:300])
             n += 1
         if n:
             _save(data)

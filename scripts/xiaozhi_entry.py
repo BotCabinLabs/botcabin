@@ -166,13 +166,15 @@ def stop_running_relay() -> int:
              "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' or Name='python.exe'\" | "
              "Where-Object { $_.CommandLine -like '*relay.py*' } | "
              "ForEach-Object { \"$($_.ProcessId)\" }"],
-            capture_output=True, text=True, timeout=30).stdout or ""
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
         for line in out_txt.splitlines():
             pid = line.strip()
             if not pid.isdigit():
                 continue
             k = subprocess.run(["taskkill", "/F", "/PID", pid],
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if k.returncode == 0:
                 killed += 1
     except Exception:

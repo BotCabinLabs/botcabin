@@ -39,7 +39,7 @@ export function closeDialog(result = false) {
   if (d && typeof d._resolve === 'function') d._resolve(result)
 }
 
-// 确认类弹窗(有外部副作用的技能等): resolve(true)=确认, false=取消/关闭/ESC
+// 确认类弹窗(有外部副作用的技能等): resolve(true)=确认, false=取消/关闭/Esc
 export function confirmAction(opts = {}) {
   return new Promise((resolve) => {
     feedback.dialog = {

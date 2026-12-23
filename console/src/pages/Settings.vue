@@ -4,6 +4,31 @@
                 title="设置"
                 subtitle="默认直接用控制台 / MCP 入口；需要语音时再接入小智设备（可选）。" />
 
+    <!-- ===== 启动选项(可选, 默认关闭): 开机自启/后台守护都由用户开关 ===== -->
+    <section class="panel boot-panel">
+      <div class="panel-head">
+        <div class="ph-l">
+          <span class="panel-title">启动选项</span>
+          <span class="count">{{ autoOn ? '已开启' : '已关闭' }}</span>
+        </div>
+        <span class="panel-link" style="cursor: default">可选 · 随时可关</span>
+      </div>
+      <div class="panel-body boot-row">
+        <div class="boot-text">
+          <b>开机自动启动 BotCabin</b>
+          <p>
+            开启后随 Windows 启动后台控制台与签到调度；已接入小智语音时同时启动语音服务。
+            关闭后重启电脑不会自动运行，需要时手动打开即可。不会替其它执行体设置开机自启。
+          </p>
+        </div>
+        <button type="button" class="set-switch" role="switch"
+                :aria-checked="autoOn" :aria-label="'开机自动启动 BotCabin'"
+                :disabled="!!ops.auto" @click="doAuto(!autoOn)">
+          <span class="set-knob" aria-hidden="true"></span>
+        </button>
+      </div>
+    </section>
+
     <!-- ===== 接入向导 ===== -->
     <section class="panel wizard">
       <div class="panel-head">
@@ -33,24 +58,17 @@
           <div class="step" :class="{ done: st.relay_connected }">
             <div class="step-no">{{ st.relay_connected ? '✓' : '1' }}</div>
             <div class="step-body">
-              <div class="step-title">启动语音守护
+              <div class="step-title">启动语音服务
                 <span class="step-state" :class="st.relay_connected ? 'ok' : 'todo'">
                   {{ st.relay_connected ? '已连接小智云端' : '未运行' }}</span>
               </div>
-              <div class="step-desc">守护是常驻后台，负责把小智设备的语音指令转发给执行体。</div>
+              <div class="step-desc">
+                语音服务在后台常驻，负责把小智设备的语音指令转发给执行体。
+                开机自启统一在页面顶部「启动选项」里单独开关。
+              </div>
               <div v-if="!st.relay_connected" class="step-actions">
                 <button class="btn-p" @click="doStart" :disabled="ops.start">
                   {{ ops.start ? '启动中…' : '▶ 启动语音入口' }}</button>
-                <label class="mini-check">
-                  <input type="checkbox" :checked="autoOn" @change="doAuto($event.target.checked)" />
-                  同时设为开机自启
-                </label>
-              </div>
-              <div v-else class="step-actions">
-                <label class="mini-check">
-                  <input type="checkbox" :checked="autoOn" @change="doAuto($event.target.checked)" />
-                  开机自启
-                </label>
               </div>
             </div>
           </div>
@@ -64,7 +82,7 @@
               </div>
               <div class="step-desc">
                 对小智音箱说「<b>配对</b>」→ 它会播报 6 位数字 → 填到下面。
-                令牌只存本机，不经过任何聊天窗口。
+                配对信息只保存在本机，不经过任何聊天窗口。
               </div>
               <div v-if="!paired" class="step-actions">
                 <input v-model="pairCode" class="pair-input" maxlength="6"
@@ -86,8 +104,8 @@
                 <span class="step-state ok">已就绪</span>
               </div>
               <div class="step-desc">
-                这个网页本身就是入口：在「首页」输入框选执行体发任务，进度与结果都在
-                <router-link to="/tasks">任务中心</router-link>。无需配对、无需启动守护。
+                这个控制台本身就是入口：在「首页」输入框选执行体发任务，进度与结果都在
+                <router-link to="/tasks">任务中心</router-link>。不需要配对，也不需要额外启动服务。
               </div>
               <div class="step-actions">
                 <button class="btn-p" @click="$router.push('/home')">去派发任务</button>
@@ -102,27 +120,25 @@
                 <span class="step-state todo">二选一或都接</span>
               </div>
               <div class="step-desc">
-                让任意 MCP 客户端（IDE / 其它 Agent）直接调动本机执行体：
+                让任意 MCP 客户端（IDE 或其它 Agent）直接使用本机执行体：
               </div>
               <div class="cmd-row">
                 <code class="cmd">{{ mcpCmd }}</code>
                 <button class="btn-p" @click="copyMcp">{{ mcpCopied ? '已复制' : '复制' }}</button>
               </div>
               <div class="step-desc cmd-hint">
-                作为 stdio MCP server 配进客户端即可，tools: agent_deliver /
-                agent_follow_up / agent_status / agent_stop / agent_list。
+                把上面的启动命令配置到 MCP 客户端即可，可派发任务、继续追问、查看状态和停止任务。
               </div>
-              <div class="step-desc ep-sep">
-                或者填一个 MCP 接入点（wss://… 或纯 token；有自己的后台/局域网
-                xiaozhi-esp32-server 时用 ws://IP:端口）：
+              <div id="ep-input-desc" class="step-desc ep-sep">
+                或者填写自建后台的接入地址（以 wss:// 开头，或直接填写访问密钥）：
               </div>
               <div class="step-actions">
-                <input v-model="epInput" class="ep-input"
-                       placeholder="wss://… 或 ws://192.168.x.x:8890 或纯 token" />
+                <input v-model="epInput" class="ep-input" aria-describedby="ep-input-desc ep-msg"
+                       placeholder="wss://… 或访问密钥" />
                 <button class="btn-p" @click="doSaveEp" :disabled="ops.ep || !epInput.trim()">
                   {{ ops.ep ? '测试中…' : '保存并测试' }}</button>
               </div>
-              <div v-if="epMsg" class="pair-msg" :class="epOk ? 'ok' : 'bad'">{{ epMsg }}</div>
+              <div v-if="epMsg" id="ep-msg" class="pair-msg" :class="epOk ? 'ok' : 'bad'" role="status">{{ epMsg }}</div>
             </div>
           </div>
         </template>
@@ -136,14 +152,14 @@
                 {{ agentReady ? `已装 ${agentReady} 个` : '待检测' }}</span>
             </div>
             <div class="step-desc">
-              桥直接驱动<b>你自己装的</b> AI 应用(WorkBuddy / Trae / 豆包 / QwenWork / CodeBuddy),
-              用你自己的登录账号,本桥不保存任何账号密码。
+              桥直接驱动<b>你自己装的</b> AI 应用(WorkBuddy / Trae / 豆包 / 豆包工作 / QwenWork / CodeBuddy /
+              DeepSeek Harness / OpenCode)，用你自己的登录账号，本桥不保存任何账号密码。
               <b>首次使用需在应用内登录一次</b>(桥不会代登录);登录后回到执行体页刷新。
               <router-link to="/agents">去执行体页查看 →</router-link>
             </div>
             <div v-if="discovered" class="step-desc">
-              本机另发现 <b>{{ discovered }}</b> 个已安装、可一键接入的 AI 应用 →
-              <router-link to="/plugins">去插件中心导入 →</router-link>
+              本机另发现 <b>{{ discovered }}</b> 个未识别的 AI 应用 →
+              <router-link to="/plugins">去高级接入导入 →</router-link>
             </div>
             <div class="step-actions" v-if="!agentReady">
               <button class="btn-p" @click="$router.push('/agents')">去执行体页检测</button>
@@ -172,19 +188,34 @@
       </div>
     </section>
 
+    <!-- ===== 首次使用与帮助(beta.2) ===== -->
+    <section class="panel first-help">
+      <div class="panel-body first-help-body">
+        <div>
+          <b>第一次使用 / 想重新看引导</b>
+          <p>重新检查本机环境与已安装的 AI 应用，或打开帮助与常见失败处理。</p>
+        </div>
+        <div class="first-help-ops">
+          <button class="btn-p" :disabled="ops.rerun" title="重新运行新手引导"
+                  @click="doRerun">
+            {{ ops.rerun ? '准备中…' : '重跑引导' }}</button>
+          <router-link to="/help" class="fh-link">帮助与反馈 →</router-link>
+        </div>
+      </div>
+    </section>
+
     <!-- ===== 高级状态 ===== -->
     <section class="panel adv">
       <div class="panel-head">
         <div class="ph-l">
-          <span class="panel-title">接入点详情</span>
+          <span class="panel-title">本机接入状态</span>
         </div>
-        <span class="panel-link" style="cursor: default">/api/status</span>
+        <span class="panel-link" style="cursor: default">只读状态</span>
       </div>
       <div class="panel-body">
-        <div class="kv"><span>接入端点</span><code>{{ st.endpoint || '未配置(控制台/MCP 入口不受影响)' }}</code></div>
-        <div class="kv"><span>商店服务</span><code>{{ st.store_server || '—' }}</code></div>
-        <div class="kv"><span>商店令牌</span><span>{{ st.has_store_token ? '已保存' : '未保存' }}</span></div>
-        <div class="kv"><span>开机自启</span><span>{{ autoOn ? '已开启' : '未开启' }}</span></div>
+        <div class="kv"><span>当前接入地址</span><code>{{ st.endpoint || '未配置（控制台 / MCP 入口不受影响）' }}</code></div>
+        <div class="kv"><span>账号服务</span><code>{{ st.store_server || '—' }}</code></div>
+        <div class="kv"><span>服务登录状态</span><span>{{ st.has_store_token ? '已保存' : '未保存' }}</span></div>
         <div class="adv-actions">
           <button class="btn-p" @click="doVerify" :disabled="ops.verify">
             {{ ops.verify ? '自检中…' : '安装自检' }}</button>
@@ -201,6 +232,47 @@
       </div>
     </section>
 
+    <!-- ===== 隐私与失败统计(beta.3 B3-02): 默认仅本地, 不上传任务内容 ===== -->
+    <section class="panel boot-panel">
+      <div class="panel-head">
+        <div class="ph-l">
+          <span class="panel-title">隐私与失败统计</span>
+          <span class="count">{{ ledger.total || 0 }} 条本地记录</span>
+        </div>
+        <span class="panel-link" style="cursor: default">默认关闭 · 不含任务正文</span>
+      </div>
+      <div class="panel-body boot-row">
+        <div class="boot-text">
+          <b>匿名失败统计（仅白名单错误码）</b>
+          <p>
+            本地失败账本只记录错误码、阶段、耗时区间等脱敏字段，不保存任务正文、回复、路径或令牌。
+            默认关闭，不发送任何数据；开启后会每 5 分钟批量发送白名单事件到官网端点（不含正文/路径/令牌/原始 IP），
+            关闭立即停止并清空待发送队列。
+          </p>
+          <p v-if="ledgerError" class="pair-msg bad">{{ ledgerError }}</p>
+        </div>
+        <button type="button" class="set-switch" role="switch"
+                :aria-checked="ledgerUpload" aria-label="匿名失败统计（当前仅本地）"
+                :disabled="!!ops.ledger" @click="doLedgerUpload(!ledgerUpload)">
+          <span class="set-knob" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="panel-body adv-actions">
+        <button type="button" class="btn-p"
+                :disabled="!!ops.ledger || !ledgerUpload || !(ledger.pending_upload)"
+                title="立即同步待上报的匿名失败统计"
+                @click="doFlushLedger">
+          {{ ops.ledger === 'flush' ? '同步中…' : '立即同步' }}
+        </button>
+        <button type="button" class="btn-p" :disabled="!!ops.ledger || !(ledger.total)"
+                title="清空保存在本机的失败记录"
+                @click="doClearLedger">清空记录</button>
+        <span class="panel-link" style="cursor: default">
+          待上报 {{ ledger.pending_upload || 0 }} 条 · 记录保存在本机 data/failure_ledger.jsonl
+        </span>
+      </div>
+    </section>
+
     <!-- ===== 软件更新(2026-12-14 Phase 2) ===== -->
     <UpdatePanel />
 
@@ -213,13 +285,16 @@
 // v3(2026-12-05): 双入口向导 —— 小智语音只是入口之一; 无设备用户走
 // 控制台/MCP/手动接入点, 不再被"需要设备"挡住。
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import UpdatePanel from '../components/UpdatePanel.vue'
 import RemoteAccessPanel from '../components/RemoteAccessPanel.vue'
 import { api } from '../api.js'
-import { toast, showError } from '../feedback.js'
+import { agentPhase } from '../utils/agentStatus.js'
+import { toast, showError, confirmAction } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 
+const router = useRouter()
 const st = ref({})
 // 2026-12-13 架构归位: 插排本身(控制台/MCP)才是默认心智, 小智是**可选入口**。
 // 以前默认 'xiaozhi' 且"已配对就自动落到小智", 让用户以为产品是小智配套工具。
@@ -239,6 +314,9 @@ const epOk = ref(false)
 const verifyMsg = ref('')
 const verifyOk = ref(false)
 const verifyChecks = ref([])
+const ledger = ref({})
+const ledgerUpload = ref(false)
+const ledgerError = ref('')
 const ops = ref({})
 let timer = null
 
@@ -269,12 +347,8 @@ async function load() {
   try {
     const d = await api.agentsOverview()
     const arr = Array.isArray(d.agents) ? d.agents : Object.values(d.agents || {})
-    // status 是对象: 只有 running/cdp/usable 为真才算"检测到可用执行体"
-    agentReady.value = arr.filter(a => {
-      const s = a && a.status
-      return !!s && typeof s === 'object'
-        && !!(s.running || s.cdp || s.usable)
-    }).length
+    // 与首页/执行体页同一口径: phase=ready (GUI 运行中或 CLI 已安装可用)
+    agentReady.value = arr.filter(a => agentPhase(a) === 'ready').length
   } catch { /* 忽略 */ }
   try {
     // 轻量: 会话台账有记录即说明发过任务(不必拉全量任务列表)
@@ -286,9 +360,10 @@ async function load() {
     const p = await api.plugins()
     discovered.value = (p.available || []).length
   } catch { /* 忽略 */ }
-  // 开机自启真实状态(安装器默认已开; 设置页如实显示)
+  // 开机自启真实状态(HKCU Run 键; 默认关闭, 由用户在「启动选项」开关)
   const a = st.value.autostart || {}
   autoOn.value = !!(a.console || a.relay)
+  loadLedger()
   // 首次加载: 只认用户自己存过的选择; 没存过一律落在「控制台 / MCP」。
   // 不因为"已配对小智"就默认到小智分支 —— 已配对的用户想用语音, 点一下切过去即可。
   if (!modeTouched.value) {
@@ -304,7 +379,7 @@ async function doStart() {
     const r = await api.startDaemon()
     if (r && r.ok === false) {
       showError({
-        ...serverError('启动失败', r.message || '守护没有启动', JSON.stringify(r, null, 2)),
+        ...serverError('启动失败', r.message || '语音服务没有启动', JSON.stringify(r, null, 2)),
         retry: () => doStart(),
       })
     } else {
@@ -321,9 +396,108 @@ async function doStart() {
   }
 }
 
+async function doRerun() {
+  if (ops.value.rerun) return
+  ops.value.rerun = true
+  try {
+    const r = await api.onboardingUpdate({ action: 'reset' })
+    if (r && r.ok === false) throw new Error(r.message || '无法重置引导')
+    router.push('/welcome')
+  } catch (e) {
+    showError({ ...explainError(e, '重新运行引导失败'), retry: doRerun })
+  } finally {
+    ops.value.rerun = false
+  }
+}
+
+async function loadLedger() {
+  try {
+    const r = await api.failureLedger()
+    const s = (r && r.summary) || {}
+    ledger.value = s
+    ledgerUpload.value = !!s.upload_enabled
+    ledgerError.value = ''
+  } catch (e) {
+    ledgerError.value = explainError(e, '失败统计读取失败').message
+  }
+}
+
+async function doLedgerUpload(enabled) {
+  if (ops.value.ledger) return
+  const previous = ledgerUpload.value
+  ledgerUpload.value = enabled
+  ops.value = { ...ops.value, ledger: true }
+  try {
+    const r = await api.failureLedgerPrefs(enabled)
+    if (r && r.ok === false) throw new Error(r.message || '偏好没有保存')
+    ledgerUpload.value = !!(r && r.anonymous_upload)
+    toast(enabled
+      ? '已开启匿名失败统计：仅发送白名单脱敏事件'
+      : '已关闭匿名失败统计，待发送队列已清空', 'success')
+    await loadLedger()
+  } catch (e) {
+    ledgerUpload.value = previous
+    showError({
+      ...explainError(e, '保存失败统计偏好失败'),
+      retry: () => doLedgerUpload(enabled),
+    })
+  } finally {
+    ops.value = { ...ops.value, ledger: false }
+  }
+}
+
+async function doFlushLedger() {
+  if (ops.value.ledger) return
+  ops.value = { ...ops.value, ledger: 'flush' }
+  try {
+    const r = await api.failureLedgerFlush()
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('匿名失败统计同步失败',
+                       (r.result && r.result.error) || r.message || '同步没有成功',
+                       JSON.stringify(r, null, 2)),
+        retry: () => doFlushLedger(),
+      })
+    } else {
+      const sent = (r && r.result && r.result.sent) || 0
+      toast(`已发送 ${sent} 条匿名失败事件`, 'success')
+    }
+    await loadLedger()
+  } catch (e) {
+    showError({ ...explainError(e, '匿名失败统计同步失败'),
+                retry: () => doFlushLedger() })
+  } finally {
+    ops.value = { ...ops.value, ledger: false }
+  }
+}
+
+async function doClearLedger() {
+  if (ops.value.ledger) return
+  const yes = await confirmAction({
+    title: '清空本地失败记录',
+    message: '删除本机保存的失败统计记录（只影响 BotCabin，不影响任何 AI 应用的数据）。',
+    confirmLabel: '清空',
+  })
+  if (!yes) return
+  ops.value = { ...ops.value, ledger: true }
+  try {
+    const r = await api.failureLedgerClear()
+    if (r && r.ok === false) throw new Error(r.message || '清空没有生效')
+    toast('本地失败记录已清空', 'success')
+    await loadLedger()
+  } catch (e) {
+    showError({ ...explainError(e, '清空失败记录失败'),
+                retry: () => doClearLedger() })
+  } finally {
+    ops.value = { ...ops.value, ledger: false }
+  }
+}
+
 async function doAuto(enabled) {
+  if (ops.value.auto) return
   const previous = autoOn.value
   autoOn.value = enabled
+  ops.value = { ...ops.value, auto: true }
   try {
     const r = await api.autostart(enabled)
     if (r && r.ok === false) {
@@ -333,7 +507,8 @@ async function doAuto(enabled) {
         retry: () => doAuto(enabled),
       })
     } else {
-      toast(r.message || (enabled ? '已设为开机自启' : '已关闭自启'), 'success')
+      if (r && typeof r.enabled === 'boolean') autoOn.value = r.enabled
+      toast(r?.message || (enabled ? '已设为开机自启' : '已关闭自启'), 'success')
     }
   } catch (e) {
     autoOn.value = previous
@@ -341,6 +516,10 @@ async function doAuto(enabled) {
       ...explainError(e, '自启设置失败'),
       retry: () => doAuto(enabled),
     })
+  } finally {
+    const next = { ...ops.value }
+    delete next.auto
+    ops.value = next
   }
 }
 
@@ -351,7 +530,7 @@ async function doPair() {
     const r = await api.pair(pairCode.value)
     pairOk.value = !!r.ok
     pairMsg.value = r.ok
-      ? '✓ 配对成功!守护已按隧道模式连接小智语音入口,对设备说话试试。'
+      ? '✓ 配对成功！语音服务已连接，对小智设备说话试试。'
       : '✗ ' + (r.message || '核销失败')
     if (r.ok) {
       pairCode.value = ''
@@ -424,9 +603,23 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 
 <style scoped>
 .wizard,
-.adv {
+.adv,
+.first-help {
   max-width: 780px;
 }
+.first-help { margin-bottom: 14px; }
+.first-help-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.first-help-body b { font-size: 12.5px; color: var(--fg); }
+.first-help-body p { margin: 4px 0 0; font-size: 11.5px; color: var(--fg-dim); }
+.first-help-ops { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.fh-link { color: var(--accent); font-size: 11.5px; text-decoration: none; }
+.fh-link:hover { text-decoration: underline; }
 .kv {
   display: flex;
   align-items: baseline;
@@ -688,4 +881,49 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   font-size: 10px;
   color: var(--fg-faint);
 }
+.boot-panel { max-width: 780px; }
+.boot-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.boot-text { flex: 1; min-width: 0; }
+.boot-text b { font-size: 12.5px; color: var(--fg); }
+.boot-text p {
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--fg-dim);
+}
+.set-switch {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 24px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  cursor: pointer;
+  padding: 0;
+  transition: var(--t);
+}
+.set-switch .set-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--fg-dim);
+  transition: transform .18s ease, background .18s ease;
+}
+.set-switch[aria-checked="true"] {
+  background: var(--accent-fill);
+  border-color: var(--accent-line);
+}
+.set-switch[aria-checked="true"] .set-knob {
+  transform: translateX(20px);
+  background: var(--accent);
+}
+.set-switch:disabled { opacity: .5; cursor: default; }
 </style>

@@ -2,10 +2,10 @@
   <section class="panel remote-panel">
     <div class="panel-head">
       <div class="ph-l">
-        <span class="panel-title">远程接入（令牌 / 限流 / 审计）</span>
+        <span class="panel-title">远程接入（访问密钥 / 频率限制 / 操作记录）</span>
         <span class="count">{{ principals.length }}</span>
       </div>
-      <span class="panel-link" style="cursor: default">/api/remote/status</span>
+      <span class="panel-link" style="cursor: default">只读状态</span>
     </div>
     <div class="panel-body">
 
@@ -15,19 +15,20 @@
       </div>
       <div class="kv"><span>最近心跳</span><span class="dim">{{ hbText }}</span></div>
       <div class="kv"><span>活动连接</span><span class="dim">{{ st.active_connections || 0 }}</span></div>
-      <div class="kv"><span>限流上限</span>
+      <div class="kv"><span>访问频率上限</span>
         <span class="dim">并发 ≤ {{ lim.max_connections }} · {{ lim.per_min }} 次/分钟 · {{ lim.per_hour }} 次/小时</span>
       </div>
 
       <table v-if="principals.length" class="plist">
         <thead>
-          <tr><th>主体</th><th>权限</th><th>创建时间</th><th></th></tr>
+          <tr><th>名称</th><th>权限</th><th>创建时间</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="p in principals" :key="p.name">
             <td class="mono">{{ p.name }}</td>
             <td>
-              <span v-for="s in (p.scopes || [])" :key="s" class="scope">{{ s }}</span>
+              <span v-for="s in (p.scopes || [])" :key="s" class="scope">
+                {{ s === 'submit' ? '派发任务' : s === 'read' ? '查看结果' : s }}</span>
             </td>
             <td class="dim">{{ fmtTs(p.created_ts) }}</td>
             <td class="ta-r">
@@ -39,19 +40,19 @@
         </tbody>
       </table>
       <p v-else class="dim note">
-        还没有登记任何令牌主体。非环回监听（relay --listen）必须先在这里生成令牌。
+        还没有登记任何访问密钥。如果允许其它设备访问，请先在这里生成一个访问密钥。
       </p>
 
       <div class="gen-box">
-        <div class="box-title">生成新令牌</div>
+        <div class="box-title">生成新访问密钥</div>
         <div class="gen-row">
           <input v-model="newName" class="gen-input" maxlength="32"
-                 placeholder="主体名，如 phone / ops" @keyup.enter="rotate" />
+                 placeholder="名称，如 phone / 手机" @keyup.enter="rotate" />
           <label class="mini-check">
-            <input type="checkbox" v-model="scSubmit" /> submit（派发任务）
+            <input type="checkbox" v-model="scSubmit" /> 允许派发任务
           </label>
           <label class="mini-check">
-            <input type="checkbox" v-model="scRead" /> read（读结果）
+            <input type="checkbox" v-model="scRead" /> 允许查看结果
           </label>
           <button class="btn-p" :disabled="rotating || !newName.trim() || (!scSubmit && !scRead)"
                   @click="rotate">
@@ -68,7 +69,7 @@
       </div>
 
       <div class="audit-box">
-        <div class="box-title">审计（最近 {{ auditTail.length }} 条）</div>
+        <div class="box-title">操作记录（最近 {{ auditTail.length }} 条）</div>
         <div v-if="auditTail.length" class="audit-list">
           <div v-for="(e, i) in auditTail" :key="i" class="audit-row">
             <span class="mono dim ts">{{ fmtTs(e.ts) }}</span>
@@ -77,7 +78,7 @@
             <span class="dim what">{{ e.tool || '' }}{{ e.task_id ? ' #' + e.task_id : '' }} {{ e.message || '' }}</span>
           </div>
         </div>
-        <p v-else class="dim note">暂无审计记录（监听模式产生连接/派发后写入 data/remote_audit.jsonl）。</p>
+        <p v-else class="dim note">暂无操作记录；远程连接或派发任务后会显示在这里。</p>
       </div>
 
     </div>
@@ -145,9 +146,9 @@ async function rotate() {
       plain.value = r.token   // 明文只在此处出现一次; 不落 localStorage
       copied.value = false
       msgOk.value = true
-      msg.value = `✓ 主体「${name}」已登记(只存 SHA-256)。改令牌文件/重启监听前, 新令牌对运行中的 listener 也即时生效。`
+      msg.value = `✓ 「${name}」已登记（只保存加密摘要，不保存原文）。新密钥对正在运行的远程接入立即生效。`
       newName.value = ''
-      toast('新令牌已生成, 请立即保存', 'success')
+      toast('新访问密钥已生成，请立即保存', 'success')
     } else {
       msgOk.value = false
       msg.value = '✗ ' + ((r && r.message) || '生成失败')
@@ -167,8 +168,8 @@ async function revoke(p) {
   try {
     // 控制台统一的确认弹窗(confirmAction): 原生 window.confirm 会把页面整个卡住
     const ok = await confirmAction({
-      title: '撤销令牌',
-      message: `撤销主体「${p.name}」？该令牌将立即失效（对运行中的 listener 也即时生效）。`,
+      title: '撤销访问密钥',
+      message: `撤销「${p.name}」的访问密钥？撤销后立即失效。`,
       confirmLabel: '撤销'
     })
     if (ok) {
@@ -191,10 +192,10 @@ async function copyPlain() {
   try {
     await navigator.clipboard.writeText(plain.value)
     copied.value = true
-    toast('已复制令牌', 'success')
+    toast('已复制访问密钥', 'success')
   } catch {
     copied.value = false
-    toast('复制失败，请手动选中令牌复制', 'warn', 5000)
+    toast('复制失败，请手动选中访问密钥复制', 'warn', 5000)
   }
 }
 

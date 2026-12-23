@@ -21,26 +21,27 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
 
 ## Download
 
-**BotCabin v1.0.0-beta.2** — Windows 10/11 · about 23 MB · public beta
+**BotCabin v1.0.0-beta.3** — Windows 10/11 · about 24 MB · public beta
 
-- [Download BotCabin-1.0.0-beta.2.exe](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.2/BotCabin-1.0.0-beta.2.exe)
-- [SHA256SUMS.txt](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.2/SHA256SUMS.txt)
-- [Release notes](https://github.com/haruki3rd/botcabin/releases/tag/v1.0.0-beta.2) · [Website](https://botcabin.si/)
+- [Download BotCabin-1.0.0-beta.3.exe](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
+- [SHA256SUMS.txt](https://github.com/haruki3rd/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
+- [Release notes](https://github.com/haruki3rd/botcabin/releases/tag/v1.0.0-beta.3) · [Website](https://botcabin.si/)
 
 The build is unsigned; verify the SHA-256 before running. The website provides the primary download and automatic updates; GitHub Releases keeps a mirror of the same file.
 
 ## What BotCabin is
 
-BotCabin is a **local-first AI plugboard for Windows**. It connects
-the AI apps already installed and signed in on your computer — WorkBuddy,
-Trae CN, CodeBuddy, QwenWork, Doubao and others — into one team that you can
+BotCabin is a **local-first, open-source AI agent control desk for Windows**.
+It connects the AI apps and CLI agents already installed and signed in on your
+device — WorkBuddy, CodeBuddy, Trae CN, QwenWork, Doubao, DoubaoWork,
+DeepSeek Harness, OpenCode and others — into one local team that you can
 direct from voice, a web console, MCP, or a schedule.
 
 It is not another chat app, not a hosted SaaS, and not a hardware product.
 Your task content, files and accounts stay on your machine: BotCabin does not
 log in for you or upload chat content to its servers.
 
-Windows 10/11 is available today; macOS and Linux are not available yet.
+Windows 10/11 is available today; macOS, Linux and mobile apps are on the roadmap.
 
 ## Why a plugboard
 
@@ -51,7 +52,7 @@ Windows 10/11 is available today; macOS and Linux are not available yet.
 - **One task chain.** Every entry passes the same safety gate, router, queue and
   local record. No entry talks to an executor around the gate.
 - **Local-first.** Task text, results, files and account sessions stay on your
-  computer. BotCabin only sends aggregate usage and error summaries.
+  device. BotCabin only sends aggregate usage and error summaries.
 
 ## Entry points
 
@@ -68,7 +69,7 @@ their own.
 
 ## Executors
 
-WorkBuddy, Trae CN, CodeBuddy, QwenWork, Doubao Desktop, DeepSeek Harness and OpenCode; plugins and OpenAI-compatible endpoints are extension options.
+WorkBuddy, CodeBuddy, Trae CN, QwenWork, Doubao, DoubaoWork (豆包工作), DeepSeek Harness and OpenCode; plugins and OpenAI-compatible endpoints are extension options.
 
 The exact list available on a machine is shown in the local console after
 installation. BotCabin does not bundle or redistribute third-party apps; you
@@ -121,7 +122,7 @@ source).
 ## Security and privacy
 
 - BotCabin runs locally by default; tasks, results, files and account sessions
-  stay on your computer.
+  stay on your device.
 - Dangerous operations are rejected or require confirmation before dispatch.
 - Pairing tokens, task queues and logs stay local.
 - Telemetry contains version, counts and aggregate usage — never task text.
@@ -136,7 +137,7 @@ source).
 - **Unsigned beta build:** Windows SmartScreen may warn; verify SHA-256 first.
 - **Store address is private to the deployer:** the public repo ships only
   `store.url.example`; self-hosted pairing needs your own store endpoint.
-- **Only Windows is available today.** macOS and Linux are not available yet.
+- **Windows 10/11 is available today.** macOS, Linux and mobile apps are on the roadmap.
 
 ## Repository layout
 

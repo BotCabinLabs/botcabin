@@ -5,7 +5,7 @@
     <div class="wg-head">
       <span class="wg-title">工作台</span>
       <button type="button" class="wg-edit" @click="editing = !editing">
-        {{ editing ? '完成' : '自定义' }}
+        {{ editing ? '完成编辑' : '自定义' }}
       </button>
     </div>
 
@@ -42,6 +42,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { agentPhase } from '../utils/agentStatus.js'
 
 const props = defineProps({
   agents: { type: Array, default: () => [] },
@@ -80,11 +81,11 @@ watch(state, (v) => {
 }, { deep: true })
 
 const checkinTotal = computed(() =>
-  props.agents.filter(a => a.checkin).length || 3)
+  props.agents.filter(a => a.checkin).length || 4)
 const checkinOk = computed(() =>
   props.agents.filter(a => a.checkin && a.checkin.ok).length)
-const enabled = computed(() =>
-  props.agents.filter(a => a.enabled !== false).length)
+const readyCount = computed(() =>
+  props.agents.filter(a => agentPhase(a) === 'ready').length)
 const failCount = computed(() =>
   (props.usage.agents || []).reduce((n, a) => n + (a.fail || 0), 0))
 
@@ -101,8 +102,8 @@ const defs = computed(() => {
     },
     agents: {
       id: 'agents', label: '执行体', to: '/agents',
-      value: `${enabled.value}/${props.agents.length || '—'}`,
-      sub: '已启用', tone: enabled.value ? 'ok' : ''
+      value: `${readyCount.value}/${props.agents.length || '—'}`,
+      sub: '可用', tone: readyCount.value ? 'ok' : ''
     },
     today: {
       id: 'today', label: '近 24h 任务', to: '/usage',

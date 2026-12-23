@@ -10,10 +10,23 @@
       </button>
       <router-link to="/home"
                    class="px-3 py-1.5 rounded-lg text-sm text-white/40 hover:text-white/70 transition-all">
-        ＋ 新建任务
+        ＋ 新建
       </router-link>
       <button @click="load()" class="ml-auto px-3 py-1.5 rounded-lg text-sm
               text-white/40 hover:text-white/70 transition-all">↻ 刷新</button>
+    </div>
+    <div class="tc-tools">
+      <div class="tc-search">
+        <input v-model="search" type="search"
+               placeholder="搜索任务：标题 / 编号 / 执行体 / 模型 / 回复…"
+               aria-label="搜索任务" @keydown.esc="search = ''" />
+        <button v-if="search" type="button" class="tc-search-x"
+                aria-label="清空搜索" @click="search = ''">×</button>
+      </div>
+      <span v-if="search.trim()" class="tc-search-meta">
+        当前页匹配 {{ filtered.length }} 条
+      </span>
+      <span class="tc-kb-hint">j / k 选择 · Enter 打开 · ? 快捷键</span>
     </div>
 
 
@@ -24,10 +37,11 @@
     </div>
     <div v-else-if="!filtered.length" class="empty-state glass">
       <span class="empty-mark" aria-hidden="true">✦</span>
-      <b>{{ emptyText[cur] }}</b>
-      <p>{{ emptyHint[cur] }}</p>
+      <b>{{ search.trim() ? `没有匹配「${search.trim()}」的任务` : emptyText[cur] }}</b>
+      <p>{{ search.trim() ? '换个关键词，或清空搜索查看当前分类下的全部任务。' : emptyHint[cur] }}</p>
       <div class="empty-actions">
-        <button class="empty-primary" @click="focusComposer">发一个任务</button>
+        <button v-if="search.trim()" class="empty-primary" @click="search = ''">清空搜索</button>
+        <button v-else class="empty-primary" @click="focusComposer">发一个任务</button>
         <button v-if="cur !== 'done' && counts.done" class="empty-ghost"
                 @click="cur = 'done'">查看历史 {{ counts.done }}</button>
         <button v-if="cur !== 'running' && counts.running" class="empty-ghost"
@@ -35,10 +49,12 @@
       </div>
     </div>
     <div v-else class="space-y-2">
-      <div v-for="t in filtered" :key="t.task_id + t.ts"
-           class="task-card glass" role="button" tabindex="0"
+      <div v-for="(t, i) in filtered" :key="t.task_id + t.ts"
+           class="task-card glass" :class="{ 'kb-on': i === kbIndex }"
+           :data-kb-idx="i"
+           role="button" tabindex="0"
            :aria-expanded="!!convOpen[t.task_id]"
-           @click="openConv(t)"
+           @click="onCardClick(t, i)"
            @keydown.enter.self.prevent="openConv(t)"
            @keydown.space.self.prevent="openConv(t)">
         <!-- 头行: 状态胶囊 + 自动标题 + agent/时间 -->
@@ -47,8 +63,8 @@
             <i v-if="['running','dispatching'].includes(t.status)" class="st-dot"></i>
             {{ statusLabel(t.status) }}</span>
           <span class="tc-title" :title="maskPaths(t.prompt)">{{ taskTitle(t) }}</span>
-          <!-- C2 内联审批: confirm/pending 卡上直接裁决 -->
-          <template v-if="['confirm','pending'].includes(t.status)">
+          <!-- C2 内联审批: 仅 confirm 卡需要裁决; pending 为待领取/排队 -->
+          <template v-if="t.status === 'confirm' && (t.lifecycle || 'open') !== 'closed'">
             <button @click.stop="doConfirm(t.task_id, true)" title="确认执行"
                     class="tc-act ok">✓ 执行</button>
             <button @click.stop="doConfirm(t.task_id, false)" title="拒绝关闭"
@@ -69,6 +85,16 @@
                   class="tc-elapsed" :title="'开单 ' + fmtClock(t.ts)">
               {{ liveElapsed(t.ts) }}</span>
             <span v-else>{{ fmtTs(t.ts) }}</span>
+            <span v-if="t.lifecycle === 'closed'" class="effort-chip">已归档</span>
+            <span v-if="t.version_untested" class="effort-chip"
+                  :title="t.version_untested.note || '执行体版本未验证'">版本待验证</span>
+            <span v-if="t.budget && (t.budget.max_turns || t.budget.max_credits != null)"
+                  class="effort-chip" :title="budgetTitle(t)">预算 {{ budgetLabel(t) }}</span>
+            <span v-if="t.schedule && t.schedule.enabled"
+                  class="effort-chip" :title="scheduleTitle(t)">定时 {{ scheduleLabel(t) }}</span>
+            <span v-if="t.forked_from" class="effort-chip"
+                  :title="'来源任务 ' + t.forked_from.task_id + ' 第 ' + t.forked_from.turn + ' 轮'">
+              分叉 · 第{{ t.forked_from.turn }}轮</span>
           </span>
         </div>
         <!-- 需处理提示(2026-12-14): 不只靠状态色, 卡上直接说清要用户做什么 -->
@@ -76,6 +102,19 @@
           <span class="tc-need-badge">{{ needLabel(t) }}</span>
           <span class="tc-need-text" :title="maskPaths(needReason(t))">{{ maskPaths(needReason(t)) }}</span>
           <span class="tc-need-guide">{{ needGuide(t) }}</span>
+          <div v-if="isUncertain(t)" class="tc-need-ops">
+            <button type="button" class="tc-btn ok" :disabled="!!uncertainBusy[t.task_id]"
+                    @click="doUncertain(t, 'accept')">✓ 按完成处理</button>
+            <button type="button" class="tc-btn" :disabled="!!uncertainBusy[t.task_id]"
+                    @click="doUncertain(t, 'recollect')">↻ 重新采集</button>
+            <button type="button" class="tc-btn" :disabled="!!uncertainBusy[t.task_id]"
+                    @click="doUncertain(t, 'retry')">↺ 重试</button>
+          </div>
+          <details v-if="isUncertain(t) && t.keep_partial" class="tc-partial"
+                   @click.stop>
+            <summary>已采集的部分正文（{{ t.keep_partial.length }} 字）</summary>
+            <pre>{{ maskPaths(t.keep_partial) }}</pre>
+          </details>
         </div>
         <!-- 等你选择: 选项直接列在卡上, 回复序号即可(2026-12-14) -->
         <div v-if="needsAction(t) && (t.fork_options || []).length"
@@ -90,6 +129,10 @@
           <span class="text-white/30">·</span>
           <span class="truncate" :title="maskPaths(t.error_hint || t.reply)">
             {{ maskPaths(t.error_hint) || maskPaths(t.reply).slice(0, 100) }}</span>
+        </div>
+        <div v-if="showErrorAction(t)" class="tc-need-ops" @click.stop>
+          <button type="button" class="tc-btn"
+                  @click="doErrorAction(t)">{{ t.error_action.label }}</button>
         </div>
         <div v-else-if="t.reply" class="tc-sub"
              @click.stop="expanded[t.task_id] = !expanded[t.task_id]">
@@ -115,10 +158,15 @@
           <button v-if="['failed','cancelled'].includes(t.status)"
                   @click.stop="doRedeliver(t)"
                   class="tc-btn">↻ 重派</button>
+          <button v-if="(t.lifecycle || 'open') !== 'closed' && !['queued','dispatching','running'].includes(t.status)"
+                  @click.stop="doArchive(t)"
+                  class="tc-btn" :disabled="archBusy[t.task_id]">
+            {{ archBusy[t.task_id] ? '归档中…' : '归档' }}</button>
         </div>
         <!-- 继续执行(2026-12-14): 未归档任务都可以继续; done/failed 也是同一任务追加回合 -->
         <div v-if="showContinue(t)" class="tc-follow" @click.stop>
           <input v-model="fuText[t.task_id]" type="text"
+                 :aria-label="'继续任务：' + taskTitle(t)"
                  :placeholder="followPlaceholder(t)"
                  class="tc-follow-input"
                  @keyup.enter="doFollowUp(t.task_id)" />
@@ -129,7 +177,7 @@
         </div>
         <!-- 换执行体接力: 会先把任务上下文发给目标执行体, 必须确认 -->
         <div v-if="canHandoff(t)" class="tc-handoff" @click.stop>
-          <span class="tc-handoff-label">换执行体接力</span>
+          <span class="tc-handoff-label">{{ handoffLabel(t) }}</span>
           <button v-for="a in handoffCandidates(t)" :key="a.name" type="button"
                   class="tc-btn" :disabled="hoBusy[t.task_id]"
                   @click="doHandoff(t, a.name)">
@@ -151,6 +199,40 @@
                   class="phase-chip">{{ phaseLabel(t) }}</span>
             <button type="button" class="ws-close" aria-label="关闭任务详情"
                     @click="convOpen[t.task_id] = false">✕</button>
+            <router-link :to="`/tasks/${t.task_id}`" class="tc-btn tf-link"
+                         title="打开任务跟进页（含任务侧栏切换）"
+                         @click.stop>任务跟进 →</router-link>
+            <button v-if="t.reply" type="button" class="tc-btn"
+                    title="复制本任务最新回复"
+                    @click.stop="doCopyReply(t)">
+              {{ copiedId === t.task_id ? '已复制' : '复制回复' }}</button>
+            <button v-if="(t.lifecycle || 'open') !== 'closed' && (t.turns || 1) >= 1"
+                    type="button" class="tc-btn" :disabled="forkBusy[t.task_id]"
+                    title="从当前轮复制出新的任务分支，原任务不受影响"
+                    @click.stop="doFork(t, t.turns || 1)">
+              {{ forkBusy[t.task_id] ? '分叉中…' : '从当前轮分叉' }}</button>
+          </div>
+          <!-- 对话记录(beta.2 Round1): 完整轮次气泡流, 替代只看最后一答的行内摘要 -->
+          <div v-if="conversationOf(t).length" class="ws-conv">
+            <div class="wc-head">
+              对话记录 <span>{{ conversationOf(t).length }} 轮</span>
+            </div>
+            <div v-for="row in conversationOf(t)" :key="'conv-' + row.turn"
+                 class="wc-turn">
+              <div v-if="row.prompt" class="wc-bubble user">
+                <div class="wc-role">你 · 第 {{ row.turn }} 轮</div>
+                <div class="wc-text">{{ maskPaths(row.prompt) }}</div>
+              </div>
+              <div v-if="row.reply" class="wc-bubble ai">
+                <div class="wc-role">
+                  <span v-if="row.kind === 'compare'" class="effort-chip">对比轮</span>
+                  {{ agentLabel(row.agent || t.active_agent || t.agent) }}<span
+                    v-if="row.model"> · {{ row.model }}</span> · 第 {{ row.turn }} 轮
+                </div>
+                <div class="wc-text conv-md"
+                     v-html="renderMd(maskPaths(row.reply))"></div>
+              </div>
+            </div>
           </div>
           <!-- 过程时间线(2026-12-14): 由后端事件驱动, 不再用"轮次>0"猜进度 -->
           <div class="ws-timeline">
@@ -204,9 +286,52 @@
               </div>
             </div>
             <div v-if="(t.turns_detail || []).length" class="wm-extra">
-              <div v-for="td in t.turns_detail.slice(-3)" :key="td.turn" class="wm-line">
-                第 {{ td.turn }} 轮 · {{ td.seconds }}s · {{ maskPaths(td.reply).slice(0, 90) }}
+              <div v-for="td in t.turns_detail.slice(-5)" :key="td.turn" class="wm-line">
+                第 {{ td.turn }} 轮 · {{ td.seconds }}s · {{ maskPaths(td.reply).slice(0, 70) }}
+                <button type="button" class="tc-btn plan-mini"
+                        :disabled="forkBusy[t.task_id]"
+                        title="从这一轮分叉出新任务"
+                        @click.stop="doFork(t, td.turn)">从此轮分叉</button>
               </div>
+            </div>
+          </div>
+          <!-- 持续执行(2026-12-15): 任务级预算 + 定时续跑 -->
+          <div class="ws-plan">
+            <div class="wm-head">持续执行 <span>预算 · 定时续跑</span></div>
+            <div class="plan-row">
+              <label>最大轮次
+                <input type="number" min="1" v-model="budgetForms[t.task_id].max_turns"
+                       placeholder="不限" class="plan-input" />
+              </label>
+              <label>积分上限
+                <input type="number" min="0" step="0.1" v-model="budgetForms[t.task_id].max_credits"
+                       placeholder="不限" class="plan-input" />
+              </label>
+              <button type="button" class="tc-btn" :disabled="planBusy[t.task_id]"
+                      @click.stop="saveBudget(t)">保存预算</button>
+              <span class="plan-meta">已用 {{ Number(t.credits_used || 0).toFixed(2) }} 积分 · {{ t.turns || 1 }} 轮</span>
+              <span v-if="t.budget_blocked" class="plan-warn">{{ t.budget_blocked }}</span>
+            </div>
+            <div class="plan-row">
+              <label>每隔(分钟)
+                <input type="number" min="1" v-model="scheduleForms[t.task_id].interval_min"
+                       class="plan-input plan-num" />
+              </label>
+              <label>最多(次)
+                <input type="number" min="1" v-model="scheduleForms[t.task_id].max_runs"
+                       placeholder="不限" class="plan-input plan-num" />
+              </label>
+              <input type="text" v-model="scheduleForms[t.task_id].text"
+                     class="plan-input plan-text" placeholder="续跑指令" />
+              <button type="button" class="tc-btn" :disabled="planBusy[t.task_id]"
+                      @click.stop="saveSchedule(t, true)">
+                {{ (t.schedule && t.schedule.enabled) ? '更新计划' : '启用定时续跑' }}</button>
+              <button v-if="t.schedule && t.schedule.enabled" type="button"
+                      class="tc-btn" :disabled="planBusy[t.task_id]"
+                      @click.stop="saveSchedule(t, false)">暂停计划</button>
+              <span v-if="t.schedule && t.schedule.runs" class="plan-meta">
+                已续跑 {{ t.schedule.runs }}{{ t.schedule.max_runs ? '/' + t.schedule.max_runs : '' }} 次
+              </span>
             </div>
           </div>
           <!-- 对话流 -->
@@ -219,9 +344,11 @@
             <div class="flex justify-start">
               <div v-if="t.reply" class="max-w-[85%] px-3 py-2 rounded-2xl rounded-bl-sm
                           bg-white/5 border border-white/10 text-sm text-white/75
-                          conv-md" v-html="renderMd(t.reply)"></div>
+                          conv-md" v-html="renderMd(maskPaths(t.reply))"></div>
               <div v-else class="px-3 py-2 text-xs text-white/30">
-                {{ ['done'].includes(t.status) ? '(无回复文本)' : '执行中…' }}
+                {{ ['done'].includes(t.status) ? '(无回复文本)'
+                  : ['failed', 'cancelled', 'paused', 'awaiting_input'].includes(t.status)
+                    ? '(本轮未产生正文)' : '执行中…' }}
               </div>
             </div>
             <div v-if="t.follow_ups_queued" class="text-[10px] text-amber-400/60 pl-1">
@@ -235,7 +362,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import InlineNotice from '../components/InlineNotice.vue'
@@ -245,6 +372,7 @@ import { toast, showError, confirmAction } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 import { relTime, dur, fmtClock } from '../utils/fmt.js'
 import { agentLabel } from '../utils/agents.js'
+import { statusLabel, phaseLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
 
 const tabs = [
@@ -261,12 +389,21 @@ const route = useRoute()
 const pendingOpen = ref('')
 const loading = ref(true)
 const error = ref('')
+const search = ref('')
+const copiedId = ref('')
 const fuText = ref({})
 const fuBusy = ref({})
 const agents = ref([])
 const hoBusy = ref({})
 const expanded = ref({})
 const convOpen = ref({})
+const archBusy = ref({})
+const forkBusy = ref({})
+const uncertainBusy = ref({})
+const planBusy = ref({})
+const budgetForms = ref({})
+const scheduleForms = ref({})
+const kbIndex = ref(-1)
 
 // C3 自动刷新(5s, 页面不可见时暂停 — 照 EXECUTION-PLAN M2-C3)
 let pollTimer = null
@@ -279,6 +416,50 @@ function startPolling() {
 function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
 }
+function isTypingOrControl(el) {
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true
+  if (el.closest && el.closest('button, a, [role="dialog"], .fb-dialog, .fm-dialog, .wn-dialog, .ws')) return true
+  return false
+}
+function focusKbCard(i) {
+  nextTick(() => {
+    const card = document.querySelector(`[data-kb-idx="${i}"]`)
+    if (!card) return
+    if (card.scrollIntoView) card.scrollIntoView({ block: 'nearest' })
+    if (card.focus) card.focus({ preventScroll: true })
+  })
+}
+function moveKb(step) {
+  const list = filtered.value
+  if (!list.length) { kbIndex.value = -1; return }
+  const curIdx = kbIndex.value
+  const next = curIdx < 0 ? (step > 0 ? 0 : list.length - 1)
+    : (curIdx + step + list.length) % list.length
+  kbIndex.value = next
+  focusKbCard(next)
+}
+// 非输入态键盘导航: j/k 逐条选择任务, Enter 打开(聚焦在卡上时由卡片自身 keydown 处理)。
+function onKbKey(e) {
+  if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
+  if (isTypingOrControl(e.target)) return
+  const key = String(e.key || '')
+  if (key === 'j' || key === 'k') {
+    e.preventDefault()
+    moveKb(key === 'j' ? 1 : -1)
+    return
+  }
+  if (key === 'Enter' && kbIndex.value >= 0 && kbIndex.value < filtered.value.length) {
+    const active = document.activeElement
+    // 焦点在任务卡上时交给卡片自身的 Enter 处理(@keydown.enter.self), 避免同时触发两张卡
+    if (active && active.getAttribute && active.getAttribute('data-kb-idx') !== null) return
+    e.preventDefault()
+    const t = filtered.value[kbIndex.value]
+    if (t) openConv(t)
+  }
+}
+watch([cur, search], () => { kbIndex.value = -1 })
 onMounted(() => {
   const tab = String(route.query.tab || '')
   if (tabs.some(t => t.key === tab)) cur.value = tab
@@ -286,8 +467,12 @@ onMounted(() => {
   load()
   loadAgents()
   startPolling()
+  window.addEventListener('keydown', onKbKey)
 })
-onUnmounted(stopPolling)
+onUnmounted(() => {
+  stopPolling()
+  window.removeEventListener('keydown', onKbKey)
+})
 
 // C1 轻量 markdown(转义优先, 支持代码块/行内码/粗体/换行 — 零依赖)
 function escapeHtml(s) {
@@ -312,8 +497,160 @@ function renderMd(src) {
   return inline.replace(/\u0000CB(\d+)\u0000/g, (_, i) => blocks[+i])
 }
 
+function ensureForm(t) {
+  if (!t || !t.task_id) return
+  if (!budgetForms.value[t.task_id]) {
+    const b = t.budget || {}
+    budgetForms.value[t.task_id] = {
+      max_turns: b.max_turns != null ? b.max_turns : '',
+      max_credits: b.max_credits != null ? b.max_credits : '',
+    }
+  }
+  if (!scheduleForms.value[t.task_id]) {
+    const s = t.schedule || {}
+    scheduleForms.value[t.task_id] = {
+      interval_min: s.interval_min || 60,
+      max_runs: s.max_runs != null ? s.max_runs : '',
+      text: s.text || '继续完成剩余部分。',
+    }
+  }
+}
 function openConv(t) {
+  ensureForm(t)
   convOpen.value[t.task_id] = !convOpen.value[t.task_id]
+}
+function onCardClick(t, i) {
+  kbIndex.value = i
+  openConv(t)
+}
+function budgetLabel(t) {
+  const b = t.budget || {}
+  const bits = []
+  if (b.max_turns) bits.push(b.max_turns + ' 轮')
+  if (b.max_credits != null) bits.push(b.max_credits + ' 积分')
+  return bits.join(' / ')
+}
+function budgetTitle(t) {
+  return '任务预算：最大轮次 ' + ((t.budget || {}).max_turns || '不限')
+    + ' · 积分上限 ' + ((t.budget || {}).max_credits != null ? t.budget.max_credits : '不限')
+}
+function scheduleLabel(t) {
+  const s = t.schedule || {}
+  const bits = ['每' + s.interval_min + '分']
+  if (s.max_runs) bits.push((s.runs || 0) + '/' + s.max_runs + '次')
+  return bits.join(' · ')
+}
+function scheduleTitle(t) {
+  const s = t.schedule || {}
+  return '定时续跑：每 ' + s.interval_min + ' 分钟'
+    + (s.max_runs ? '，最多 ' + s.max_runs + ' 次' : '')
+    + (s.enabled ? '（已启用）' : '（已暂停）')
+}
+function handoffLabel(t) {
+  return t && t.error_code === 'MODEL_UNAVAILABLE'
+    ? '换个执行体继续' : '换执行体接力'
+}
+
+async function doArchive(t, skipConfirm = false) {
+  const id = t.task_id
+  if (!id || archBusy.value[id]) return
+  if (!skipConfirm) {
+    const yes = await confirmAction({
+      title: '归档任务',
+      message: '归档后不再出现在可继续列表，排队中的跟进会清空，定时续跑会停用。',
+      details: '历史记录和回复仍保留在任务中心「历史」里，随时可查看。',
+      confirmLabel: '归档',
+    })
+    if (!yes) return
+  }
+  archBusy.value[id] = true
+  try {
+    const r = await api.closeTask(id)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('归档失败', r.message || '任务没有归档', JSON.stringify(r, null, 2)),
+        retry: () => doArchive(t, true),
+      })
+    } else {
+      toast('已归档', 'success')
+    }
+  } catch (e) {
+    showError({ ...explainError(e, '归档失败'), retry: () => doArchive(t, true) })
+  } finally {
+    archBusy.value[id] = false
+    setTimeout(() => load(true), 400)
+  }
+}
+
+async function doFork(t, turn) {
+  const id = t.task_id
+  if (!id || forkBusy.value[id]) return
+  forkBusy.value[id] = true
+  try {
+    const r = await api.forkTask(id, turn)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('分叉失败', r.message || '没有创建新分支', JSON.stringify(r, null, 2)),
+        retry: () => doFork(t, turn),
+      })
+      return
+    }
+    toast('已从第 ' + (r.turn || turn) + ' 轮分叉出新任务', 'success')
+    if (r.new_task_id) {
+      pendingOpen.value = r.new_task_id
+      setTimeout(() => load(true), 300)
+    }
+  } catch (e) {
+    showError({ ...explainError(e, '分叉失败'), retry: () => doFork(t, turn) })
+  } finally {
+    forkBusy.value[id] = false
+  }
+}
+
+async function saveBudget(t) {
+  const id = t.task_id
+  const f = budgetForms.value[id] || {}
+  if (!id || planBusy.value[id]) return
+  planBusy.value[id] = true
+  try {
+    const r = await api.setTaskBudget(id, f.max_turns === '' ? null : f.max_turns,
+      f.max_credits === '' ? null : f.max_credits)
+    if (r && r.ok === false) {
+      showError({ ...serverError('保存预算失败', r.message || '预算没有保存', JSON.stringify(r, null, 2)) })
+      return
+    }
+    toast('任务预算已保存', 'success')
+    setTimeout(() => load(true), 300)
+  } catch (e) {
+    showError({ ...explainError(e, '保存预算失败') })
+  } finally {
+    planBusy.value[id] = false
+  }
+}
+
+async function saveSchedule(t, enabled) {
+  const id = t.task_id
+  const f = scheduleForms.value[id] || {}
+  if (!id || planBusy.value[id]) return
+  planBusy.value[id] = true
+  try {
+    const r = await api.setTaskSchedule(id, {
+      enabled,
+      interval_min: f.interval_min,
+      max_runs: f.max_runs === '' ? null : f.max_runs,
+      text: f.text,
+    })
+    if (r && r.ok === false) {
+      showError({ ...serverError('定时续跑失败', r.message || '计划没有保存', JSON.stringify(r, null, 2)) })
+      return
+    }
+    toast(enabled ? '定时续跑已启用' : '定时续跑已暂停', 'success')
+    setTimeout(() => load(true), 300)
+  } catch (e) {
+    showError({ ...explainError(e, '定时续跑失败') })
+  } finally {
+    planBusy.value[id] = false
+  }
 }
 
 // C2 内联审批
@@ -338,6 +675,70 @@ async function doConfirm(taskId, ok) {
   setTimeout(() => load(true), 800)
 }
 
+// B3-01 T4 待确认（uncertain）处置: 按完成 / 重新采集 / 重试
+async function doUncertain(t, action) {
+  if (!t || uncertainBusy.value[t.task_id]) return
+  const meta = {
+    accept: {
+      title: '按完成处理',
+      message: '保留已采集的部分正文，并把任务标为已完成。',
+      details: '不会再次发送任务；如果正文其实不完整，之后仍可在同一任务上继续。',
+      confirmLabel: '按完成处理',
+    },
+    recollect: {
+      title: '重新采集',
+      message: '在同一会话里请执行体把刚才的结论重新输出一遍。',
+      details: '只复述已有结论，不要求重做任务；仍可能消耗少量额度。',
+      confirmLabel: '重新采集',
+    },
+    retry: {
+      title: '重试为新任务',
+      message: '按原任务文本和执行体创建一个新任务重新执行。',
+      details: '原任务记录会保留；新任务可能再次消耗执行体额度。',
+      confirmLabel: '重试',
+    },
+  }[action] || { title: '处理待确认任务', message: '', confirmLabel: '确认' }
+  const yes = await confirmAction(meta)
+  if (!yes) return
+  uncertainBusy.value = { ...uncertainBusy.value, [t.task_id]: action }
+  try {
+    const r = await api.taskUncertain(t.task_id, action)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError(meta.title + '失败', r.message || '操作没有生效',
+                       JSON.stringify(r, null, 2)),
+        retry: () => doUncertain(t, action),
+      })
+    } else {
+      toast((r && r.message) || (meta.title + '已提交'), 'success')
+    }
+  } catch (e) {
+    showError({ ...explainError(e, meta.title + '失败'),
+                retry: () => doUncertain(t, action) })
+  } finally {
+    uncertainBusy.value = { ...uncertainBusy.value, [t.task_id]: '' }
+  }
+  setTimeout(() => load(true), 1200)
+}
+
+function showErrorAction(t) {
+  return !!(t && t.error_action && t.error_action.label
+    && !isUncertain(t) && t.error_code !== 'UNCERTAIN')
+}
+function doErrorAction(t) {
+  const a = (t && t.error_action && t.error_action.action) || 'retry'
+  if (a === 'login' || a === 'check_app' || a === 'check_quota') {
+    router.push('/agents')
+    return
+  }
+  if (a === 'handoff' || a === 'answer') {
+    if (a === 'answer') router.push('/tasks/' + t.task_id)
+    else openConv(t)
+    return
+  }
+  doRedeliver(t)
+}
+
 // A13 失败重派
 async function doRedeliver(t) {
   try {
@@ -359,28 +760,102 @@ async function doRedeliver(t) {
   setTimeout(() => load(true), 1500)
 }
 
+const openOnly = t => (t.lifecycle || 'open') !== 'closed'
 const filtered = computed(() => {
+  let base
   if (cur.value === 'confirm')
-    return tasks.value.filter(t => ['confirm', 'pending'].includes(t.status))
-  if (cur.value === 'action')
-    return tasks.value.filter(t => needsAction(t))
-  if (cur.value === 'paused')
-    return tasks.value.filter(t => t.status === 'paused')
-  if (cur.value === 'running')
+    base = tasks.value.filter(t => openOnly(t) && ['confirm', 'pending'].includes(t.status))
+  else if (cur.value === 'action')
+    base = tasks.value.filter(t => openOnly(t) && needsAction(t))
+  else if (cur.value === 'paused')
+    base = tasks.value.filter(t => openOnly(t) && t.status === 'paused')
+  else if (cur.value === 'running')
     // v2 修复(2026-12-04): 与 counts.running 对齐, awaiting_input 也列出
     // (此前计数含 awaiting 但列表排除 → 任务"隐形", 计 19 条实际看不到)
-    return tasks.value.filter(t => ['running', 'dispatching', 'awaiting_input'].includes(t.status))
-  return tasks.value.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)
-    && !needsAction(t))
+    base = tasks.value.filter(t => openOnly(t) && ['running', 'dispatching', 'awaiting_input'].includes(t.status))
+  else
+    base = tasks.value.filter(t => ((t.lifecycle || 'open') === 'closed'
+      || ['done', 'failed', 'cancelled'].includes(t.status)) && !needsAction(t))
+  const q = search.value.trim().toLowerCase()
+  if (!q) return base
+  const words = q.split(/\s+/).filter(Boolean)
+  return base.filter(t => {
+    const hay = [t.prompt, t.task_id, t.model, t.agent, agentLabel(t.agent),
+      t.active_agent, agentLabel(t.active_agent), t.reply, t.error_label,
+      t.error_hint].join(' ').toLowerCase()
+    return words.every(w => hay.includes(w))
+  })
+})
+// filtered 定义后再监听(避免 setup 期 TDZ); 轮询刷新列表时只纠正越界索引
+watch(filtered, (list) => {
+  if (kbIndex.value >= list.length) kbIndex.value = -1
 })
 
+// 对话记录(beta.2 Round1): 优先用后端按任务聚合的完整会话; 旧/无会话时回退
+// 到任务字段与 turns_detail, 保证新老任务都能展示。
+function conversationOf(t) {
+  const rows = Array.isArray(t.conversation) ? t.conversation : []
+  if (rows.length) return rows
+  const out = []
+  if (t.prompt) {
+    out.push({
+      turn: 1, prompt: t.prompt,
+      reply: Number(t.turns || 1) <= 1 ? (t.reply || '') : '',
+      agent: t.active_agent || t.agent, model: t.model,
+    })
+  }
+  for (const td of (t.turns_detail || [])) {
+    out.push({
+      turn: td.turn || (out.length + 1), prompt: td.prompt || '',
+      reply: td.reply || '', seconds: td.seconds || 0,
+    })
+  }
+  if (!out.length && t.reply) {
+    out.push({
+      turn: 1, prompt: '', reply: t.reply,
+      agent: t.active_agent || t.agent, model: t.model,
+    })
+  }
+  return out
+}
+
+async function copyText(text) {
+  try {
+    await Promise.race([
+      navigator.clipboard.writeText(text),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('clipboard timeout')), 800)),
+    ])
+    return true
+  } catch {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return !!ok
+    } catch { return false }
+  }
+}
+
+async function doCopyReply(t) {
+  const ok = await copyText(t.reply || '')
+  if (!ok) { toast('复制失败，请手动选择回复文本', 'error'); return }
+  copiedId.value = t.task_id
+  toast('已复制回复', 'success')
+  setTimeout(() => { if (copiedId.value === t.task_id) copiedId.value = '' }, 1600)
+}
+
 const counts = computed(() => ({
-  confirm: tasks.value.filter(t => ['confirm','pending'].includes(t.status)).length,
-  action: tasks.value.filter(t => needsAction(t)).length,
-  running: tasks.value.filter(t => ['running','dispatching','awaiting_input'].includes(t.status)).length,
-  paused: tasks.value.filter(t => t.status === 'paused').length,
-  done: tasks.value.filter(t => ['done','failed','cancelled'].includes(t.status)
-    && !needsAction(t)).length,
+  confirm: tasks.value.filter(t => openOnly(t) && ['confirm','pending'].includes(t.status)).length,
+  action: tasks.value.filter(t => openOnly(t) && needsAction(t)).length,
+  running: tasks.value.filter(t => openOnly(t) && ['running','dispatching','awaiting_input'].includes(t.status)).length,
+  paused: tasks.value.filter(t => openOnly(t) && t.status === 'paused').length,
+  done: tasks.value.filter(t => ((t.lifecycle || 'open') === 'closed'
+    || ['done','failed','cancelled'].includes(t.status)) && !needsAction(t)).length,
 }))
 
 const emptyText = {
@@ -405,22 +880,9 @@ function dotClass(s) {
   if (['running','awaiting_input','confirm','pending','paused'].includes(s)) return 'y'
   return 'gy'
 }
-function statusLabel(s) {
-  return { confirm:'待确认', pending:'排队中', dispatching:'派发中',
-           running:'执行中', awaiting_input:'等待指令', paused:'已暂停',
-           done:'完成', failed:'失败', cancelled:'已取消' }[s] || s
-}
-const PHASE_LABEL = {
-  accepted: '已受理', preparing: '准备执行体', waiting_reply: '等待回复',
-  running: '执行中', dispatching: '派发中', queued: '排队中',
-  awaiting_input: '等你回复', paused: '已暂停', done: '已完成',
-  failed: '失败', cancelled: '已停止'
-}
-function phaseLabel(t) {
-  return PHASE_LABEL[t.phase] || PHASE_LABEL[t.status] || t.phase || ''
-}
 function needsAction(t) {
   if (!t) return false
+  if ((t.lifecycle || 'open') === 'closed') return false
   if (t.error_code === 'SEND_FAIL'
       && Date.now() / 1000 - (t.ts || 0) > 2 * 3600) return false
   if (t.needs_action) return true
@@ -433,7 +895,16 @@ function needReason(t) {
   if (t.status === 'awaiting_input') return '执行体在等你选择或补充信息'
   return '需要你处理'
 }
+function isUncertain(t) {
+  return !!(t && (t.uncertain
+    || (t.turn_result && t.turn_result.status === 'uncertain')))
+}
 function needLabel(t) {
+  if (isUncertain(t) || t.needs_action_kind === 'uncertain')
+    return '待确认（可能已完成）'
+  if (t.needs_action_kind === 'answer'
+      || (t.turn_result && t.turn_result.status === 'waiting_user'))
+    return '等你回答'
   if (t.needs_action_kind === 'confirm') return '需要确认'
   if (t.needs_action_kind === 'permission') return '客户端权限'
   if (t.needs_action_kind === 'info') return '缺少信息'
@@ -441,6 +912,11 @@ function needLabel(t) {
   return '需处理'
 }
 function needGuide(t) {
+  if (isUncertain(t) || t.needs_action_kind === 'uncertain')
+    return '执行超时但已采集到部分正文：按完成处理、重新采集或重试'
+  if (t.needs_action_kind === 'answer'
+      || (t.turn_result && t.turn_result.status === 'waiting_user'))
+    return '到对应应用回答后，再在下方发一句继续'
   if (t.needs_action_kind === 'permission')
     return '到客户端点“允许”后，再点“重派”'
   if (t.needs_action_kind === 'choice')
@@ -512,9 +988,30 @@ function tierTitle(tg) {
   return ''
 }
 
+// 2026-12-21: 任务卡内联跟进也支持 "@执行体 内容"(与任务跟进页 @ 面板同一语义):
+// 点名当前执行体 → 去掉 @token 继续跟进; 点名别的执行体 → 走接力(doHandoff 会先确认)。
+function splitAtAgent(text) {
+  const m = (text || '').match(/^[@＠]([^\s]+)(?:\s+([\s\S]*))?$/)
+  if (!m) return { agent: '', body: text || '' }
+  const q = m[1].toLowerCase()
+  const hit = (agents.value || []).find(a => a && a.enabled !== false && a.name && (
+    String(a.name).toLowerCase() === q
+    || String(a.label || agentLabel(a.name)).toLowerCase() === q))
+  if (!hit) return { agent: '', body: text || '' }
+  return { agent: hit.name, body: (m[2] || '').trim() }
+}
 async function doFollowUp(taskId) {
-  const text = (fuText.value[taskId] || '').trim()
+  let text = (fuText.value[taskId] || '').trim()
   if (!text || fuBusy.value[taskId]) return
+  const at = splitAtAgent(text)
+  if (at.agent) {
+    if (!at.body) { toast('在 @执行体 后面写上要继续的内容', 'info'); return }
+    fuText.value[taskId] = at.body
+    const t = (tasks.value || []).find(x => x.task_id === taskId) || {}
+    const cur = String(t.active_agent || t.agent || '').toLowerCase()
+    if (at.agent.toLowerCase() !== cur) { await doHandoff(t, at.agent); return }
+    text = at.body
+  }
   fuBusy.value[taskId] = true
   try {
     const r = await api.followUp(taskId, text)
@@ -546,9 +1043,9 @@ function showContinue(t) {
 }
 function followPlaceholder(t) {
   if (['queued', 'dispatching', 'running'].includes(t.status))
-    return '本轮执行中，提交后将在本轮结束后发送…'
-  if (t.status === 'done') return '在这个任务上继续（同一执行体、同一会话）…'
-  if (t.status === 'failed') return '补充信息或继续执行…'
+    return '本轮执行中，提交后将在本轮结束后发送…（@执行体 可指定接力）'
+  if (t.status === 'done') return '在这个任务上继续（输入 @ 可换执行体接力）…'
+  if (t.status === 'failed') return '补充信息或继续执行…（@执行体 可指定接力）'
   return '回复它的问题，或输入跟进指令…'
 }
 // 接力: 本轮执行中不能换(等结束再交接); done/failed/awaiting 都可以。
@@ -626,6 +1123,7 @@ async function load(silent = false) {
   try {
     const r = await api.tasks()
     tasks.value = (r.tasks || []).sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    tasks.value.forEach(ensureForm)
     error.value = ''
     if (pendingOpen.value) {
       const t = tasks.value.find(x => x.task_id === pendingOpen.value)
@@ -654,6 +1152,12 @@ async function load(silent = false) {
 .task-card:hover {
   border-color: var(--border-strong);
   background: rgb(var(--ink) / 0.03);
+}
+.task-card.kb-on {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  box-shadow: 0 0 0 2px var(--accent-line);
+  outline: none;
 }
 .tc-head {
   display: flex;
@@ -696,6 +1200,15 @@ async function load(silent = false) {
   flex: none;
   font-size: 10px;
   color: var(--warn);
+}
+.tc-need-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.tc-partial { margin-top: 6px; font-size: 11px; color: var(--fg-dim); }
+.tc-partial summary { cursor: pointer; color: var(--accent); }
+.tc-partial pre {
+  margin: 5px 0 0; padding: 7px 9px; max-height: 180px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+  background: rgba(0, 0, 0, .2); border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: 8px;
 }
 .tc-opts {
   display: flex;
@@ -853,6 +1366,7 @@ async function load(silent = false) {
   color: rgb(var(--ink) / 0.6);
 }
 .tc-btn:hover { color: var(--fg); }
+.tc-btn.tf-link { text-decoration: none; display: inline-flex; align-items: center; color: var(--accent); }
 .tc-btn.bad:hover { color: var(--bad); border-color: var(--border); }
 .tc-btn.ok:hover { color: var(--ok); border-color: var(--border); }
 .tc-act {
@@ -888,6 +1402,37 @@ async function load(silent = false) {
   color: var(--fg-faint);
   margin-right: 2px;
 }
+.ws-plan {
+  border: 1px solid var(--border-faint);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.plan-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+.plan-row label { display: inline-flex; align-items: center; gap: 5px; }
+.plan-input {
+  width: 78px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+}
+.plan-input.plan-text { width: 190px; }
+.plan-input.plan-num { width: 68px; }
+.plan-meta { color: var(--fg-faint); font-size: 10.5px; }
+.plan-warn { color: var(--warn); font-size: 10.5px; }
+.plan-mini { padding: 2px 7px; margin-left: 6px; font-size: 10px; }
 .tc-follow-input {
   flex: 1;
   padding: 6px 12px;
@@ -1234,6 +1779,91 @@ async function load(silent = false) {
 }
 .composer-msg.ok { color: var(--ok); }
 .composer-msg.bad { color: var(--bad); }
+/* beta.2 Round1: 任务搜索 + 对话记录 */
+.tc-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.tc-search {
+  position: relative;
+  flex: 1;
+  min-width: 220px;
+  max-width: 560px;
+}
+.tc-search input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 30px 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+}
+.tc-search input:focus { border-color: var(--accent); }
+.tc-search input::placeholder { color: var(--fg-faint); }
+.tc-search-x {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.tc-search-x:hover { color: var(--fg); background: var(--bg-hover); }
+.tc-search-meta { font-size: 11px; color: var(--fg-faint); }
+.tc-kb-hint {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+.ws-conv {
+  border: 1px solid var(--border-faint);
+  border-radius: 11px;
+  background: var(--bg-elev);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wc-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.wc-head span { font-weight: 400; color: var(--fg-faint); font-size: 10.5px; }
+.wc-turn { display: flex; flex-direction: column; gap: 6px; }
+.wc-bubble {
+  border: 1px solid var(--border-faint);
+  border-radius: 10px;
+  padding: 7px 9px;
+  max-width: 96%;
+}
+.wc-bubble.user {
+  align-self: flex-end;
+  background: var(--accent-fill);
+  border-color: var(--accent-line);
+}
+.wc-bubble.ai { align-self: flex-start; background: var(--bg-card); }
+.wc-role { font-size: 10px; color: var(--fg-faint); margin-bottom: 3px; }
+.wc-text { font-size: 12px; line-height: 1.7; color: var(--fg-muted); overflow-wrap: anywhere; }
+.wc-bubble.user .wc-text { color: var(--fg); white-space: pre-wrap; }
 .msg-link {
   color: inherit;
   text-decoration: none;

@@ -30,6 +30,7 @@ if os.name == "nt" and not getattr(subprocess, "_bc_no_window", False):
     subprocess._bc_no_window = True
 
 ROOT = Path(__file__).resolve().parent.parent
+TRAY_QUEUE_FILE = ROOT / "data" / "tray_notify.jsonl"
 PORT = 8877
 URL = "http://127.0.0.1:%d/console/?client=1" % PORT
 WIN_W, WIN_H = 1120, 720
@@ -263,7 +264,7 @@ def main() -> int:
         # 任务完成/失败/需处理: 桥写 data/tray_notify.jsonl, 这里轮询弹托盘气泡
         def _tray_notify_loop(icon):
             import json
-            q = ROOT / "data" / "tray_notify.jsonl"
+            q = TRAY_QUEUE_FILE
             # 从文件末尾开始: 启动前积压的旧通知不再弹(避免一开壳爆一串历史)
             try:
                 pos = q.stat().st_size if q.is_file() else 0

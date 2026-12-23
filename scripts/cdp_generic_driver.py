@@ -56,10 +56,10 @@ def _alive(port: int, timeout: float = 4.0) -> bool:
 
 
 def _proc_running(image: str) -> bool:
+    # 用 Toolhelp 快照,不拉起 tasklist: 后者会弹 conhost 黑框(实测)。
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % image],
-                             capture_output=True, text=True, timeout=15).stdout or ""
-        return image.lower() in out.lower()
+        from winproc import proc_running
+        return bool(proc_running(image))
     except Exception:
         return False
 
@@ -156,7 +156,8 @@ class GenericCdp:
             raise RuntimeError("%s 未运行且找不到可执行文件" % self.name)
         if self.cd.get("process_name") and _proc_running(self.cd["process_name"]):
             subprocess.run(["taskkill", "/IM", self.cd["process_name"], "/F"],
-                           capture_output=True, timeout=20)
+                           capture_output=True, timeout=20,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             time.sleep(4)
         args = (self.cd.get("launch_args") or "--remote-debugging-port={port}"
                 ).replace("{port}", str(self.port))

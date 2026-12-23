@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""desk_lock.py —— 桌面 UI 自动化全局锁(2026-12-15)。
+"""desk_lock.py —— 桌面 UI 自动化全局锁(2026-12-15; 2026-12-20 跨进程化)。
 
 多个执行体共用同一块屏幕/键盘/剪贴板。此前每个驱动的 ensure/send 都会把
 自己的窗口 SetForegroundWindow：两个执行体同时跑任务、或者定时签到与任务
@@ -8,14 +8,140 @@
 规则: 同一时刻只允许一个执行体占用桌面(置前/键鼠/剪贴板)。
 锁可重入 —— 路由层已经持有锁时，内部的 follow_up/handoff 不会自锁。
 等待时通过 on_wait 回调让任务卡显示「等待桌面」。
+
+2026-12-20 实机教训: 只锁进程内不够。控制台桥(launcher --bridge)与常驻守护
+(relay.py)是两个进程, 各自处理派发/跟进; 进程内的 RLock 与 _busy 互不可见。
+实测 CodeBuddy S1 里, 守护进程的续发 worker 在桥进程还在等 CodeBuddy 回复时
+把另一条跟进发进了同一个窗口(taskB 与 turn4 串台)。现在把"占用桌面"做成
+跨进程文件锁: 同一时刻全机只有一个进程/线程能持有它。
 """
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK_FILE = ROOT / "data" / "desk_lock.lock"   # 跨进程互斥锁文件(模块常量: 离线沙盒会重定向)
+
+try:
+    import msvcrt
+except Exception:          # 非 Windows: 只保留进程内锁
+    msvcrt = None
 
 _lock = threading.RLock()
 _owner = {"agent": "", "depth": 0}
+_os_fh = None
+
+
+def _lock_byte(fh) -> None:
+    """锁文件至少 1 字节(Windows 字节区间锁); 空文件先补一个字节。"""
+    try:
+        fh.seek(0, 2)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+    except Exception:
+        pass
+
+
+def _os_lock_acquire(on_wait=None, timeout: float | None = None) -> bool:
+    """跨进程文件锁(阻塞, 可带超时)。拿不到锁文件(权限/只读)时退化为只锁进程内。"""
+    global _os_fh
+    if msvcrt is None or os.name != "nt":
+        return True
+    try:
+        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(LOCK_FILE, "a+b")
+    except Exception:
+        return True
+    _lock_byte(fh)
+    deadline = None if timeout is None else time.time() + max(0.0, float(timeout))
+    warned = False
+    try:
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                _os_fh = fh
+                return True
+            except OSError:
+                if not warned:
+                    warned = True
+                    if callable(on_wait):
+                        try:
+                            on_wait()
+                        except Exception:
+                            pass
+                if deadline is not None and time.time() >= deadline:
+                    fh.close()
+                    return False
+                time.sleep(0.05)
+    except Exception:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return True
+
+
+def _os_lock_release() -> None:
+    global _os_fh
+    fh, _os_fh = _os_fh, None
+    if fh is None:
+        return
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
+def try_file_lock(path) -> object | None:
+    """非阻塞跨进程文件互斥(按给定锁文件): 拿到返回句柄; 已被别的进程/句柄持有返回 None。
+
+    平台不支持或锁文件打不开时返回 True(视为已持有, 由 release_file_lock 忽略) ——
+    保持旧行为, 不因锁文件问题阻断执行。
+    """
+    if msvcrt is None or os.name != "nt":
+        return True
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(p, "a+b")
+    except Exception:
+        return True
+    try:
+        _lock_byte(fh)
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        return fh
+    except Exception:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return None
+
+
+def release_file_lock(handle) -> None:
+    if handle is None or handle is True:
+        return
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
 
 
 def acquire(agent: str = "", on_wait=None, timeout: float | None = None) -> bool:
@@ -27,10 +153,15 @@ def acquire(agent: str = "", on_wait=None, timeout: float | None = None) -> bool
                 on_wait()
             except Exception:
                 pass
-        got = _lock.acquire(timeout=timeout) if timeout else _lock.acquire()
-    if got:
-        _owner["agent"] = agent or _owner.get("agent") or ""
-        _owner["depth"] = int(_owner.get("depth") or 0) + 1
+        got = _lock.acquire(timeout=timeout) if timeout is not None else _lock.acquire()
+    if not got:
+        return False
+    if _owner["depth"] == 0:
+        if not _os_lock_acquire(on_wait=on_wait, timeout=timeout):
+            _lock.release()
+            return False
+    _owner["agent"] = agent or _owner.get("agent") or ""
+    _owner["depth"] = int(_owner.get("depth") or 0) + 1
     return bool(got)
 
 
@@ -40,6 +171,7 @@ def release() -> None:
             _owner["depth"] -= 1
         if _owner["depth"] == 0:
             _owner["agent"] = ""
+            _os_lock_release()
     finally:
         _lock.release()
 
@@ -51,7 +183,8 @@ def current() -> str:
 
 @contextlib.contextmanager
 def hold(agent: str = "", on_wait=None, timeout: float | None = None):
-    acquire(agent, on_wait=on_wait, timeout=timeout)
+    if not acquire(agent, on_wait=on_wait, timeout=timeout):
+        raise TimeoutError("等待桌面锁超时")
     try:
         yield
     finally:

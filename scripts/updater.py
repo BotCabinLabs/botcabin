@@ -51,14 +51,41 @@ def _reject_redirect():
     return urllib.request.build_opener(_NoRedirect)
 
 
+def _proxy_url_for(host: str) -> str:
+    """返回会用于该主机的系统/环境 HTTP(S) 代理地址; 没有则返回空串。
+
+    代理存在时 urllib 直连代理并把域名交给代理解析, 本地 getaddrinfo() 只是
+    代理软件(Clash/Mihomo fake-ip 常返回 198.18.x.x)的结果, 不是真实目标地址。
+    """
+    try:
+        proxies = urllib.request.getproxies() or {}
+        if not proxies:
+            return ""
+        if urllib.request.proxy_bypass(host):
+            return ""
+        for key in ("https", "all", "http"):
+            val = str(proxies.get(key) or "").strip()
+            if val:
+                return val
+    except Exception:
+        return ""
+    return ""
+
+
 def validate_download_url(url: str) -> str:
-    """只允许 https + 白名单域名 + 解析后非内网地址(清单与安装包共用)。"""
+    """只允许 https + 白名单域名; 直连时拒绝内网/环回/保留地址(清单与安装包共用)。
+
+    走用户配置的 HTTP(S) 代理时跳过本地 DNS 地址校验(代理侧解析), 避免
+    Clash/Mihomo fake-ip(198.18.0.0/15)把正常更新误判成内网地址。
+    """
     p = urlparse(url or "")
     if p.scheme != "https":
         raise UpdateError("更新地址必须是 https")
     host = (p.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise UpdateError("更新地址不在白名单: %s" % host)
+    if _proxy_url_for(host):
+        return url
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except OSError as e:
@@ -120,12 +147,17 @@ def check(url: str = DEFAULT_MANIFEST, current: str | None = None,
     if not latest:
         raise UpdateError("更新清单缺少 version")
     has = _ver_tuple(latest) > _ver_tuple(current)
+    # 可选强制下发: 官网清单可写 "force": true, 客户端后台检查到有更新时
+    # 展示不可跳过的更新弹窗; 仍走同一套 HTTPS/白名单/SHA256 校验链。
+    force = bool(m.get("force") is True and has)
     return {"current": current, "latest": latest, "has_update": has,
+            "force": force,
             "url": str(m.get("url") or ""),
             "sha256": str(m.get("sha256") or ""),
             "notes": str(m.get("notes") or ""),
             "signer": str(m.get("signer") or ""),
-            "message": ("发现新版本 " + latest) if has else "已是最新版本"}
+            "message": ("需要更新到 " + latest) if force else (
+                ("发现新版本 " + latest) if has else "已是最新版本")}
 
 
 # ---------------------------------------------------------------- 下载 ----

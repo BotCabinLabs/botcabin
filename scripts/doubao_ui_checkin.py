@@ -14,12 +14,14 @@ import time
 from ctypes import wintypes
 
 
-def _find_hwnd():
+def _find_hwnd(process_image: str = "Doubao.exe"):
+    """按进程映像名找主窗口；豆包与豆包工作同时运行时必须精确匹配。"""
     u = ctypes.windll.user32
     k = ctypes.windll.kernel32
     u.SetProcessDPIAware()
     enumproc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
     best = [None, 0]
+    want = str(process_image or "Doubao.exe").replace("\\", "/").rsplit("/", 1)[-1].lower()
 
     def cb(hwnd, _lp):
         if not u.IsWindowVisible(hwnd):
@@ -34,7 +36,8 @@ def _find_hwnd():
             sz = ctypes.c_ulong(512)
             if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
                 return True
-            if "doubao" not in buf.value.lower():
+            base = buf.value.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base != want:
                 return True
         finally:
             k.CloseHandle(h)
@@ -225,9 +228,9 @@ def _verdict(server_code, server_msg, has_already, btn_gone):
     return {"ok": False, "err": "ui_click_no_effect"}
 
 
-async def run_async(chat_url: str) -> dict:
+async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
     import websockets
-    hwnd = _find_hwnd()
+    hwnd = _find_hwnd(process_image)
     if not hwnd:
         return {"ok": False, "err": "no_window"}
     ctypes.windll.user32.SetProcessDPIAware()
@@ -404,6 +407,6 @@ async def run_async(chat_url: str) -> dict:
         return verdict
 
 
-def run(chat_url: str) -> dict:
+def run(chat_url: str, process_image: str = "Doubao.exe") -> dict:
     import asyncio
-    return asyncio.run(run_async(chat_url))
+    return asyncio.run(run_async(chat_url, process_image))

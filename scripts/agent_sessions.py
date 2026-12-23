@@ -9,7 +9,7 @@
 
 我们的执行体映射(实证本机目录):
   workbuddy ~/.workbuddy/projects  | codebuddy ~/.codebuddy/projects
-  qoder     ~/.qoder/projects      | (trae/doubao 无本地会话文件, 走进程检测)
+  (trae/doubao 无本地会话文件, 走进程检测)
 """
 from __future__ import annotations
 
@@ -28,9 +28,6 @@ SOURCES = [
     {"agent": "codebuddy",
      "root": HOME / ".codebuddy" / "projects",
      "live": HOME / ".codebuddy" / "sessions"},
-    {"agent": "qoder",
-     "root": HOME / ".qoder" / "projects",
-     "live": HOME / ".qoder" / "sessions"},
 ]
 
 # 进程名检测(无本地会话文件的 Electron 执行体)

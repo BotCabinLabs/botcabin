@@ -56,6 +56,11 @@ def _start_status_heartbeat(interval_seconds: int = 60) -> None:
 
 
 def main() -> None:
+    try:
+        import winproc
+        winproc.suppress_child_consoles()
+    except Exception:
+        pass
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="BotCabin 常驻守护")

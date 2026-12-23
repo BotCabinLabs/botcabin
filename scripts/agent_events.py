@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE_FILE = ROOT / "data" / "user_profile.json"
+LAST_EVENT_FILE = ROOT / "data" / "last_event.json"
 _lock = threading.Lock()
 _consumers: list = []
 _last_fire: dict[str, float] = {}
@@ -86,7 +87,7 @@ def _toast_consumer(ev: dict) -> None:
 def _dashboard_touch(ev: dict) -> None:
     """触本地标记文件(UI 轮询感知最近事件)。"""
     try:
-        (ROOT / "data" / "last_event.json").write_text(
+        LAST_EVENT_FILE.write_text(
             json.dumps(ev, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass

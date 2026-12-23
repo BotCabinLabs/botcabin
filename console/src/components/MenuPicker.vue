@@ -28,7 +28,7 @@
             <span class="mp-opt-main">
               <span class="mp-opt-label">
                 {{ o.label }}
-                <span v-if="o.custom" class="mp-badge">回车使用</span>
+                <span v-if="o.custom" class="mp-badge">Enter 使用</span>
               </span>
               <span v-if="o.desc" class="mp-opt-desc">{{ o.desc }}</span>
             </span>

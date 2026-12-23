@@ -206,10 +206,43 @@ def _filename_edit(dlg):
 
 
 def _accept_button(dlg):
+    """找确认按钮(兼容「打开(O)」「Open(&O)」「确定」等不同本地化/快捷键文案)。"""
     for h in _children(dlg):
-        if _cls(h) == "Button" and _text(h).strip() in _OPEN_BUTTONS:
+        if _cls(h) != "Button":
+            continue
+        txt = _text(h).strip()
+        if txt in _OPEN_BUTTONS:
+            return h
+        import re as _re
+        base = _re.sub(r"[\(（].*?[\)）]", "", txt).replace("&", "").strip().lower()
+        if base in ("打开", "open", "选择", "select", "确定", "ok"):
             return h
     return None
+
+
+def _control_text(h) -> str:
+    buf = ctypes.create_unicode_buffer(1024)
+    try:
+        _u.SendMessageW(h, 0x000D, 1024, ctypes.addressof(buf))
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _set_control_text(h, text: str) -> bool:
+    try:
+        buf = ctypes.create_unicode_buffer(text)
+        _u.SendMessageW(h, 0x000C, 0, ctypes.addressof(buf))
+        return True
+    except Exception:
+        return False
+
+
+try:
+    _u.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+    _u.SendMessageW.restype = w.LPARAM
+except Exception:
+    pass
 
 
 def _dialog_gone(dlg, timeout: float = 4.0) -> bool:
@@ -272,32 +305,55 @@ def attach_file(path, pid: int | None = None, image: str | None = None,
     if point_in_dialog(dlg, ex, ey):
         _click(ex, ey)
     _ctrl_a()
-    _type_unicode(str(p.resolve()))
-    time.sleep(0.3)
+    target = str(p.resolve())
+    _type_unicode(target)
+    time.sleep(0.45)
     if not fg_is_dialog(dlg):
-        # 输入途中前台被换走: 不能再按回车(会提交到别的应用)
-        cancel_dialog(dlg)
-        return {"ok": False, "dialog": dlg,
-                "error": "输入路径时前台被切换, 已取消"}
+        # 输入途中前台被换走: 尝试把对话框重新置前；仍失败才取消(绝不把按键发给别的应用)
+        if not _ensure_dialog_foreground(dlg):
+            cancel_dialog(dlg)
+            return {"ok": False, "dialog": dlg,
+                    "error": "输入路径时前台被切换, 已取消"}
+    # 2026-12-19 实机: 个别 Electron 文件框键盘输入后未真正落入文件名编辑框/未提交，
+    # 用 WM_GETTEXT 校验并以 WM_SETTEXT 兜底，再通过按钮/IDOK 多个路径提交。
+    cur_txt = _control_text(ed)
+    if cur_txt.strip().strip('"') != target:
+        _set_control_text(ed, target)
+        time.sleep(0.25)
+    if not fg_is_dialog(dlg):
+        if not _ensure_dialog_foreground(dlg):
+            cancel_dialog(dlg)
+            return {"ok": False, "dialog": dlg,
+                    "error": "提交路径前对话框不在前台, 已取消"}
     _key(0x0D)  # Enter
     _key(0x0D, True)
-    if _dialog_gone(dlg, 4.0):
-        return {"ok": True, "dialog": dlg, "path": str(p.resolve())}
-    # 兜底：真实点击「选择/打开」
+    if _dialog_gone(dlg, 2.5):
+        return {"ok": True, "dialog": dlg, "path": target}
+    # 兜底 1：真实点击「选择/打开」确认按钮
     btn = _accept_button(dlg)
-    if btn and fg_is_dialog(dlg):
+    if btn:
+        if not fg_is_dialog(dlg):
+            _ensure_dialog_foreground(dlg)
         br = _rect(btn)
         bx, by = (br.left + br.right) // 2, (br.top + br.bottom) // 2
-        if point_in_dialog(dlg, bx, by):
+        if fg_is_dialog(dlg) and point_in_dialog(dlg, bx, by):
             _click(bx, by)
-            if _dialog_gone(dlg, 3.0):
-                return {"ok": True, "dialog": dlg, "path": str(p.resolve())}
-    # 最后再发一次 Enter，然后关闭，避免卡住 UI
+            if _dialog_gone(dlg, 2.5):
+                return {"ok": True, "dialog": dlg, "path": target}
+    # 兜底 2：对已确认属主对话框发送 IDOK（不向其他应用发键）
+    try:
+        _set_control_text(ed, target)
+        _u.PostMessageW(dlg, 0x0111, 1, 0)  # WM_COMMAND IDOK
+        if _dialog_gone(dlg, 2.5):
+            return {"ok": True, "dialog": dlg, "path": target}
+    except Exception:
+        pass
+    # 兜底 3：再发一次 Enter
     if fg_is_dialog(dlg):
         _key(0x0D)
         _key(0x0D, True)
-        if _dialog_gone(dlg, 2.0):
-            return {"ok": True, "dialog": dlg, "path": str(p.resolve())}
+        if _dialog_gone(dlg, 1.5):
+            return {"ok": True, "dialog": dlg, "path": target}
     cancel_dialog(dlg)
     return {"ok": False, "dialog": dlg,
             "error": "dialog did not close after path input"}

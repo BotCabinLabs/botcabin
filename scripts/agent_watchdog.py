@@ -41,6 +41,7 @@ PROBES = {
     "codebuddy": ("codebuddy_driver", "cb_running", "cdp_alive"),
     "trae": ("trae_driver", "trae_running", "cdp_alive"),
     "doubao": ("doubao_driver", "doubao_running", "cdp_alive"),
+    "doubaowork": ("doubaowork_driver", "doubao_running", "cdp_alive"),
     "qwenwork": ("qwenwork_gui_driver", "window_alive", None),
 }
 
@@ -156,6 +157,7 @@ def _ensure(name: str) -> str:
     spec = agents.get(name) or {}
     mod_map = {"cdp": "cdp_driver", "cb": "codebuddy_driver",
                "trae": "trae_driver", "doubao": "doubao_driver",
+               "doubaowork": "doubaowork_driver",
                "qwenwork": "qwenwork_gui_driver"}
     mod_name = mod_map.get(spec.get("driver", ""))
     if not mod_name:

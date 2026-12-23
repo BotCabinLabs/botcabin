@@ -5,15 +5,15 @@ export const AGENT_LABELS = {
   codebuddy: 'CodeBuddy',
   trae: 'Trae CN',
   'trae-cn': 'Trae CN',
-  qoder: 'Qoder',
-  qwenwork: 'QwenWork',
-  'qwenwork-cli': 'QwenWork CLI',
+  qwenwork: '千问办公',
+  'qwenwork-cli': '千问办公 CLI',
   doubao: '豆包',
+  doubaowork: '豆包工作',
   'doubao-cli': '豆包 CLI',
-  doubaox: '豆包 X',
   zcode: 'ZCode',
   'openai-compat': 'OpenAI 兼容',
   'deepseek-harness': 'DeepSeek Harness',
+  opencode: 'OpenCode',
   'opencode-aidesktop': 'OpenCode'
 }
 

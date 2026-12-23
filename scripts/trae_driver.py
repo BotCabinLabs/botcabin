@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from cdp_driver import _dbg  # 复用:调试日志
+import result_judge  # beta.3 B3-01: 统一结果判定
 
 TRADE_PORT = 9225
 TRADE_HOST = "127.0.0.1"
@@ -141,8 +142,8 @@ _TURN_STATE_JS = (
     "const lt=turns[turns.length-1];"
     "if(lt){for(const e of lt.querySelectorAll('.core-finish-card .markdown-renderer')){"
     "if(vis(e))final+=(e.innerText||'')+'\\n';}}"
-    "waiting=!!scope.querySelector('textarea[class*=\"otherTextarea\"]')"
-    "||/\\u7b49\\u5f85\\u4f60\\u7684\\u56de\\u590d/.test((scope.innerText||'').slice(-400));"
+    "waiting=!![...scope.querySelectorAll('textarea[class*=\"otherTextarea\"]')]"
+    ".some(vis)||(!final&&/\\u7b49\\u5f85\\u4f60\\u7684\\u56de\\u590d/.test((scope.innerText||'').slice(-400)));"
     "}catch(e){}"
     # 手动终止(2026-12-13 实测): 点停止后 SOLO 不出完成卡, 本轮状态条变成
     # 「手动终止输出」(.latest-assistant-bar .status-text), 停止图标与流式类名
@@ -295,6 +296,13 @@ def _find_trae_exe():
         p = _proc_image_path(name)
         if p:
             return Path(p)
+    try:
+        import agent_discovery
+        hit = agent_discovery.find_exe("trae")
+        if hit:
+            return Path(hit)
+    except Exception:
+        pass
     import winreg
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for base in (r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -341,7 +349,8 @@ def _kill_trae() -> None:
     import subprocess
     for name in TRADE_EXE_NAMES:
         subprocess.run(["taskkill", "/IM", name, "/F"],
-                       capture_output=True, text=True, shell=False)
+                       capture_output=True, text=True, shell=False,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _shell_launch(exe: Path, params: str) -> None:
@@ -468,11 +477,41 @@ async def _editor_text(call) -> str:
         "expression": _EDITOR_TEXT_JS, "returnByValue": True}) or "")
 
 
+async def _trae_focus_emulate(ws) -> None:
+    """CDP 焦点模拟保活(整数 id 0): 后台遮挡时页面保持 visible/可渲染, 不抢 OS 前台。"""
+    try:
+        await ws.send(json.dumps({
+            "id": 0, "method": "Emulation.setFocusEmulationEnabled",
+            "params": {"enabled": True}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            if m.get("id") == 0:
+                break
+    except Exception:
+        pass
+
+
+def _trae_turn_snapshot(sd: dict, cand: str) -> dict:
+    """把 _TURN_STATE_JS 观测映射为 result_judge.TurnJudge 快照(beta.3 B3-01)。"""
+    sd = sd if isinstance(sd, dict) else {}
+    final = str(sd.get("final") or "").strip()
+    return {
+        "streaming": bool(sd.get("streaming")),
+        "waiting": bool(sd.get("waiting")),
+        "error": str(sd.get("error") or ""),
+        "final": final,
+        "candidate_text": "" if final else (cand or ""),
+        "aborted": bool(sd.get("aborted")),
+        "timed_out": False,
+    }
+
+
 async def _trae_send_async(text: str, timeout: float,
                            skill_chip: bool = False) -> str:
     import websockets
     url = await _page_url()
     async with websockets.connect(url, open_timeout=10, max_size=20 * 1024 * 1024) as ws:
+        await _trae_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -694,10 +733,10 @@ async def _trae_send_async(text: str, timeout: float,
         # 找聊天面板(h>400)取其尾部;找不到面板时退回 body 尾部。
         deadline = time.time() + timeout
         best = ""
-        prev_cand = ""
         last_cand = ""
-        stable = 0
-        waits = 0
+        judge = result_judge.TurnJudge(waiting_threshold=2, stable_threshold=3,
+                                       check_candidate_markers=False)
+        finished_ok = False
         while time.time() < deadline:
             await asyncio.sleep(5)
             try:
@@ -713,14 +752,6 @@ async def _trae_send_async(text: str, timeout: float,
                 sd = {}
             tail = str(sd.get("tail") or "")
             streaming = bool(sd.get("streaming"))
-            # SOLO 的 Agent 可能反问用户(ask-user): 没有停止按钮、也不会自己结束,
-            # 干等到超时只会得到一句含糊的「未采集到回复」。连续两次看到等待态
-            # 就明确报错。(2026-12-12 实测: 让它数到 100000, 它反问怎么交付。)
-            waits = waits + 1 if sd.get("waiting") else 0
-            if waits >= 2:
-                raise RuntimeError(
-                    "Trae 正在等你回答它的提问(ask-user), 本轮无法自动完成; "
-                    "请到 Trae 面板回答或结束后重试")
             # 锚定用本轮全文(长回复时 900 字尾部里已经没有任务回显)
             turn = str(sd.get("turn") or "") or tail
             final = str(sd.get("final") or "").strip()
@@ -730,46 +761,64 @@ async def _trae_send_async(text: str, timeout: float,
             else:
                 # 锚定本次任务的回显位置(见 _anchor_segment); 对该段正文判稳定。
                 seg = _anchor_segment(turn, marker)
-                # 2026-12-12 修复: 候选必须是去噪后的**正文**。模型还在「思考过程」
-                # 时段内只有任务回显/状态行, 旧逻辑按原段判稳定, 连续 3 次不变
-                # 就会把回显当结论提前返回(实测 31+17 返回了任务原文而不是 48)。
+                # 候选必须是去噪后的**正文**(避免把回显/思考过程当结论)。
                 cand = _clean_segment(seg, marker)
-            # 上游报错卡(2026-12-13 实测: 输入超上下文 → 「上下文长度已超过最大
-            # 限制。 (4026)」): 本轮不会有正文了, 立刻报错, 不干等到超时。
-            if sd.get("error") and not streaming:
-                raise RuntimeError("Trae 本轮报错, 任务未执行: %s"
-                                   % str(sd.get("error"))[:140])
-            # 手动终止态(2026-12-13 实测): 停止后按稳定判停还要再等 15s 以上 ——
-            # 停止后 20s 驱动仍未返回, 期间同一执行体的下一个任务进不来。看到
-            # 终止态就立刻收尾: 已生成的正文照常返回, 一个字都没有则明确报错。
-            if sd.get("aborted") and not sd.get("streaming"):
-                if cand:
-                    best = cand
+            # beta.3 B3-01: 统一经由 result_judge 判定(等待提问/错误/手动终止/
+            # 完成卡/稳定正文/超时) — 不再在驱动内散落多套字符串判断。
+            res = judge.observe(_trae_turn_snapshot(sd, cand))
+            status = res.get("status")
+            if status == "waiting_user":
+                err = RuntimeError(
+                    "Trae 正在等你回答它的提问(ask-user), 本轮无法自动完成; "
+                    "请到 Trae 面板回答或结束后重试")
+                err.waiting_user = True
+                err.error_code = "ASK_USER"
+                raise err
+            if status == "failed":
+                if sd.get("error") and not streaming:
+                    raise RuntimeError("Trae 本轮报错, 任务未执行: %s"
+                                       % str(sd.get("error"))[:140])
+                # 候选正文内的异常标记: 交由下方统一的异常标记检查抛错,
+                # 保持既有错误文案与错误码分类。
+                best = res.get("text") or cand
+                finished_ok = True
+                break
+            if status == "stopped":
+                if res.get("text"):
+                    best = res.get("text")
+                    finished_ok = True
                     break
                 raise RuntimeError("Trae 本轮已被手动终止输出, 没有生成正文")
-            if cand and cand == prev_cand:
-                stable += 1
-            else:
-                stable = 0
-            prev_cand = cand
-            last_cand = cand
-            # 完成判定 = 不再流式 + 正文连续 3 次(15s)不变。旧条件还要求
-            # 「marker 在 900 字尾部窗口里」, 回复一长就永远不成立(1500 字短文
-            # 实测必超时); 现在锚定用的是本轮全文, 没有任务回显就锚不到、
-            # cand 为空, 同样不会误判。
-            # 流式标记迟迟不消失时不无限等: 正文 8 次(40s)不变也接受
-            if stable >= 3 and (not streaming or stable >= 8):
-                best = cand
+            if status == "done":
+                best = res.get("text") or cand
+                finished_ok = True
                 break
-        best = best or last_cand
-        if not best:
-            raise RuntimeError("Trae 在 %ss 内未采集到回复(任务可能已提交, "
-                               "请在 Trae 面板核对)" % int(timeout))
-        # v1.1.4: 额度/异常识别 —— 只对**锚定段**判定(2026-11-29 教训:
-        # 历史里的旧失败文本会污染全量判定,把有额度的账号误报没额度)
+            if cand:
+                last_cand = cand
+            # 保留旧流式兜底: 正文 8 次(40s)不变也接受(防止流式标记迟迟不消失)。
+            if (streaming and cand and judge.stable_count >= 8):
+                best = cand
+                finished_ok = True
+                break
+        if not finished_ok:
+            cand_last = best or last_cand or judge.last_candidate
+            jr = result_judge.timeout_result(cand_last)
+            if jr.get("status") == "uncertain" and (jr.get("text") or cand_last):
+                raise result_judge.PartialTimeout(
+                    "Trae 在 %ss 内未完成，仅采集到部分正文" % int(timeout),
+                    partial_text=jr.get("text") or cand_last,
+                    error_code=jr.get("error_code") or "TIMEOUT",
+                    uncertain=True)
+            if not cand_last:
+                raise RuntimeError("Trae 在 %ss 内未采集到回复(任务可能已提交, "
+                                   "请在 Trae 面板核对)" % int(timeout))
+            best = cand_last
+        # v1.1.4: 异常识别 —— 只对**锚定段**判定(2026-11-29 教训: 历史里的旧失败
+        # 文本会污染全量判定)。已移除裸 insufficient 关键词：正常英文回答里也可能
+        # 出现该词，不能把普通正文误判为失败（B3-01 评审 P1）。
         low = best.lower()
         for mark in ("out of credits", "not enough credits",
-                     "abnormally stopped", "insufficient",
+                     "abnormally stopped",
                      # 2026-12-12 实测: 平台检测到模型循环会中断请求; 积分不够时
                      # 完成卡里是一整段会员升级广告 —— 这些都是失败状态, 不能
                      # 当成任务回复返回
@@ -808,6 +857,7 @@ async def _select_model_async(name: str) -> str:
     import websockets
     url = await _page_url()
     async with websockets.connect(url, open_timeout=10, max_size=20 * 1024 * 1024) as ws:
+        await _trae_focus_emulate(ws)
         eid = [0]
 
         async def call(method, params=None):
@@ -837,30 +887,36 @@ async def _select_model_async(name: str) -> str:
         await asyncio.sleep(0.4)
         # 1) 找模型芯片(v1.1.9:用实测确认的精确类名 icd-model-select-trigger,
         #    兜底才用品牌词扫描 —— 之前按 y 坐标+品牌猜,会点到工具栏容器)
-        chip = await call("Runtime.evaluate", {
-            "expression": """
-                (() => {
-                  const vis = e => e.offsetParent !== null;
-                  let e = document.querySelector('button.icd-model-select-trigger');
-                  if (!e || !vis(e)) {
-                    const brand = /^(Seed-|Sonus|DeepSeek|GLM-|Kimi|Doubao|Qwen|MiMo|MiniMax|Step-)/i;
-                    const hits = [...document.querySelectorAll('button,div,span')].filter(x => {
-                      if (!vis(x)) return false;
-                      const t = (x.innerText || '').trim();
-                      const r = x.getBoundingClientRect();
-                      return t && t.length < 40 && r.y > 400 && brand.test(t)
-                          && r.width > 30 && r.width < 400 && r.height > 12 && r.height < 70;
-                    });
-                    hits.sort((a, b) => b.getBoundingClientRect().y - a.getBoundingClientRect().y);
-                    e = hits[0];
-                  }
-                  if (!e) return null;
-                  const r = e.getBoundingClientRect();
-                  return JSON.stringify({text: (e.innerText || '').trim(),
-                                         x: Math.round(r.x + r.width / 2),
-                                         y: Math.round(r.y + r.height / 2)});
-                })()
-            """, "returnByValue": True})
+        # 冷启动/新任务刚渲染时芯片可能晚出现，轮询至多 15s 避免误报 MODEL_SWITCH_FAIL。
+        chip = None
+        for _ in range(15):
+            chip = await call("Runtime.evaluate", {
+                "expression": """
+                    (() => {
+                      const vis = e => e.offsetParent !== null;
+                      let e = document.querySelector('button.icd-model-select-trigger');
+                      if (!e || !vis(e)) {
+                        const brand = /^(Seed-|Sonus|DeepSeek|GLM-|Kimi|Doubao|Qwen|MiMo|MiniMax|Step-)/i;
+                        const hits = [...document.querySelectorAll('button,div,span')].filter(x => {
+                          if (!vis(x)) return false;
+                          const t = (x.innerText || '').trim();
+                          const r = x.getBoundingClientRect();
+                          return t && t.length < 40 && r.y > 400 && brand.test(t)
+                              && r.width > 30 && r.width < 400 && r.height > 12 && r.height < 70;
+                        });
+                        hits.sort((a, b) => b.getBoundingClientRect().y - a.getBoundingClientRect().y);
+                        e = hits[0];
+                      }
+                      if (!e) return null;
+                      const r = e.getBoundingClientRect();
+                      return JSON.stringify({text: (e.innerText || '').trim(),
+                                             x: Math.round(r.x + r.width / 2),
+                                             y: Math.round(r.y + r.height / 2)});
+                    })()
+                """, "returnByValue": True})
+            if chip:
+                break
+            await asyncio.sleep(1.0)
         if not chip:
             raise RuntimeError("未找到 Trae 模型芯片")
         c0 = json.loads(chip)
@@ -1170,6 +1226,7 @@ async def _trae_product_op_async(model: str | None, kind: str | None, target,
                 "%s 在当前 Trae 方案里带锁/受限：%s；客户端不显示档位浮层，"
                 "换一个可用模型再读" % (model, locked))
         async with websockets.connect(url, open_timeout=10, max_size=20 * 1024 * 1024) as ws:
+            await _trae_focus_emulate(ws)
             eid = [0]
 
             async def call(method, params=None):
@@ -1518,8 +1575,14 @@ async def _ensure_visible_async(call) -> str:
     2026-12-12 实测根因: 窗口最小化(或被完全遮挡)时 visibilityState='hidden',
     Trae 前端停止重绘 —— 任务实际已提交并完成, 但输入框/消息列表/任务列表的
     DOM 全程是旧快照, 表现为「发送未生效」「SOLO 收不到回复」「附件菜单点不开」。
-    还原窗口后同一会话立即可读。之前归因于 SOLO 视图适配是错的。
+    2026-12-19 修复: 优先 CDP Emulation.setFocusEmulationEnabled 让后台隐藏页
+    恢复 visible(不抢 OS 前台/不置顶); 仅当模拟无效时才还原/前置窗口。
     """
+    try:
+        await call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        await asyncio.sleep(0.15)
+    except Exception:
+        pass
     if await _page_visible(call):
         return "visible"
     _restore_window(activate=False)
@@ -1869,6 +1932,56 @@ def visibility() -> dict:
     alive = cdp_alive(timeout=0.8)
     visible = bool(winproc.find_window(exe)) if (running or alive) else False
     return {"running": running or alive, "cdp": alive, "visible": visible}
+
+
+def set_mode(mode: str) -> str:
+    """切换 Trae 窗口形态: IDE / SOLO / Agent(打开 Agent 侧入口)。
+
+    2026-12-20 实机观察: 标题栏 `.icube-mode-tab-item-ide/solo` 是窗口形态切换;
+    `v2-agent-entry-btn` 是 Agent 入口。这里只通过 CDP 点击并返回 clicked，
+    不谎称已验证激活态（Trae 的 active class 不稳定，需产品后续提供可判定信号）。
+    """
+    key = (mode or "").strip().lower()
+    sel = {"ide": ".icube-mode-tab-item-ide",
+           "solo": ".icube-mode-tab-item-solo",
+           "agent": ".v2-agent-entry-btn"}.get(key)
+    if not sel:
+        raise RuntimeError("Trae 不支持的窗口形态: %s(可选 IDE/SOLO/Agent)" % mode)
+
+    async def _go():
+        import websockets
+        url = await _page_url()
+        async with websockets.connect(url, open_timeout=10,
+                                      max_size=20 * 1024 * 1024) as ws:
+            await _trae_focus_emulate(ws)
+            eid = [0]
+
+            async def call(method, params=None):
+                eid[0] += 1
+                await ws.send(json.dumps({"id": eid[0], "method": method,
+                                          "params": params or {}}))
+                while True:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                    if m.get("id") == eid[0]:
+                        return m.get("result") or {}
+
+            async def ev(expr):
+                r = await call("Runtime.evaluate",
+                               {"expression": expr, "returnByValue": True})
+                return (r.get("result") or {}).get("value")
+
+            exists = await ev("!!document.querySelector(%s)" % json.dumps(sel))
+            if not exists:
+                raise RuntimeError("Trae 模式入口不存在: %s" % sel)
+            await ev("(()=>{const e=document.querySelector(%s);"
+                     "if(!e)return 'none';e.click();return 'clicked';})()"
+                     % json.dumps(sel))
+            await asyncio.sleep(1.2)
+            return "clicked:" + mode
+
+    with _trae_lock:
+        ensure_trae()
+        return asyncio.run(_go())
 
 
 def new_task() -> bool:

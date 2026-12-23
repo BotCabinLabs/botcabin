@@ -1,0 +1,318 @@
+{
+  "version": 2,
+  "updated_at": "2026-12-18",
+  "items": [
+    {
+      "id": "workbuddy",
+      "name": "WorkBuddy",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "cdp",
+      "aliases": [
+        "workbuddy"
+      ],
+      "process_names": [
+        "WorkBuddy-app.exe",
+        "WorkBuddy.exe"
+      ],
+      "install_dirs": [
+        "WorkBuddy",
+        "WorkBuddy AI"
+      ],
+      "notes": "日常办公与写作桌面 AI 助手。"
+    },
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "cb",
+      "aliases": [
+        "codebuddy",
+        "codebuddy cn"
+      ],
+      "process_names": [
+        "CodeBuddy CN.exe",
+        "CodeBuddy.exe"
+      ],
+      "install_dirs": [
+        "CodeBuddy CN",
+        "CodeBuddy"
+      ],
+      "notes": "桌面 AI 编程助手。"
+    },
+    {
+      "id": "trae",
+      "name": "Trae CN",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "trae",
+      "aliases": [
+        "trae",
+        "trae cn"
+      ],
+      "process_names": [
+        "Trae CN.exe",
+        "Trae.exe"
+      ],
+      "install_dirs": [
+        "Trae CN",
+        "Trae"
+      ],
+      "notes": "AI 编程与代码协作桌面应用。"
+    },
+    {
+      "id": "qwenwork",
+      "name": "千问办公",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "qwenwork",
+      "aliases": [
+        "qwenwork",
+        "qwen work",
+        "qwenworkcn",
+        "千问办公",
+        "qoderwork"
+      ],
+      "process_names": [
+        "QwenWorkCN.exe",
+        "QwenWork.exe"
+      ],
+      "install_dirs": [
+        "QwenWorkCN",
+        "QwenWork"
+      ],
+      "notes": "千问办公桌面 AI 助手，适合办公、长文与文档任务。"
+    },
+    {
+      "id": "doubao",
+      "name": "豆包",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "doubao",
+      "aliases": [
+        "doubao",
+        "豆包"
+      ],
+      "process_names": [
+        "Doubao.exe"
+      ],
+      "install_dirs": [
+        "Doubao"
+      ],
+      "registry_keywords": [
+        "豆包",
+        "doubao"
+      ],
+      "notes": "豆包桌面版 AI 助手，适合日常问答、写作与规划。"
+    },
+    {
+      "id": "doubaowork",
+      "name": "豆包工作",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "doubaowork",
+      "aliases": [
+        "doubaowork",
+        "doubao work",
+        "豆包工作"
+      ],
+      "process_names": [
+        "DoubaoWork.exe"
+      ],
+      "install_dirs": [
+        "DoubaoWork"
+      ],
+      "registry_keywords": [
+        "doubaowork",
+        "豆包工作"
+      ],
+      "notes": "豆包工作桌面版 AI 助手，偏工作任务与文档处理。"
+    },
+    {
+      "id": "deepseek-harness",
+      "name": "DeepSeek Harness",
+      "kind": "cli",
+      "status": "supported",
+      "mode": "plugin",
+      "plugin": "deepseek-harness.plugin.json",
+      "driver": "module:dsh_driver",
+      "aliases": [
+        "deepseek harness",
+        "deepseek-harness",
+        "dsh"
+      ],
+      "commands": [
+        "dsh"
+      ],
+      "install_dirs": [
+        "DeepSeek Harness",
+        "DeepSeek-Harness"
+      ],
+      "registry_keywords": [
+        "deepseek harness"
+      ],
+      "dirs_home": [
+        ".dsh"
+      ],
+      "notes": "DeepSeek Harness，本地 AI 编程与日常任务执行体。"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "kind": "cli",
+      "status": "supported",
+      "mode": "plugin",
+      "plugin": "opencode.plugin.json",
+      "driver": "module:opencode_driver",
+      "aliases": [
+        "opencode",
+        "open-code"
+      ],
+      "commands": [
+        "opencode",
+        "opencode2"
+      ],
+      "install_dirs": [
+        "OpenCode",
+        "opencode"
+      ],
+      "dirs_home": [
+        ".config/opencode",
+        ".opencode",
+        ".local/share/opencode"
+      ],
+      "npm_packages": [
+        "@opencode/cli",
+        "opencode-ai"
+      ],
+      "notes": "开源 AI 编程代理，使用本机已安装的 OpenCode。"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "claude"
+      ],
+      "dirs_home": [
+        ".claude"
+      ],
+      "npm_packages": [
+        "@anthropic-ai/claude-code"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "codex-cli",
+      "name": "Codex CLI",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "codex"
+      ],
+      "dirs_home": [
+        ".codex"
+      ],
+      "npm_packages": [
+        "@openai/codex"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "gemini"
+      ],
+      "dirs_home": [
+        ".gemini"
+      ],
+      "npm_packages": [
+        "@google/gemini-cli"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "cursor-agent",
+      "name": "Cursor Agent",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "cursor-agent",
+        "cursor"
+      ],
+      "dirs_home": [
+        ".cursor"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "aider",
+      "name": "Aider",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "aider"
+      ],
+      "dirs_home": [
+        ".aider"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "kind": "cli",
+      "status": "watchlist",
+      "commands": [
+        "ollama"
+      ],
+      "dirs_home": [
+        ".ollama"
+      ],
+      "install_dirs": [
+        "Ollama"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "lm-studio",
+      "name": "LM Studio",
+      "kind": "gui",
+      "status": "watchlist",
+      "install_dirs": [
+        "LM Studio"
+      ],
+      "registry_keywords": [
+        "lm studio"
+      ],
+      "dirs_home": [
+        ".lmstudio"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    },
+    {
+      "id": "cherry-studio",
+      "name": "Cherry Studio",
+      "kind": "gui",
+      "status": "watchlist",
+      "install_dirs": [
+        "Cherry Studio"
+      ],
+      "registry_keywords": [
+        "cherry studio"
+      ],
+      "notes": "已列入支持表，暂未适配；可被发现。"
+    }
+  ]
+}

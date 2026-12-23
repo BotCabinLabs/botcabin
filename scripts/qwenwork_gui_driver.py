@@ -10,13 +10,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import ctypes.wintypes as w
 import functools
+import http.client
+import json
 import re
 import subprocess
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 # pywin32 是开发机上的便利库; 离线完整包只内置 websockets, 没有 pywin32。
@@ -38,6 +42,7 @@ except Exception:  # Pillow 是可选依赖；无它时跳过芯片像素检测
     ImageGrab = None
 
 import win_ocr
+import result_judge
 
 # Pillow 9.1+ 在 Image.Resampling 下, 旧版直接挂在 Image 上
 _RESAMPLE = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1) if Image else 1
@@ -51,13 +56,717 @@ _u.SetWindowPos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
 _u.SetWindowPos.restype = w.BOOL
 
 
-def _set_topmost(hwnd: int, on: bool = True) -> bool:
-    """临时把窗口抬到 topmost 带(或恢复); 失败返回 False, 不抛。"""
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_SWP_NOMOVE_NOSIZE_NOACTIVATE = 0x0001 | 0x0002 | 0x0010
+
+
+def _clear_topmost(hwnd: int) -> None:
+    """只撤销遗留的 TOPMOST；驱动自身不再把窗口设为置顶。"""
     try:
-        return bool(_u.SetWindowPos(hwnd, -1 if on else -2, 0, 0, 0, 0,
-                                    0x0001 | 0x0002))
+        ex = _u.GetWindowLongW(int(hwnd), _GWL_EXSTYLE)
+        if ex & _WS_EX_TOPMOST:
+            _u.SetWindowPos(int(hwnd), -2, 0, 0, 0, 0,
+                            _SWP_NOMOVE_NOSIZE_NOACTIVATE)
+    except Exception:
+        pass
+
+
+def _is_topmost(hwnd: int) -> bool:
+    try:
+        return bool(_u.GetWindowLongW(int(hwnd), _GWL_EXSTYLE) & _WS_EX_TOPMOST)
     except Exception:
         return False
+
+
+# ---------------- Electron CDP 免焦点路径（端口固定 127.0.0.1:9228） ----------------
+_QW_CDP_HOST = "127.0.0.1"
+_QW_CDP_PORT = 9228
+
+
+def _cdp_page_ws() -> str | None:
+    """读取本机 QwenWork DevTools 页面 websocket；不可用返回 None。"""
+    try:
+        conn = http.client.HTTPConnection(_QW_CDP_HOST, _QW_CDP_PORT, timeout=2.0)
+        try:
+            conn.request("GET", "/json/list", headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return None
+            raw = resp.read(2 * 1024 * 1024)
+        finally:
+            conn.close()
+        pages = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(pages, list):
+            return None
+        for p in pages:
+            if not isinstance(p, dict) or p.get("type") != "page":
+                continue
+            u = str(p.get("webSocketDebuggerUrl") or "")
+            pr = urllib.parse.urlparse(u)
+            if (pr.scheme == "ws" and pr.hostname == _QW_CDP_HOST
+                    and pr.port == _QW_CDP_PORT):
+                return u
+    except Exception:
+        return None
+    return None
+
+
+def cdp_available() -> bool:
+    return _cdp_page_ws() is not None
+
+
+async def _cdp_call_async(method: str, params: dict | None = None):
+    import websockets
+    url = _cdp_page_ws()
+    if not url:
+        raise QwenWorkGuiError("QwenWork CDP 不可用")
+    async with websockets.connect(url, open_timeout=5,
+                                  max_size=20 * 1024 * 1024) as ws:
+        # 2026-12-20: 后台被遮挡时页面 visibilityState=hidden，首单发送后
+        # 聊天区/编辑器不重绘 → 误报「聊天区未出现提示词」并落入 GUI 抢焦点。
+        # 每条连接先做 CDP 焦点模拟隐藏页可见(不改 OS 前台/置顶)。
+        try:
+            await ws.send(json.dumps({
+                "id": 0, "method": "Emulation.setFocusEmulationEnabled",
+                "params": {"enabled": True}}))
+            while True:
+                _m0 = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                if _m0.get("id") == 0:
+                    break
+        except Exception:
+            pass
+        await ws.send(json.dumps({"id": 1, "method": method,
+                                  "params": params or {}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            if m.get("id") == 1:
+                if m.get("error"):
+                    raise QwenWorkGuiError(
+                        "QwenWork CDP 调用失败: %s" % str(m["error"])[:160])
+                return m.get("result") or {}
+
+
+def _cdp_call(method: str, params: dict | None = None):
+    return asyncio.run(_cdp_call_async(method, params))
+
+
+def _cdp_eval(expr: str):
+    res = _cdp_call("Runtime.evaluate", {
+        "expression": expr, "returnByValue": True, "awaitPromise": True})
+    r = res.get("result") or {}
+    if r.get("subtype") == "error":
+        raise QwenWorkGuiError(
+            "QwenWork CDP JS 异常: %s" % str(r.get("description") or "")[:160])
+    return r.get("value")
+
+
+_CDP_CHAT_TEXT_JS = r"""
+(() => {
+  const surf = document.querySelector('.typography-chat-surface');
+  if (!surf) return '';
+  // 消息滚动容器即使在短对话不产生滚动条也带 overflow-y-auto；必须按类名选，
+  // 不能按 scrollHeight>clientHeight，否则短对话会退到 surf 把输入框占位符也读进来。
+  const divs = [...surf.querySelectorAll('div')].filter(e => {
+    const r = e.getBoundingClientRect();
+    const cls = (e.className || '').toString();
+    return r.height > 100 && r.width > 200 && cls.includes('overflow-y-auto');
+  });
+  let box = surf;
+  if (divs.length) {
+    divs.sort((a, b) => {
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+    box = divs[0];
+  }
+  return box.innerText || '';
+})()
+"""
+
+_CDP_EDITOR_JS = (
+    "(() => { const e = document.querySelector("
+    "'[contenteditable=\"true\"][role=\"textbox\"]') || "
+    "document.querySelector('[contenteditable=\"true\"]'); "
+    "return e ? 'yes' : ''; })()"
+)
+
+_CDP_EDITOR_TEXT_JS = r"""
+(() => {
+  const e = document.querySelector('[contenteditable="true"][role="textbox"]')
+        || document.querySelector('[contenteditable="true"]');
+  return e ? (e.innerText || '') : '';
+})()
+"""
+
+_CDP_EDITOR_RECT_JS = r"""
+(() => {
+  const e = document.querySelector('[contenteditable="true"][role="textbox"]')
+        || document.querySelector('[contenteditable="true"]');
+  if (!e) return '';
+  const r = e.getBoundingClientRect();
+  return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                         y: Math.round(r.y + r.height / 2)});
+})()
+"""
+
+_CDP_COMPOSER_TEXT_JS = r"""
+(() => {
+  const e = document.querySelector('[contenteditable="true"][role="textbox"]')
+        || document.querySelector('[contenteditable="true"]');
+  if (!e) return '';
+  let p = e;
+  while (p) {
+    const cls = (p.className || '').toString();
+    if (cls.includes('composer')) return p.innerText || '';
+    p = p.parentElement;
+  }
+  return (e.parentElement && e.parentElement.innerText) || '';
+})()
+"""
+
+_CDP_CLICK_NEW_TASK_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const cand = [...document.querySelectorAll('button,[role=button]')].filter(e => {
+    if (!vis(e)) return false;
+    const r = e.getBoundingClientRect();
+    if (r.x > 350 || r.width < 30 || r.width > 400 || r.height < 16 || r.height > 60)
+      return false;
+    const t = (e.innerText || '').trim();
+    return (e.getAttribute('aria-label') || '') === '新任务' || t === '新任务';
+  });
+  if (!cand.length) return 'not-found';
+  cand.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return ra.width * ra.height - rb.width * rb.height;
+  });
+  cand[0].click();
+  return 'clicked';
+})()
+"""
+
+_CDP_FOCUS_SELECT_JS = r"""
+(() => {
+  const e = document.querySelector('[contenteditable="true"][role="textbox"]')
+        || document.querySelector('[contenteditable="true"]');
+  if (!e) return 'none';
+  e.focus();
+  const r = document.createRange();
+  r.selectNodeContents(e);
+  const s = window.getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+  return 'ok';
+})()
+"""
+
+_CDP_CLICK_SEND_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const b = [...document.querySelectorAll('button')].find(e => {
+    if (!vis(e)) return false;
+    const a = (e.getAttribute('aria-label') || '') + ' ' + (e.innerText || '');
+    return /发送消息|发送/.test(a) && !e.disabled;
+  });
+  if (!b) return 'not-found';
+  b.click();
+  return 'clicked';
+})()
+"""
+
+_CDP_BOTTOM_BTNS_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  return JSON.stringify([...document.querySelectorAll('button')].filter(e => {
+    if (!vis(e)) return false;
+    const r = e.getBoundingClientRect();
+    // 排除侧栏任务列表（x<350）：新任务首页 composer 在垂直中部，不能只看 y
+    return r.width > 0 && r.height > 0 && r.x > 350;
+  }).map(e => ({t: (e.innerText || '').trim(),
+                a: (e.getAttribute('aria-label') || '').trim()})));
+})()
+"""
+
+
+def _cdp_read_chat() -> str:
+    v = _cdp_eval(_CDP_CHAT_TEXT_JS)
+    return v if isinstance(v, str) else ""
+
+
+def _cdp_new_task() -> bool:
+    r = _cdp_eval(_CDP_CLICK_NEW_TASK_JS)
+    if r != "clicked":
+        return False
+    for _ in range(8):
+        time.sleep(0.6)
+        try:
+            txt = _cdp_read_chat().strip()
+            ed = _cdp_eval(_CDP_EDITOR_JS)
+        except Exception:
+            continue
+        if not txt and ed:
+            return True
+    return False
+
+
+def _cdp_model_ok(model: str | None) -> bool:
+    if not model:
+        return True
+    want = _normalize_model(model)
+    try:
+        raw = _cdp_eval(_CDP_BOTTOM_BTNS_JS)
+        btns = json.loads(raw or "[]")
+    except Exception:
+        return False
+    for b in btns if isinstance(btns, list) else []:
+        for key in (str(b.get("a") or ""), str(b.get("t") or "")):
+            if key and _chip_has(key, want):
+                return True
+    return False
+
+
+_CDP_MODEL_CHIP_JS_TMPL = r"""
+(() => {
+  const names = __NAMES__;
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  const wanted = new Set(names.map(norm));
+  const vis = e => e.offsetParent !== null;
+  const b = [...document.querySelectorAll('button')].filter(e => {
+    if (!vis(e)) return false;
+    const r = e.getBoundingClientRect();
+    return r.x > 350 && r.width > 0 && r.height > 0;
+  }).find(e => {
+    const t = (e.innerText || '').trim();
+    const a = (e.getAttribute('aria-label') || '').trim();
+    return wanted.has(norm(t)) || wanted.has(norm(a));
+  });
+  if (!b) return '';
+  const r = b.getBoundingClientRect();
+  return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                         y: Math.round(r.y + r.height / 2),
+                         cur: (b.innerText || '').trim()});
+})()
+"""
+
+_CDP_MENU_ITEMS_JS = r"""
+(() => {
+  const vis = e => e.offsetParent !== null;
+  const out = [...document.querySelectorAll('[role=menuitem]')].filter(vis)
+    .map(e => {
+      const r = e.getBoundingClientRect();
+      const x = Math.round(r.x + r.width / 2);
+      const y = Math.round(r.y + r.height / 2);
+      const at = document.elementFromPoint(x, y);
+      return {t: (e.innerText || '').trim().replace(/\s+/g, ' '),
+              x, y,
+              ok: !!(at && (e === at || e.contains(at)))};
+    }).filter(x => x.t);
+  return JSON.stringify(out);
+})()
+"""
+
+# 2026-12-23 实测: QwenWork 2.7.1 的模型菜单是滚动列表，顶部/底部只露出一半
+# 的行 center 落在裁剪区外，按原坐标点会点到菜单容器甚至页面空白（模型一直
+# 停在「标准」）。先 scrollIntoView 把目标行滚到可视区中间，再确认 hit-test
+# 确实命中该行后才点击。
+_CDP_SCROLL_MODEL_JS = r"""
+((name) => {
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  const want = norm(name);
+  const vis = e => e.offsetParent !== null;
+  const el = [...document.querySelectorAll('[role=menuitem]')].filter(vis).find(e => {
+    const t = (e.innerText || '').trim().replace(/\s+/g, ' ');
+    return norm(t).startsWith(want);
+  });
+  if (!el) return '';
+  el.scrollIntoView({block: 'center'});
+  return 'scrolled';
+})(__NAME__)
+"""
+_CDP_MODEL_ITEM_JS = r"""
+((name) => {
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  const want = norm(name);
+  const vis = e => e.offsetParent !== null;
+  const el = [...document.querySelectorAll('[role=menuitem]')].filter(vis).find(e => {
+    const t = (e.innerText || '').trim().replace(/\s+/g, ' ');
+    return norm(t).startsWith(want);
+  });
+  if (!el) return '';
+  const r = el.getBoundingClientRect();
+  const x = Math.round(r.x + r.width / 2);
+  const y = Math.round(r.y + r.height / 2);
+  const at = document.elementFromPoint(x, y);
+  return JSON.stringify({x, y,
+    ok: !!(at && (el === at || el.contains(at))),
+    t: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80)});
+})(__NAME__)
+"""
+
+
+def _cdp_mouse_click(x: int, y: int) -> None:
+    for typ in ("mousePressed", "mouseReleased"):
+        _cdp_call("Input.dispatchMouseEvent", {
+            "type": typ, "x": int(x), "y": int(y),
+            "button": "left", "clickCount": 1})
+        time.sleep(0.08)
+
+
+def _cdp_key(key: str, vk: int) -> None:
+    for typ in ("keyDown", "keyUp"):
+        _cdp_call("Input.dispatchKeyEvent", {
+            "type": typ, "key": key, "code": key,
+            "windowsVirtualKeyCode": int(vk), "nativeVirtualKeyCode": int(vk)})
+        time.sleep(0.05)
+
+
+def _cdp_select_model(name: str) -> str:
+    """CDP 打开模型菜单并按名字点选（不抢 OS 焦点）。"""
+    want = _normalize_model(name)
+    if want not in _MODEL_INDEX:
+        raise QwenWorkGuiError(
+            "GUI 模型菜单无此模型(CDP): %s" % str(name)[:40])
+    if _cdp_model_ok(want):
+        return "already:" + want
+    _cdp_escape_menu()
+    time.sleep(0.2)
+    raw = _cdp_eval(_CDP_MODEL_CHIP_JS_TMPL.replace(
+        "__NAMES__", json.dumps(_GUI_MODELS, ensure_ascii=False)))
+    if not raw:
+        raise QwenWorkGuiError("找不到千问办公模型芯片(CDP)")
+    p = json.loads(raw)
+    _cdp_mouse_click(p["x"], p["y"])
+    name_js = json.dumps(want, ensure_ascii=False)
+    hit = None
+    for attempt in range(8):
+        time.sleep(0.45)
+        if attempt in (0, 2, 4):
+            try:
+                _cdp_eval(_CDP_SCROLL_MODEL_JS.replace("__NAME__", name_js))
+            except Exception:
+                pass
+            time.sleep(0.4)
+        try:
+            raw_hit = _cdp_eval(_CDP_MODEL_ITEM_JS.replace("__NAME__", name_js))
+            it = json.loads(raw_hit) if raw_hit else None
+        except Exception:
+            it = None
+        if it and it.get("ok"):
+            hit = it
+            break
+        if not it:
+            # 菜单可能被残留浮层/动画收掉，重新点芯片打开后再滚一次
+            _cdp_escape_menu()
+            time.sleep(0.2)
+            _cdp_mouse_click(p["x"], p["y"])
+    if not hit:
+        _cdp_escape_menu()
+        raise RuntimeError("模型下拉里没有匹配 %s(CDP)" % want)
+    _cdp_mouse_click(hit["x"], hit["y"])
+    time.sleep(0.6)
+    try:
+        _cdp_key("Escape", 27)  # 收起可能残留的菜单
+    except Exception:
+        pass
+    for _ in range(8):
+        time.sleep(0.3)
+        if _cdp_model_ok(want):
+            return "verified:" + want
+    raise RuntimeError("模型切换未验证: 芯片仍不是 %s(CDP)" % want)
+
+
+# QwenWork 2.7.1 起，指定模型行悬浮会展开「思考强度」子菜单（低/自动/高）。
+# 芯片只显示模型名，档位要从子菜单的 aria-checked 回读。
+_QWEN_EFFORT_ZH = {"low": "低", "auto": "自动", "high": "高"}
+_QWEN_EFFORT_EN = {v: k for k, v in _QWEN_EFFORT_ZH.items()}
+_QWEN_EFFORT_MODELS_NO_CTRL = ("标准", "高级", "Ling-3.1-Flash")
+
+_CDP_SUBMENU_JS = r"""
+(() => {
+  const menus = [...document.querySelectorAll('[role=menu]')];
+  const sub = menus.find(m => m.querySelector('[role=group][aria-label="思考强度"]'));
+  if (!sub) return '';
+  const g = sub.querySelector('[role=group][aria-label="思考强度"]');
+  const opts = [...g.querySelectorAll('[role=menuitemradio]')].map(e => {
+    const r = e.getBoundingClientRect();
+    const x = Math.round(r.x + r.width / 2);
+    const y = Math.round(r.y + r.height / 2);
+    const at = document.elementFromPoint(x, y);
+    return {t: (e.innerText || '').trim(),
+            x, y,
+            checked: e.getAttribute('aria-checked') === 'true',
+            ok: !!(at && (e === at || e.contains(at)))};
+  });
+  return JSON.stringify({title: sub.getAttribute('aria-label') || '', opts});
+})()
+"""
+
+
+def _cdp_current_model() -> str:
+    try:
+        btns = json.loads(_cdp_eval(_CDP_BOTTOM_BTNS_JS) or "[]")
+    except Exception:
+        return ""
+    for b in btns if isinstance(btns, list) else []:
+        for key in (str(b.get("t") or ""), str(b.get("a") or "")):
+            if not key:
+                continue
+            for m in _GUI_MODELS:
+                if _chip_has(key, m):
+                    return m
+    return ""
+
+
+def _cdp_open_model_submenu(model: str) -> dict:
+    """打开模型菜单并把 model 行 hover 出思考强度子菜单。"""
+    want = _normalize_model(model)
+    _cdp_escape_menu()
+    time.sleep(0.2)
+    raw = _cdp_eval(_CDP_MODEL_CHIP_JS_TMPL.replace(
+        "__NAMES__", json.dumps(_GUI_MODELS, ensure_ascii=False)))
+    if not raw:
+        raise QwenWorkGuiError("找不到千问办公模型芯片(CDP)")
+    chip = json.loads(raw)
+    _cdp_mouse_click(chip["x"], chip["y"])
+    name_js = json.dumps(want, ensure_ascii=False)
+    it = None
+    try:
+        for attempt in range(6):
+            time.sleep(0.45)
+            if attempt in (0, 2, 4):
+                try:
+                    _cdp_eval(_CDP_SCROLL_MODEL_JS.replace("__NAME__", name_js))
+                except Exception:
+                    pass
+                time.sleep(0.4)
+            raw_hit = _cdp_eval(_CDP_MODEL_ITEM_JS.replace("__NAME__", name_js))
+            cand = json.loads(raw_hit) if raw_hit else None
+            if cand and cand.get("ok"):
+                it = cand
+                break
+            if attempt == 3:
+                _cdp_mouse_click(chip["x"], chip["y"])
+        if not it:
+            raise RuntimeError("模型菜单里没有可点击的 %s(CDP)" % want)
+        _cdp_call("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": int(it["x"]), "y": int(it["y"]),
+            "button": "none"})
+        for _ in range(8):
+            time.sleep(0.35)
+            raw_sub = _cdp_eval(_CDP_SUBMENU_JS)
+            if raw_sub:
+                sub = json.loads(raw_sub)
+                if sub.get("opts"):
+                    return sub
+        raise RuntimeError("模型 %s 没有思考强度子菜单(CDP)" % want)
+    except Exception:
+        try:
+            _cdp_key("Escape", 27)
+        except Exception:
+            pass
+        try:
+            _cdp_key("Escape", 27)
+        except Exception:
+            pass
+        raise
+
+
+def _cdp_escape_menu() -> None:
+    try:
+        _cdp_key("Escape", 27)
+        time.sleep(0.18)
+        _cdp_key("Escape", 27)
+    except Exception:
+        pass
+
+
+def _cdp_pick_submenu_option(model: str, zh: str) -> dict:
+    # 每次尝试都重新打开/回读；未命中就再点一次（动画中偶发首次点击未生效）
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.35)
+        sub = _cdp_open_model_submenu(model)
+        opt = None
+        for o in sub.get("opts") or []:
+            if str(o.get("t") or "").strip() == zh:
+                opt = o
+                break
+        if not opt:
+            raise RuntimeError("模型 %s 的思考强度菜单没有「%s」" % (model, zh))
+        if opt.get("checked"):
+            _cdp_escape_menu()
+            return {"already": attempt == 0, "t": zh}
+        if not opt.get("ok"):
+            _cdp_escape_menu()
+            if attempt == 4:
+                raise RuntimeError("模型 %s 的思考强度选项不可点击(CDP)" % model)
+            continue
+        _cdp_mouse_click(opt["x"], opt["y"])
+        time.sleep(0.65)
+        _cdp_escape_menu()
+    raise RuntimeError("思考强度切换未验证: %s 仍不是 %s(CDP)" % (model, zh))
+
+
+def select_thinking_level(level: str, model: str | None = None) -> dict:
+    """切 QwenWork 2.7.1 模型的思考强度（low/auto/high 或 低/自动/高）。"""
+    raw = str(level or "").strip()
+    en = raw.lower() if raw.lower() in _QWEN_EFFORT_ZH else None
+    if en is None:
+        en = _QWEN_EFFORT_EN.get(raw)
+    if en is None:
+        raise RuntimeError("千问办公不认识的思考强度: %s" % level)
+    zh = _QWEN_EFFORT_ZH[en]
+    model = _normalize_model(model) if model else _cdp_current_model()
+    if not model:
+        raise QwenWorkGuiError("读不到千问办公当前模型芯片(CDP)")
+    if model not in _MODEL_INDEX:
+        raise QwenWorkGuiError("GUI 模型菜单无此模型(CDP): %s" % model)
+    if model in _QWEN_EFFORT_MODELS_NO_CTRL:
+        raise RuntimeError("模型 %s 没有思考强度控件" % model)
+    if not _cdp_model_ok(model):
+        _cdp_select_model(model)
+        time.sleep(0.4)
+    r = _cdp_pick_submenu_option(model, zh)
+    return {"model": model,
+            "thinking": {"current": zh, "level": en,
+                         "changed": True, "verified": True,
+                         "already": bool(r.get("already"))}}
+
+
+def product_params(model: str | None = None) -> dict:
+    """读 QwenWork 当前模型与思考强度（CDP；只读，不发送任务）。"""
+    if not cdp_available():
+        ensure_qwenwork()
+    cur = _cdp_current_model() or ""
+    target = _normalize_model(model) if model else cur
+    levels = [] if (not target or target in _QWEN_EFFORT_MODELS_NO_CTRL) \
+        else ["低", "自动", "高"]
+    cur_level = None
+    if levels and target in _MODEL_INDEX:
+        try:
+            sub = _cdp_open_model_submenu(target)
+            for o in sub.get("opts") or []:
+                if o.get("checked"):
+                    cur_level = str(o.get("t") or "").strip() or None
+        finally:
+            try:
+                _cdp_key("Escape", 27)
+                time.sleep(0.15)
+                _cdp_key("Escape", 27)
+            except Exception:
+                pass
+    return {"model": target or cur, "chip": cur,
+            "context": {"supported": False},
+            "thinking": {"supported": bool(levels), "current": cur_level,
+                         "levels": levels},
+            "max": {"supported": False}}
+
+
+def _cdp_attach_files(paths: list[str]) -> None:
+    """用 CDP 拖拽把本机文件放进 composer（不打开原生对话框、不抢焦点）。"""
+    import action_guard
+    for p in paths:
+        pth = Path(str(p)).resolve()
+        if not pth.is_file():
+            raise QwenWorkGuiError("附件不存在: %s" % str(pth)[:120])
+        raw = _cdp_eval(_CDP_EDITOR_RECT_JS)
+        if not raw:
+            raise QwenWorkGuiError("附件没有出现在输入框(CDP 未找到输入区)")
+        pt = json.loads(raw)
+        data = {
+            "items": [{"mimeType": "text/plain", "data": pth.name}],
+            "files": [str(pth)],
+            "dragOperationsMask": 1,
+        }
+        for typ in ("dragEnter", "dragOver", "drop"):
+            _cdp_call("Input.dispatchDragEvent", {
+                "type": typ, "x": int(pt["x"]), "y": int(pt["y"]),
+                "data": data})
+            time.sleep(0.12)
+        needle = action_guard.attachment_needle(str(pth))
+        seen = False
+        for _ in range(12):
+            time.sleep(0.35)
+            txt = re.sub(r"\s+", "", str(_cdp_eval(_CDP_COMPOSER_TEXT_JS) or ""))
+            if needle and needle in txt:
+                seen = True
+                break
+        if not seen:
+            raise QwenWorkGuiError("附件没有出现在输入框(CDP 回显校验失败)")
+        time.sleep(0.35)
+    time.sleep(1.0)
+
+
+def _cdp_send_prompt(prompt: str, pre_chat: str = "") -> bool:
+    """通过 CDP 向当前对话输入并发送（不抢 OS 焦点、不选中可见文本）。"""
+    if not (prompt or "").strip():
+        raise QwenWorkGuiError("prompt 不能为空")
+    pre_norm = (pre_chat or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    focus = "none"
+    for _ in range(12):
+        focus = _cdp_eval(_CDP_FOCUS_SELECT_JS)
+        if focus == "ok":
+            break
+        time.sleep(0.35)
+    if focus != "ok":
+        raise QwenWorkGuiError("发送未生效：未找到千问办公输入框(CDP)")
+    # 优先用 CDP 原生插入（产生可信 input 事件），失败再退回 execCommand
+    try:
+        _cdp_call("Input.insertText", {"text": prompt})
+    except Exception:
+        pass
+    time.sleep(0.18)
+    ed_text = str(_cdp_eval(_CDP_EDITOR_TEXT_JS) or "")
+    if not _prompt_in_input(ed_text, prompt):
+        _cdp_eval(
+            "(() => { const e = document.querySelector("
+            "'[contenteditable=\"true\"][role=\"textbox\"]') || "
+            "document.querySelector('[contenteditable=\"true\"]'); "
+            "if (!e) return 'none'; e.focus(); "
+            "document.execCommand('selectAll', false, null); "
+            "document.execCommand('insertText', false, %s); "
+            "return 'ok'; })()" % json.dumps(prompt, ensure_ascii=False))
+        time.sleep(0.18)
+        ed_text = str(_cdp_eval(_CDP_EDITOR_TEXT_JS) or "")
+    if not _prompt_in_input(ed_text, prompt):
+        raise QwenWorkGuiError(
+            "输入框回显校验失败：提示词未落入输入框(CDP，读到 %d 字)" % len(ed_text))
+
+    def _sent() -> bool:
+        try:
+            chat = _cdp_read_chat().replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            return False
+        return _find_prompt_anchor(chat, prompt, pre_chat=pre_norm) >= 0
+
+    _cdp_eval(_CDP_CLICK_SEND_JS)
+    for _ in range(12):
+        time.sleep(0.5)
+        if _sent():
+            return True
+    # 兜底：向页面派发 Enter（CDP 输入事件不依赖前台窗口）
+    try:
+        for typ in ("keyDown", "keyUp"):
+            _cdp_call("Input.dispatchKeyEvent", {
+                "type": typ, "key": "Enter", "code": "Enter",
+                "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+    except Exception:
+        pass
+    for _ in range(16):
+        time.sleep(0.5)
+        if _sent():
+            return True
+    raise QwenWorkGuiError("发送未生效：聊天区未出现本次提示词(CDP 发送后校验失败)")
+
+
+def _set_topmost(hwnd: int, on: bool = False) -> bool:
+    """兼容旧调用名：只允许撤销置顶，禁止再把 QwenWork 设成 TOPMOST。"""
+    if on:
+        _clear_topmost(hwnd)
+        return False
+    _clear_topmost(hwnd)
+    return True
 
 
 class QwenWorkGuiError(RuntimeError):
@@ -131,40 +840,35 @@ def _rect(hwnd: int) -> tuple[int, int, int, int]:
 
 
 def _focus(hwnd: int) -> None:
-    """可靠前置；失败必须抛错，绝不把键鼠发到别的窗口。"""
+    """把窗口带到前台一次（仅显式操作开始时）；绝不置顶、不点标题栏硬抢。
+
+    2026-12-19 用户反馈: 旧实现会在轮询/点击里反复 SetForegroundWindow，
+    还通过 TOPMOST 抢到最上层且异常时不撤销，导致用户切到别的窗口后
+    每 3 秒被抢回。现在仅温和激活一次；仍失败就安全让出交回调度器重试。
+    """
+    _clear_topmost(hwnd)
     if win32gui.GetForegroundWindow() == hwnd:
         return
-    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    time.sleep(0.3)
+    if win32gui.IsIconic(hwnd):
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            time.sleep(0.35)
+        except Exception:
+            pass
     try:
         win32gui.BringWindowToTop(hwnd)
         win32gui.SetForegroundWindow(hwnd)
     except Exception:
         pass
-    time.sleep(0.5)
+    time.sleep(0.35)
     if win32gui.GetForegroundWindow() != hwnd:
-        # 最小化→恢复会重建 z-order，往往能绕开前台锁
+        # 温和的线程输入挂接（不置顶/不按 Alt/不点标题栏）
         try:
-            win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-            time.sleep(0.5)
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            time.sleep(0.5)
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if win32gui.GetForegroundWindow() != hwnd:
-        # 被其他 IDE 最大化挡住时，临时 TOPMOST 抢前台；_click 会做点击点命中检查
-        try:
-            _set_topmost(hwnd, True)
-            time.sleep(0.25)
-            # Windows 前台锁：按一下 Alt 解锁，再 AttachThreadInput 强抢
-            win32api.keybd_event(0x12, 0, 0, 0)
-            win32api.keybd_event(0x12, 0, 2, 0)
             fg = win32gui.GetForegroundWindow()
-            ft = win32process.GetWindowThreadProcessId(fg)[0]
+            ft = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
             tt = win32process.GetWindowThreadProcessId(hwnd)[0]
-            attached = bool(_u.AttachThreadInput(ft, tt, True)) if ft and tt and ft != tt else False
+            attached = bool(_u.AttachThreadInput(ft, tt, True)) \
+                if ft and tt and ft != tt else False
             try:
                 win32gui.SetForegroundWindow(hwnd)
                 _u.SetFocus(hwnd)
@@ -173,26 +877,11 @@ def _focus(hwnd: int) -> None:
                     _u.AttachThreadInput(ft, tt, False)
         except Exception:
             pass
-        time.sleep(0.5)
-    if win32gui.GetForegroundWindow() != hwnd:
-        # 最后手段：TOPMOST 后真实点标题栏激活（仍先验证点击点属于 QwenWork）
-        try:
-            _set_topmost(hwnd, True)
-            time.sleep(0.2)
-            l, t, wd, _ht = _rect(hwnd)
-            px, py = l + wd // 2, t + 12
-            if _point_is_qwenwork(hwnd, px, py):
-                _u.SetCursorPos(px, py)
-                _u.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                _u.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.4)
-        except Exception:
-            pass
+        time.sleep(0.35)
     if win32gui.GetForegroundWindow() != hwnd:
         raise QwenWorkGuiError(
-            "无法将 QwenWork 窗口置前；已中止，避免键鼠误操作其他程序")
-    # 置前成功: 立刻撤掉 topmost, 不让它长期压住用户其他窗口
-    _set_topmost(hwnd, False)
+            "检测到用户操作：QwenWork 不在前台；已安全让出，不抢焦点")
+    _clear_topmost(hwnd)
 
 
 def _window_pid(hwnd: int) -> int:
@@ -228,34 +917,29 @@ def _point_is_qwenwork(hwnd: int, x: int, y: int) -> bool:
 
 
 def _assert_qwen_focus() -> int:
-    """任何键盘/剪贴板输入前的硬检查；返回当前窗口句柄。"""
+    """任何键盘/剪贴板输入前的硬检查；只校验前台归属，绝不主动抢焦点。"""
     hwnd = _find_window()
-    if win32gui.GetForegroundWindow() != hwnd or not _hit_test_is_qwenwork(hwnd):
+    _clear_topmost(hwnd)
+    if win32gui.GetForegroundWindow() != hwnd:
         raise QwenWorkGuiError(
-            "QwenWork 不在前台或被遮挡；已中止键盘输入，避免误删其他窗口内容")
+            "检测到用户操作：QwenWork 不在前台；已安全让出，不抢焦点")
     return hwnd
 
 
 @_gui
 def _click_point(hwnd: int, px: int, py: int) -> None:
+    _clear_topmost(hwnd)
     if win32gui.GetForegroundWindow() != hwnd:
-        _focus(hwnd)
-    raised = False
+        raise QwenWorkGuiError(
+            "检测到用户操作：QwenWork 不在前台；已中止鼠标操作，不抢焦点")
     if not _point_is_qwenwork(hwnd, px, py):
-        raised = _set_topmost(hwnd, True)  # TOPMOST
-        time.sleep(0.25)
-        if not _point_is_qwenwork(hwnd, px, py):
-            raise QwenWorkGuiError(
-                "QwenWork 点击点被其他窗口遮挡；已中止，避免误点")
-    try:
-        win32api.SetCursorPos((int(px), int(py)))
-        time.sleep(0.12)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        time.sleep(0.35)
-    finally:
-        if raised:
-            _set_topmost(hwnd, False)
+        raise QwenWorkGuiError(
+            "检测到用户操作：QwenWork 点击点被其他窗口遮挡；已安全让出")
+    win32api.SetCursorPos((int(px), int(py)))
+    time.sleep(0.10)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    time.sleep(0.30)
 
 
 def _click(hwnd: int, rx: float, ry: float) -> None:
@@ -280,21 +964,32 @@ def _paste(text: str) -> None:
 @_gui
 def _copy_chat() -> str:
     hwnd = _find_window()
+    _clear_topmost(hwnd)
+    if win32gui.GetForegroundWindow() != hwnd:
+        raise QwenWorkGuiError(
+            "检测到用户操作：QwenWork 不在前台；已安全让出，不抢焦点")
     _click(hwnd, 0.53, 0.29)  # 聊天区
     _assert_qwen_focus()
+    # 先清空剪贴板：如果当前页 Ctrl+A/C 没选中/没复制成功，不能读到上一任务的
+    # 旧剪贴板内容（2026-12-19 实机：新任务第一次采集读到旧任务 XLSX-DONE）。
+    try:
+        win32clipboard.OpenClipboard()
+        win32clipboard.EmptyClipboard()
+        win32clipboard.CloseClipboard()
+    except Exception:
+        pass
     for vk, up in ((0x11, False), (0x41, False), (0x41, True),
                    (0x11, True), (0x11, False), (0x43, False),
                    (0x43, True), (0x11, True)):
         win32api.keybd_event(vk, 0, 2 if up else 0, 0)
-        time.sleep(0.04)
-    time.sleep(0.4)
-    try:
-        win32clipboard.OpenClipboard()
-        data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
-        win32clipboard.CloseClipboard()
-        return data or ""
-    except Exception:
-        return ""
+        time.sleep(0.025)
+    time.sleep(0.15)
+    text = _read_clipboard()
+    # 立刻折叠选区：Ctrl+A 只用于复制，不让任务文字一直保持全选高亮
+    win32api.keybd_event(0x27, 0, 0, 0)  # VK_RIGHT
+    win32api.keybd_event(0x27, 0, 2, 0)
+    time.sleep(0.05)
+    return text
 
 
 def _read_clipboard() -> str:
@@ -377,6 +1072,55 @@ def quota() -> dict:
     }
 
 
+_QWEN_PROGRESS_LINE_RE = re.compile(
+    r"^(?:失败\s*)?(?:"
+    r"(?:(?:运行了|编辑了|读取了|执行了)\s*\d+\s*"
+    r"(?:条命令|个文件|个工具|个步骤)(?:[，,、；;\s]+|$))+"
+    r"|工具调用已结束|思考已完成)$")
+
+
+def _is_ui_progress_line(s: str) -> bool:
+    s = (s or "").strip()
+    if not s:
+        return False
+    if s.startswith(("正在准备", "正在理解需求", "正在理解", "正在思考",
+                     "正在执行", "正在分析", "正在生成", "思考中",
+                     "停止生成", "仍在思考中")):
+        return True
+    if re.match(r"^已用\s*\d+\s*秒$", s):
+        return True
+    return bool(_QWEN_PROGRESS_LINE_RE.match(s))
+
+
+def _qwen_failed_ui() -> bool:
+    """2.7.1 实机：任务失败后底部出现「失败」+「重试/重新生成」且无停止按钮。
+    旧逻辑把它当仍在运行，一直等到超时；识别后应立即按失败返回。"""
+    try:
+        raw = _cdp_eval(_CDP_BOTTOM_BTNS_JS)
+        btns = json.loads(raw or "[]")
+    except Exception:
+        return False
+    if not isinstance(btns, list):
+        return False
+    labels = {str(b.get("t") or "").strip() for b in btns
+              if isinstance(b, dict)}
+    return ("失败" in labels
+            and ("重新生成" in labels or "重试" in labels))
+
+
+def _has_running_progress(text: str) -> bool:
+    """2.7.1 实机：运行中会出现「运行了 N 条命令 / 编辑了 N 个文件 /
+    工具调用已结束 / 思考已完成」等进度行；它们不是最终回复，也不能
+    因为两秒内文本没变就提前判完成（否则后续需求会中途打断任务）。"""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if any(m in s for m in _TRANSIENT) or _QWEN_PROGRESS_LINE_RE.match(s):
+            return True
+    return False
+
+
 def _parse_reply(text: str, prompt: str) -> str:
     # 只去行尾空白: 代码块的 4 空格缩进必须保留(2026-12-12 实测 code 阶段
     # 缩进全丢, 就是这里 strip() 把行首空格吃掉了)。过滤判断统一用 strip 后的值。
@@ -394,6 +1138,9 @@ def _parse_reply(text: str, prompt: str) -> str:
                 continue
             if s in ("复制", "分享", "点赞", "点踩", "重试", "更多操作"):
                 continue
+            # CDP 读取会包含下一轮已开始的进度行；它们不是本轮回复正文
+            if _is_ui_progress_line(s):
+                continue
             body.append(x)
         if body and prompt.strip() and body[0] == prompt.strip():
             body = body[1:]
@@ -404,9 +1151,32 @@ def _parse_reply(text: str, prompt: str) -> str:
         return ""
     joined = "\n".join(lines)
     pos = joined.rfind(p)
-    if pos < 0:
-        return ""
-    after = joined[pos + len(p):]
+    if pos >= 0:
+        after = joined[pos + len(p):]
+    else:
+        # 2026-12-19 实机修正: 长提示词被 QwenWork 折叠成「显示全部」且无
+        # 「任务已完成」行时，从本次 prompt 起点跳过折叠气泡尾部后再取回复正文。
+        at = _find_prompt_anchor(joined, p)
+        if at < 0:
+            return ""
+        seg = joined[at:]
+        cut = -1
+        for fold_kw in ("显示全部", "展开全部", "收起"):
+            kpos = seg.rfind(fold_kw)
+            if kpos >= 0:
+                cut = max(cut, kpos + len(fold_kw))
+        if cut < 0:
+            # 兜底：找 prompt 可见行在 seg 中命中的最靠后位置
+            for pl in [x.strip() for x in p.splitlines() if x.strip()]:
+                probe = pl[:24] if len(pl) >= 24 else pl
+                lpos = seg.rfind(probe)
+                if lpos >= 0:
+                    nl = seg.find("\n", lpos + len(probe))
+                    if nl >= 0:
+                        cut = max(cut, nl + 1)
+        if cut < 0:
+            return ""
+        after = seg[cut:]
     body = []
     for x in after.splitlines():
         x = x.rstrip()
@@ -415,7 +1185,9 @@ def _parse_reply(text: str, prompt: str) -> str:
             continue
         if re.match(r"^\d{1,2}:\d{2}$", s):
             continue
-        if s in ("复制", "分享", "点赞", "点踩", "重试", "更多操作"):
+        if s in ("复制", "分享", "点赞", "点踩", "重试", "更多操作", "显示全部"):
+            continue
+        if _is_ui_progress_line(s):
             continue
         body.append(x)
     return "\n".join(body).strip()
@@ -489,10 +1261,12 @@ def _find_chip_close_button(hwnd: int):
 def _right_click(hwnd: int, rx: float, ry: float) -> None:
     l, t, wd, ht = _rect(hwnd)
     px, py = int(l + wd * rx), int(t + ht * ry)
+    _clear_topmost(hwnd)
     if win32gui.GetForegroundWindow() != hwnd:
-        _focus(hwnd)
+        raise QwenWorkGuiError(
+            "检测到用户操作：QwenWork 不在前台；已中止鼠标操作，不抢焦点")
     if not _point_is_qwenwork(hwnd, px, py):
-        raise QwenWorkGuiError("QwenWork 芯片位置被遮挡；已中止")
+        raise QwenWorkGuiError("检测到用户操作：QwenWork 芯片位置被遮挡；已安全让出")
     win32api.SetCursorPos((px, py))
     time.sleep(0.12)
     win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
@@ -533,9 +1307,9 @@ def new_task() -> None:
 
 _GUI_MODELS = [
     "标准", "高级", "Qwen4-Max", "Qwen3.8-Max", "Qwen3.8-Flash",
-    "MiniMax-M4", "Step-5", "GLM-5.4", "Ling-3.1-Flash",
-    "DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro", "GLM-5.3",
-    "GLM-5.3-Flash", "Kimi-K3.1-Pro", "MiniMax-M3.1-Flash",
+    "Kimi-K3.2-Flash", "MiniMax-M4", "Step-5", "GLM-5.4",
+    "Ling-3.1-Flash", "DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro",
+    "GLM-5.3", "GLM-5.3-Flash", "Kimi-K3.1-Pro", "MiniMax-M3.1-Flash",
 ]
 _MODEL_INDEX = {m: i for i, m in enumerate(_GUI_MODELS)}
 _ALIASES = {
@@ -545,8 +1319,10 @@ _ALIASES = {
     "Qwen 4 Max": "Qwen4-Max",
     "Qwen 3.8 Max": "Qwen3.8-Max",
     "Qwen 3.8 Flash": "Qwen3.8-Flash",
+    "Kimi K3.2 Flash": "Kimi-K3.2-Flash",
     "DeepSeek V4.1 Flash": "DeepSeek-V4.1-Flash",
     "DeepSeek V4 Pro": "DeepSeek-V4-Pro",
+    "Deepseek-V4-Pro": "DeepSeek-V4-Pro",
 }
 
 
@@ -559,6 +1335,71 @@ def _key(vk: int) -> None:
     _assert_qwen_focus()
     win32api.keybd_event(vk, 0, 0, 0)
     win32api.keybd_event(vk, 0, 2, 0)
+
+
+def _prompt_in_input(got: str, prompt: str) -> bool:
+    """提示词是否真的落入输入框（忽略空白差异，容忍界面截断前 20 字）。"""
+    n = lambda s: "".join((s or "").split())
+    g, p = n(got), n(prompt)
+    if not g or not p:
+        return False
+    return p in g or (len(p) > 20 and p[:20] in g)
+
+
+def _require_fg(hwnd: int, msg: str) -> None:
+    if win32gui.GetForegroundWindow() != hwnd:
+        raise QwenWorkGuiError("检测到用户操作：" + msg)
+
+
+@_gui
+def _composer_echo(hwnd: int, rx: float, ry: float) -> str:
+    """点输入框 → Ctrl+A/C 读回输入框文本（不发送、不改内容）。"""
+    _require_fg(hwnd, "输入框回显校验时前台被切换，已中止发送")
+    _click(hwnd, rx, ry)
+    _require_fg(hwnd, "输入框回显校验时前台被切换，已中止发送")
+    try:
+        win32clipboard.OpenClipboard()
+        win32clipboard.EmptyClipboard()
+        win32clipboard.CloseClipboard()
+    except Exception:
+        pass
+    for vk, up in ((0x11, False), (0x41, False), (0x41, True), (0x11, True),
+                   (0x11, False), (0x43, False), (0x43, True), (0x11, True)):
+        win32api.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(0.04)
+    time.sleep(0.2)
+    got = _read_clipboard()
+    # 折叠全选到末尾，后续按 Enter 才会发送完整内容
+    win32api.keybd_event(0x23, 0, 0, 0)
+    win32api.keybd_event(0x23, 0, 2, 0)
+    time.sleep(0.06)
+    return got
+
+
+@_gui
+def _send_prompt_verified(hwnd: int, prompt: str, rx: float, ry: float) -> None:
+    """粘贴后回读输入框确认确实落框，再按 Enter；失败重试 2 次后中止。"""
+    _require_fg(hwnd, "投递提示词前前台被切换，已中止发送")
+    last = ""
+    for _ in range(3):
+        _click(hwnd, rx, ry)
+        _require_fg(hwnd, "投递提示词前前台被切换，已中止发送")
+        _paste(prompt)
+        time.sleep(0.12)
+        _require_fg(hwnd, "提示词粘贴后前台被切换，已中止发送")
+        last = _composer_echo(hwnd, rx, ry)
+        _require_fg(hwnd, "输入框回显校验时前台被切换，已中止发送")
+        if _prompt_in_input(last, prompt):
+            _key(0x0D)
+            time.sleep(0.35)
+            return
+        # 未落框：清掉可能残留的旧草稿，重新粘贴
+        _click(hwnd, rx, ry)
+        _ctrl_a_delete()
+        time.sleep(0.2)
+    raise QwenWorkGuiError(
+        "输入框回显校验失败：提示词未落入输入框，已放弃发送(读到 %d 字)"
+        % len(last))
 
 
 def _read_model_chip(hwnd: int) -> str | None:
@@ -936,17 +1777,35 @@ def _select_skill_inline(name: str) -> str:
         raise QwenWorkGuiError(
             "GUI 技能菜单暂无此技能: %s（可用: %s）" %
             (n, ", ".join(_SKILL_LIST)))
+    last_err = None
+    x = y = 0
+    how = ""
+    for attempt in range(2):
+        hwnd = _find_window()
+        _focus(hwnd)
+        _click(hwnd, 0.35, 0.5875)  # +
+        time.sleep(0.8)
+        _click(hwnd, 0.40, 0.396)  # 技能
+        time.sleep(1.0)
+        try:
+            x, y, how = _locate_skill_row(hwnd, n)
+            last_err = None
+            break
+        except QwenWorkGuiError as e:
+            last_err = e
+            _dismiss_overlays()
+            # 实测偶发子菜单未弹出/淡入失败(识别 0 行): 重新开菜单再试一次;
+            # 已识别出菜单但没有该技能则直接报错，不重复点。
+            if "识别到 0 行" not in str(e) and "无法识别" not in str(e):
+                raise
+            try:
+                new_task()
+            except Exception:
+                pass
+            time.sleep(1.0)
+    if last_err is not None:
+        raise last_err
     hwnd = _find_window()
-    _focus(hwnd)
-    _click(hwnd, 0.35, 0.5875)  # +
-    time.sleep(0.8)
-    _click(hwnd, 0.40, 0.396)  # 技能
-    time.sleep(1.0)
-    try:
-        x, y, how = _locate_skill_row(hwnd, n)
-    except QwenWorkGuiError:
-        _dismiss_overlays()
-        raise
     _click_point(hwnd, x, y)
     time.sleep(0.9)
     chip = _read_skill_chip(hwnd)
@@ -1067,7 +1926,84 @@ def _attach_files(paths: list[str]) -> None:
         r = native_dialog.attach_file(p, image="QwenWorkCN.exe", timeout=12)
         if not r.get("ok"):
             raise QwenWorkGuiError("附件失败: %s" % (r.get("error") or r))
-        time.sleep(2.0)
+        # 原生对话框关闭 ≠ 附件已挂上: 用户抢前台/焦点时可能丢失。回读附件
+        # 芯片像素, 确认输入框里真的出现芯片才允许后续发送。
+        seen = False
+        for _ in range(10):
+            time.sleep(0.5)
+            if win32gui.GetForegroundWindow() != hwnd:
+                raise QwenWorkGuiError(
+                    "检测到用户操作：附件回显校验时前台被切换，已中止发送")
+            try:
+                if _has_chip(hwnd):
+                    seen = True
+                    break
+            except Exception:
+                pass
+        if not seen:
+            raise QwenWorkGuiError("附件没有出现在输入框(回显校验失败)")
+        time.sleep(0.6)
+
+
+def _find_prompt_anchor(text: str, prompt: str, pre_chat: str = "") -> int:
+    """在聊天区文本中定位本次 prompt 起点（兼容 QwenWork 长提示词「显示全部」折叠）。
+
+    2026-12-19 实机教训: QwenWork 对超过 5 行的长提示词会自动折叠末尾并显示
+    「显示全部 v」，导致 text.rfind(prompt.strip()) 永远返回 -1 并在 30s 已答完的
+    任务上空等满 600s 超时。这里优先精确匹配完整 prompt，找不到时退化为高辨识度
+    首行/前几行锚点，并校验锚点不是落在 pre_chat 原样旧段里，防串读旧轮次。
+    """
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    p = (prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not t or not p:
+        return -1
+    at = t.rfind(p)
+    if at >= 0:
+        return at
+    # 长提示词被折叠（「显示全部」）或逐行渲染有微差时，用高辨识度前段锚点定位
+    plines = [x.strip() for x in p.splitlines() if x.strip()]
+    if not plines:
+        return -1
+    cands: list[str] = []
+    # 跟进路由会拼 "继续之前的任务:" / "[原任务上下文]" 前缀，优先用后续真实内容行
+    body_lines = plines[1:] if (
+        len(plines) >= 2 and (
+            plines[0].startswith("继续之前的任务")
+            or plines[0].startswith("[原任务上下文]")
+            or plines[0].startswith("以下是原任务的历史上下文")
+        )
+    ) else plines
+    if len(body_lines) >= 3:
+        cands.append("\n".join(body_lines[:3]))
+    if len(body_lines) >= 2:
+        cands.append("\n".join(body_lines[:2]))
+    if body_lines:
+        first = body_lines[0]
+        if len(first) >= 60:
+            cands.append(first[:60])
+        if len(first) >= 36:
+            cands.append(first[:36])
+        if len(first) >= 24:
+            cands.append(first[:24])
+    pre_norm = (pre_chat or "").replace("\r\n", "\n").replace("\r", "\n")
+    seen: set[str] = set()
+    for anchor in cands:
+        if len(anchor) < 20 or anchor in seen:
+            continue
+        seen.add(anchor)
+        search_end = len(t)
+        while True:
+            pos = t.rfind(anchor, 0, search_end)
+            if pos < 0:
+                break
+            # 防串读旧轮次：若锚点位置完全落在 pre_chat 旧文本相同区间内，继续往前找
+            if pre_norm and pos < len(pre_norm) and \
+                    t[pos:pos + min(len(anchor) + 40, 120)] == \
+                    pre_norm[pos:pos + min(len(anchor) + 40, 120)]:
+                search_end = pos
+                continue
+            return pos
+    return -1
 
 
 def send_and_collect(prompt: str, timeout: float = 180.0,
@@ -1075,7 +2011,8 @@ def send_and_collect(prompt: str, timeout: float = 180.0,
                      model: str | None = None,
                      skill: str | None = None,
                      follow_up: bool = False,
-                     strict_model: bool = False) -> str:
+                     strict_model: bool = False,
+                     thinking_level: str | None = None) -> str:
     """派发任务并等待回复。
 
     follow_up=True: 不新建任务, 在当前任务底部的输入框里续发 —— 同一个任务
@@ -1084,17 +2021,57 @@ def send_and_collect(prompt: str, timeout: float = 180.0,
     if not (prompt or "").strip():
         raise QwenWorkGuiError("prompt 不能为空")
     hwnd = _find_window()
+    _clear_topmost(hwnd)
+    if cdp_available():
+        if follow_up:
+            # 续聊走 CDP：不抢前台、不用剪贴板选中文本，也不会把窗口置顶
+            pre_chat = ""
+            try:
+                pre_chat = _cdp_read_chat()
+            except Exception:
+                pre_chat = ""
+            # follow_up 模型/思考档切换（2026-12-23）：不新建任务，在当前
+            # 任务底部 composer 上直接切模型和思考档，再发送续发文本。
+            if model:
+                _cdp_select_model(model)
+            if thinking_level:
+                select_thinking_level(thinking_level, model)
+            _cdp_send_prompt(prompt, pre_chat=pre_chat)
+            return _collect(hwnd, prompt, timeout, skill=skill, pre_chat=pre_chat)
+        if not skill:
+            # 普通文本/附件/显式模型新任务都走 CDP：拖拽文件 + CDP 输入/发送/读取
+            # 不打开原生文件对话框，不抢前台，不选中可见文本。
+            for _try in range(2):
+                if _cdp_new_task():
+                    if model:
+                        _cdp_select_model(model)
+                    if thinking_level:
+                        select_thinking_level(thinking_level, model)
+                    if attachments:
+                        _cdp_attach_files(attachments)
+                    _cdp_send_prompt(prompt)
+                    return _collect(hwnd, prompt, timeout, skill=skill)
+                time.sleep(1.0)
+            # CDP 路径不可用但目标不在前台: 绝不落入真实键鼠回退抢焦点
+            if win32gui.GetForegroundWindow() != hwnd:
+                raise QwenWorkGuiError(
+                    "CDP 路径未就绪且 QwenWork 不在前台；已安全中止，不抢焦点")
+    if thinking_level:
+        raise QwenWorkGuiError("千问办公思考强度切换需要 CDP 路径，已拒绝投递")
     _focus(hwnd)
     if follow_up:
         _dismiss_overlays()
+        try:
+            pre_chat = _read_chat_text()
+        except Exception:
+            pre_chat = ""
         _click(hwnd, 0.53, 0.89)   # 已有任务的 composer 在窗口底部
         _ctrl_a_delete()
         time.sleep(0.3)
         hwnd = _find_window()
         _focus(hwnd)
-        _paste(prompt)
-        _key(0x0D)
-        return _collect(hwnd, prompt, timeout, skill=skill)
+        _send_prompt_verified(hwnd, prompt, 0.53, 0.89)
+        return _collect(hwnd, prompt, timeout, skill=skill, pre_chat=pre_chat)
     new_task()
     hwnd = _find_window()
     _focus(hwnd)
@@ -1114,43 +2091,129 @@ def send_and_collect(prompt: str, timeout: float = 180.0,
         hwnd = _find_window()
         _focus(hwnd)
     composer_y = 0.59 if attachments else 0.555
-    _click(hwnd, 0.53, composer_y)  # 文本输入区（避开附件芯片行）
-    _paste(prompt)
-    # 发送按钮会随 composer 高度上下移动；Enter 是稳定入口
-    _key(0x0D)
-    time.sleep(0.4)
+    _send_prompt_verified(hwnd, prompt, 0.53, composer_y)
     return _collect(hwnd, prompt, timeout, skill=skill, pre=pre)
 
 
+def _read_chat_text() -> str:
+    """优先 CDP 读取（无焦点/无选区/后台可用），否则退回 GUI 复制。"""
+    if cdp_available():
+        try:
+            return _cdp_read_chat()
+        except Exception:
+            pass
+    return _copy_chat()
+
+
+def _qwen_turn_snapshot(text: str, *, streaming: bool = False,
+                        aborted: bool = False) -> dict:
+    """QwenWork 聊天区文本观测 -> TurnJudge 快照（B3-01 T3）。"""
+    return {
+        "streaming": bool(streaming),
+        "waiting": False,
+        "error": "",
+        "final": "",
+        "candidate_text": "" if (streaming or aborted) else str(text or ""),
+        "aborted": bool(aborted),
+        "timed_out": False,
+    }
+
+
 def _collect(hwnd: int, prompt: str, timeout: float, skill: str | None = None,
-             pre: str | None = None) -> str:
+             pre: str | None = None, pre_chat: str = "") -> str:
     """轮询聊天区文本直到本轮回复稳定; 返回解析后的回复。"""
     deadline = time.time() + timeout
+    started = time.time()
+    prompt_seen = False
     last = ""
     stable = 0
+    judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=1,
+                                   check_candidate_markers=False)
+    pre_norm = (pre_chat or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    use_cdp = cdp_available()
+    away_since = None
     while time.time() < deadline:
-        time.sleep(3)
-        text = _copy_chat()
+        time.sleep(1.5 if use_cdp else 2.5)
+        if use_cdp:
+            try:
+                if _qwen_failed_ui():
+                    raise QwenWorkGuiError(
+                        "QwenWork 任务失败（客户端界面显示「失败」卡，可重试或换执行体）")
+                text = _cdp_read_chat()
+            except QwenWorkGuiError:
+                raise
+            except Exception:
+                if cdp_available():
+                    continue
+                use_cdp = False
+                continue
+            if away_since is not None:
+                deadline += min(time.time() - away_since, max(1.0, timeout))
+                away_since = None
+        else:
+            # 非 CDP 回退：用户在使用其他窗口时不抢焦点/不点窗口，安全等到回来
+            if win32gui.GetForegroundWindow() != hwnd:
+                if away_since is None:
+                    away_since = time.time()
+                continue
+            if away_since is not None:
+                deadline += min(time.time() - away_since, max(1.0, timeout))
+                away_since = None
+            try:
+                text = _copy_chat()
+            except QwenWorkGuiError as e:
+                if "检测到用户操作" in str(e):
+                    if away_since is None:
+                        away_since = time.time()
+                    continue
+                raise
         if not text:
             continue
-        transient = any(x in text for x in _TRANSIENT)
+        # Windows 剪贴板返回 CRLF，而 prompt 用 LF；统一换行后再做 prompt 锚点
+        # 与稳定比较（2026-12-19 实机：不清会永远找不到本次 prompt 直到超时）。
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if pre_norm and text.strip() == pre_norm:
+            stable = 0
+            last = text
+            continue
+        # 必须先看到本次 prompt（支持长提示词「显示全部」折叠锚点）再判完成
+        at = _find_prompt_anchor(text, prompt, pre_chat=pre_norm)
+        if at < 0:
+            stable = 0
+            last = text
+            if not prompt_seen and time.time() - started > 25.0:
+                raise QwenWorkGuiError(
+                    "发送未生效：聊天区未出现本次提示词(已等待 25s，中止而非空转超时)")
+            continue
+        prompt_seen = True
+        cur = text[at:]
+        transient = _has_running_progress(cur)
+        explicit_done = ("任务已完成" in cur
+                         or bool(re.search(r"已完成\s*\d+", cur)))
         # 只看「本次提示词之后」的内容: 跟进时同一任务里可能有上一轮留下的
         # 「已停止」状态行, 不能把它当成本轮被停掉
-        at = text.rfind(prompt.strip())
-        cur = text[at:] if at >= 0 else ""
         # 任务被停止(本驱动 stop() 或用户在界面上手动停): 立即返回状态行, 不再
         # 等稳定, 也不把随后弹出的反馈问卷文字当成回复(2026-12-12 实测)
-        if at >= 0 and _STOPPED_MARK in cur and not transient:
-            return _STOPPED_MARK
-        done = ("任务已完成" in text or re.search(r"已完成\s*\d+", text)
-                or (prompt.strip() in text and not transient))
+        if _STOPPED_MARK in cur and not transient:
+            jr = judge.observe(_qwen_turn_snapshot("", aborted=True))
+            if jr.get("status") == "stopped":
+                # 统一 stopped 语义：不把停止状态行当普通成功回复返回
+                err = QwenWorkGuiError("QwenWork 本轮已被手动终止输出")
+                err.stopped = True
+                raise err
+        done = explicit_done or not transient
+        jr = judge.observe(_qwen_turn_snapshot(
+            text if done else "", streaming=not done))
         if done:
             if text == last:
                 stable += 1
             else:
                 stable = 0
             last = text
-            if stable >= 1:
+            # 有明确「任务已完成」行时一次稳定即可；无状态行时多等一轮，
+            # 避免 2.7.1 文本流式停顿 1.5s 被提前截断。
+            need_stable = 1 if explicit_done else 2
+            if stable >= need_stable and jr.get("status") == "done":
                 reply = _parse_reply(text, prompt)
                 if reply:
                     _verify_skill_chip(skill, pre, text, prompt)
@@ -1158,7 +2221,7 @@ def _collect(hwnd: int, prompt: str, timeout: float, skill: str | None = None,
         else:
             stable = 0
             last = text
-    # 超时：保留截图，便于定位
+    # 超时：保留截图，便于定位；若有部分正文则交给任务层「待确认」
     try:
         if ImageGrab is not None:
             l, t, wd, ht = _rect(hwnd)
@@ -1166,7 +2229,19 @@ def _collect(hwnd: int, prompt: str, timeout: float, skill: str | None = None,
                 "build/qwenwork_gui_timeout.png")
     except Exception:
         pass
-    raise QwenWorkGuiTimeout("QwenWork GUI 任务超时(%ss)" % timeout)
+    partial = ""
+    if last:
+        try:
+            partial = _parse_reply(last, prompt) or ""
+        except Exception:
+            partial = ""
+    err = QwenWorkGuiTimeout("QwenWork GUI 任务超时(%ss)" % timeout)
+    jr = result_judge.timeout_result(partial)
+    if jr.get("status") == "uncertain" and (jr.get("text") or partial):
+        err.partial_text = jr.get("text") or partial
+        err.uncertain = True
+        err.error_code = jr.get("error_code") or "TIMEOUT"
+    raise err
 
 
 # 生成中的标记 / 停止后的状态行(2026-12-12/14 实测文案)
@@ -1178,8 +2253,8 @@ _STOP_SURVEY = "为什么停止了这次任务"
 
 
 def _running():
-    """(是否仍在生成, 当前页面文本)。文本来自 Ctrl+A/Ctrl+C。"""
-    text = _copy_chat()
+    """(是否仍在生成, 当前页面文本)。优先 CDP，后台读也不抢焦点。"""
+    text = _read_chat_text()
     return any(x in text for x in _TRANSIENT), text
 
 
@@ -1195,27 +2270,127 @@ def window_alive() -> bool:
         return False
 
 
-def ensure_qwenwork() -> str:
-    """确保千问办公窗口在; 不在就用发现到的安装路径拉起(2026-12-14)。
+def visibility() -> dict:
+    """执行体概览/引导共用的只读运行态(不抢焦点)。"""
+    alive = window_alive()
+    return {"running": alive, "visible": alive, "gui": True}
 
-    之前没有这个入口, 应用一关就被巡检判成"未安装"; 发现模块会从注册表/
-    常见安装目录找 QwenWorkCN.exe。
+
+def _qwen_cdp_ui_ready() -> bool:
+    """CDP 页面 UI 就绪(编辑器或侧栏导航已渲染)；冷启动首单防误入 GUI 抢焦点。"""
+    try:
+        return bool(_cdp_eval(
+            "(()=>{const ed=document.querySelector('.tiptap.ProseMirror,"
+            "div[contenteditable=\"true\"]');"
+            "const nt=[...document.querySelectorAll('button,[role=button]')].some(e=>{"
+            "if(!e.offsetParent)return false;"
+            "const t=(e.innerText||'').trim();"
+            "return e.getAttribute('aria-label')==='新任务'||t==='新任务';});"
+            "return !!(ed && nt);})()"))
+    except Exception:
+        return False
+
+
+def _qwen_proc_count() -> int:
+    """QwenWorkCN.exe 进程数(只读, Toolhelp 快照, 不拉起 tasklist); 查不到返回 -1。"""
+    try:
+        import os
+        import winproc
+        if os.name != "nt":
+            return -1
+        return len(winproc.pids_of("QwenWorkCN.exe"))
+    except Exception:
+        return -1
+
+
+# 最近一次启动的就绪证据(KI-20261220-03): 失败时随错误一起给出, 供排障/测试读取。
+LAST_LAUNCH_DIAG: dict = {}
+
+
+def launch_diagnostics(exe: str = "", started: float = 0.0) -> dict:
+    """启动各阶段的只读证据: 安装路径/版本、进程数、CDP 端口、窗口、已等待时长。
+
+    KI-20261220-03: 冷启动偶发「千问办公启动后未找到窗口」, 但错误里没有任何阶段信息,
+    无法判断是进程没起、窗口没出来还是调试口没就绪。
+    """
+    disc: dict = {}
+    try:
+        import agent_discovery
+        disc = agent_discovery.discover().get("qwenwork") or {}
+    except Exception:
+        disc = {}
+    out = {"exe": exe or disc.get("exe") or "", "version": disc.get("version") or "",
+           "procs": _qwen_proc_count(), "cdp": bool(cdp_available()),
+           "window": bool(window_alive()),
+           "waited_s": round(time.time() - started, 1) if started else 0.0}
+    out["stage"] = ("window" if not out["window"] else
+                    ("cdp_port" if not out["cdp"] else "cdp_ui"))
+    return out
+
+
+def _diag_text(d: dict) -> str:
+    return ("启动诊断[阶段=%s]: exe=%s 版本=%s 进程数=%s CDP(:%d)=%s 窗口=%s 已等待=%.0fs"
+            % (d.get("stage"), d.get("exe") or "?", d.get("version") or "?",
+               d.get("procs"), _QW_CDP_PORT,
+               "可用" if d.get("cdp") else "不可用",
+               "有" if d.get("window") else "无", d.get("waited_s") or 0))
+
+
+def ensure_qwenwork() -> str:
+    """确保千问办公窗口/CDP UI 就绪; 不在就用发现到的安装路径拉起(2026-12-14)。
+
+    2026-12-20 冷启动修复: 旧实现窗口一出现就返回, CDP 端口/页面尚未就绪时
+    send_and_collect 会掉到真实鼠标 GUI 回退并抢前台/置顶。现在等两者都可用
+    并清掉启动期可能残留的 topmost。
     """
     if window_alive():
-        return "gui-ready"
+        for _ in range(20):
+            if cdp_available() and _qwen_cdp_ui_ready():
+                try:
+                    _clear_topmost(_find_window())
+                except Exception:
+                    pass
+                return "cdp-ready"
+            time.sleep(0.5)
+        # 窗口在但调试口不可用(例如人工启动未带参数): 必须重启才能走 CDP 免焦点
+        # 主链路；重启会自然显示窗口(冷启动属 L2，调用方测试应先 warm 再采样)。
+        import subprocess
+        try:
+            subprocess.run(["taskkill", "/IM", "QwenWorkCN.exe", "/F"],
+                           capture_output=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            pass
+        time.sleep(3)
     import os
     import agent_discovery
     exe = agent_discovery.find_exe("qwenwork")
     if not exe or not Path(exe).is_file():
         raise RuntimeError("未找到千问办公安装位置(QwenWorkCN.exe)")
-    # 只启动发现模块给出的已安装 exe(参数为空, 不经 shell)
-    os.startfile(str(Path(exe).resolve()))
+    # 带固定本机调试口启动：任务读写走 CDP 免焦点路径，不抢前景不选中文本
+    t_launch = time.time()
+    os.startfile(str(Path(exe).resolve()), "open",
+                 arguments="--remote-debugging-port=%d" % _QW_CDP_PORT)
     deadline = time.time() + 45
     while time.time() < deadline:
         time.sleep(1.5)
         if window_alive():
+            for _ in range(30):
+                if cdp_available() and _qwen_cdp_ui_ready():
+                    try:
+                        _clear_topmost(_find_window())
+                    except Exception:
+                        pass
+                    return "launched:cdp"
+                time.sleep(0.5)
+            # 窗口出来了但调试口/页面没就绪: 留下阶段证据再返回
+            LAST_LAUNCH_DIAG.clear()
+            LAST_LAUNCH_DIAG.update(launch_diagnostics(exe, t_launch))
             return "launched"
-    raise RuntimeError("千问办公启动后未找到窗口")
+    diag = launch_diagnostics(exe, t_launch)
+    LAST_LAUNCH_DIAG.clear()
+    LAST_LAUNCH_DIAG.update(diag)
+    raise RuntimeError("千问办公启动后未找到窗口 (%s)" % _diag_text(diag))
 
 
 def _dismiss_stop_survey(hwnd) -> bool:
@@ -1243,7 +2418,7 @@ def _dismiss_stop_survey(hwnd) -> bool:
                 return False
             _click_point(hwnd, x, y)
             time.sleep(0.6)
-            return _STOP_SURVEY not in _copy_chat()
+            return _STOP_SURVEY not in _read_chat_text()
     return False
 
 

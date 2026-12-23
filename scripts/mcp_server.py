@@ -117,14 +117,23 @@ def _tool_call(name: str, args: dict) -> str:
                            "agents": agent_adapter.all_capabilities()},
                           ensure_ascii=False)
     if name == "agent_follow_up":
-        return json.dumps(ar.follow_up(str(args["task_id"]),
-                                       str(args["text"])), ensure_ascii=False)
+        import task_state
+        tid = str(args["task_id"])
+        t = task_state.get_task(tid) or {}
+        if t.get("lifecycle") == task_state.LIFECYCLE_CLOSED:
+            return json.dumps({"ok": False, "code": "TASK_CLOSED",
+                               "speak": "任务已归档，不能继续跟进"}, ensure_ascii=False)
+        if t.get("status") == "paused":
+            return json.dumps({"ok": False, "code": "TASK_PAUSED",
+                               "speak": "任务已暂停，请先恢复后再跟进"}, ensure_ascii=False)
+        return json.dumps(ar.follow_up(tid, str(args["text"])), ensure_ascii=False)
     if name == "agent_status":
         import task_state
         t = task_state.get_task(str(args["task_id"])) or {}
         return json.dumps({k: t.get(k) for k in
-                           ("task_id", "agent", "status", "last_reply",
-                            "error", "fork_pending")},
+                           ("task_id", "agent", "active_agent", "status",
+                            "lifecycle", "turns", "last_reply",
+                            "error", "fork_pending", "budget_blocked")},
                           ensure_ascii=False)
     if name == "agent_stop":
         return json.dumps(ar.stop_task(str(args["task_id"])),

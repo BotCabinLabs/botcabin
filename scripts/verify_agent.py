@@ -87,7 +87,7 @@ def verify(name: str, verbose: bool = False, _retried: bool = False,
             else:
                 drv = importlib.import_module(
                     {"cdp": "cdp_driver", "trae": "trae_driver",
-                     "qoder": "qoder_driver", "doubao": "doubao_driver",
+                     "doubao": "doubao_driver",
                      "cb": "codebuddy_driver",
                      "openai_compat": "openai_compat_driver",
                      }.get(d, "cdp_driver"))

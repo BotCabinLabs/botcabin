@@ -28,6 +28,7 @@ ROOT = task_queue.ROOT
 CONFIG_FILE = ROOT / "config.json"
 STATUS_FILE = ROOT / "data" / "status.json"
 RUNTIME_CFG_FILE = ROOT / "data" / "runtime_config.json"
+RESTART_CMD_FILE = ROOT / "data" / "update_restart.cmd"
 TELE_STATE_FILE = ROOT / "data" / "telemetry_state.json"
 
 INTERVAL_SEC = 300          # 心跳周期
@@ -410,7 +411,7 @@ def _restart_relay_after_update() -> None:
     try:
         pid = os.getpid()
         py = sys.executable
-        cmd = ROOT / "data" / "update_restart.cmd"
+        cmd = RESTART_CMD_FILE
         cmd.write_text(
             "@echo off\r\n"
             "timeout /t 2 /nobreak >nul\r\n"

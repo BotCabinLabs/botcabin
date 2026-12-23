@@ -53,7 +53,8 @@ def parse_cost(reply_text: str, model: str | None = None) -> dict:
 
 def record_session(task_id: str, agent: str, text: str, result: dict,
                    seconds: float, complexity: str = "", model: str | None = None,
-                   title: str = "") -> dict:
+                   title: str = "", turn: int | None = None,
+                   kind: str = "", compare_group: str = "") -> dict:
     """投递完成后记录一条会话(问答内容+用量)。失败静默(不影响主流程)。"""
     rec = {
         "ts": time.time(),
@@ -69,6 +70,15 @@ def record_session(task_id: str, agent: str, text: str, result: dict,
         "usage": parse_cost(result.get("speak") or "", model),
         "title": (title or "")[:120],
     }
+    if kind:
+        rec["kind"] = kind
+    if compare_group:
+        rec["compare_group"] = compare_group
+    if turn is not None:
+        try:
+            rec["turn"] = int(turn)
+        except Exception:
+            pass
     try:
         SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with _lock:
@@ -111,7 +121,8 @@ def list_sessions(agent: str | None = None, limit: int = 50,
 
 
 def append_turn(task_id: str, prompt: str, reply: str, seconds: float,
-                agent: str | None = None) -> dict | None:
+                agent: str | None = None, kind: str = "",
+                compare_group: str = "") -> dict | None:
     """Run-to-Done 跟进(v1.1.0):向既有任务追加一回合。
 
     落一条新记录(turn=k+1),沿用**最近一回合**的 agent/model/complexity;
@@ -141,6 +152,10 @@ def append_turn(task_id: str, prompt: str, reply: str, seconds: float,
         "reply": (reply or "")[:_REPLY_MAX],
         "usage": parse_cost(reply or "", base.get("model")),
     }
+    if kind:
+        rec["kind"] = kind
+    if compare_group:
+        rec["compare_group"] = compare_group
     try:
         with _lock:
             with open(SESSIONS_FILE, "a", encoding="utf-8") as f:
@@ -150,11 +165,62 @@ def append_turn(task_id: str, prompt: str, reply: str, seconds: float,
     return rec
 
 
+def latest_ok_by_agent() -> dict:
+    """每个执行体最近一次成功投递/回合的时间戳(健康账本自愈的证据源, 2026-12-20)。
+
+    测试流量(agent 名命中 _TEST_AGENT_RE)不算证据。
+    """
+    out: dict = {}
+    for r in _read_all():
+        if not r.get("ok"):
+            continue
+        a = str(r.get("agent") or "")
+        if not a or _TEST_AGENT_RE.search(a):
+            continue
+        t = float(r.get("ts") or 0)
+        if t > out.get(a, 0.0):
+            out[a] = t
+    return out
+
+
 def session_detail(task_id: str) -> dict | None:
     for r in reversed(_read_all()):
         if r.get("task_id") == task_id:
             return r
     return None
+
+
+def task_turns(task_id: str) -> list:
+    """该任务的全部回合(按时间升序; 含 prompt/reply/agent/model/usage)。"""
+    rows = [r for r in _read_all() if r.get("task_id") == task_id]
+    rows.sort(key=lambda r: (r.get("ts") or 0, r.get("turn") or 0))
+    out = []
+    for i, r in enumerate(rows, 1):
+        out.append({
+            "turn": int(r.get("turn") or i),
+            "prompt": r.get("prompt") or "",
+            "reply": r.get("reply") or "",
+            "agent": r.get("agent") or "",
+            "model": r.get("model") or "",
+            "ts": r.get("ts") or 0,
+            "usage": r.get("usage") or {},
+        })
+    return out
+
+
+def task_credits_used(task_id: str) -> float:
+    """该任务已计量消耗的积分合计(仅 kind=credit, 未知不计为 0 消耗)。"""
+    total = 0.0
+    for r in _read_all():
+        if r.get("task_id") != task_id:
+            continue
+        u = r.get("usage") or {}
+        if u.get("kind") == "credit" and u.get("amount") is not None:
+            try:
+                total += float(u["amount"])
+            except Exception:
+                pass
+    return round(total, 4)
 
 
 _TEST_AGENT_RE = re.compile(r"^(fu-|a6-|a6b-|test|verify|sm-|mock|calib)",

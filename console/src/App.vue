@@ -1,5 +1,5 @@
 <template>
-  <div class="app" :class="{ client: isClient }">
+  <div class="app" :class="{ client: isClient, 'is-welcome': isWelcome }">
     <div class="app-bg" aria-hidden="true"></div>
 
     <aside class="side">
@@ -32,7 +32,7 @@
             :key="it.to"
             :to="it.to"
             class="nav-item"
-            :class="{ 'is-on': active === it.to }"
+            :class="{ 'is-on': active === it.to || (it.to === '/tasks' && active.startsWith('/tasks')) }"
           >
             <span class="ni-ic"><AppIcon :name="it.icon" :size="15" /></span>
             <span class="ni-tx">{{ it.text }}</span>
@@ -42,19 +42,26 @@
         </div>
       </nav>
 
-      <!-- 底:主题切换 + 进程状态 -->
+      <!-- 底:主题切换 + 反馈 + 进程状态 -->
       <div class="side-foot">
-        <button class="theme-toggle" @click="toggleTheme"
-                :title="isDark ? '切换到白亮主题' : '切换到深色主题'">
-          <AppIcon :name="isDark ? 'moon' : 'sun'" :size="14" />
-          <span>{{ isDark ? '深色' : '白亮' }}</span>
-        </button>
+        <div class="foot-tools">
+          <button class="theme-toggle" @click="toggleTheme"
+                  :title="isDark ? '切换到白亮主题' : '切换到深色主题'">
+            <AppIcon :name="isDark ? 'moon' : 'sun'" :size="14" />
+            <span>{{ isDark ? '深色' : '白亮' }}</span>
+          </button>
+          <button class="theme-toggle" type="button" @click="openFeedback"
+                  title="反馈问题或提建议（不自动上传）">
+            <AppIcon name="info" :size="14" />
+            <span>反馈</span>
+          </button>
+        </div>
         <div class="foot-row">
           <i class="dot" :class="brand.loaded ? 'g' : 'r'"></i>
           <span>{{ brand.loaded ? '本机服务在线' : '服务状态未知' }}</span>
         </div>
         <div class="foot-meta">
-          <span>127.0.0.1:8877</span>
+          <span title="127.0.0.1:8877">本机服务</span>
           <i class="sep"></i>
           <span>{{ isDark ? '深色' : '白亮' }}主题</span>
         </div>
@@ -72,31 +79,55 @@
         </div>
         <div class="top-meta">
           <span class="top-clock mono">{{ clock }}</span>
+          <button v-if="activeTasks" class="top-stop" type="button"
+                  title="立即停止所有正在执行的任务并清空排队跟进"
+                  :disabled="stopAllBusy" @click="stopAllTasks">
+            <AppIcon name="stop" :size="12" /> {{ stopAllBusy ? '停止中…' : `停止全部 ${activeTasks}` }}
+          </button>
           <button v-if="needCount" class="top-need" type="button"
                   :title="needTitle" @click="goNeeds">
             <AppIcon name="alert" :size="12" /> {{ needCount }} 项需处理
           </button>
           <button v-if="isClient" class="top-update" type="button"
-                  title="检查客户端更新" @click="checkUpdate">
-            <AppIcon name="refresh" :size="12" /> 检查更新
+                  :title="updateAvailable ? ('发现新版本 v' + updateAvailable.latest + '，点击查看') : '检查客户端更新'"
+                  @click="checkUpdate">
+            <AppIcon name="refresh" :size="12" />
+            {{ updateAvailable ? ('有更新 v' + updateAvailable.latest) : '检查更新' }}
           </button>
           <span class="pill" :class="brand.loaded ? 'ok' : 'bad'"><i class="live"></i>{{ brand.loaded ? 'LIVE' : 'OFFLINE' }}</span>
           <span v-if="brand.version" class="top-ver mono">v{{ brand.version }}</span>
         </div>
       </header>
 
+      <!-- 全局活动任务条(2026-12-17 v1): 离开聚焦线程后仍能看到当前任务进度, 点击一次回到线程 -->
+      <button v-if="showActiveBar" type="button" class="active-bar"
+              :title="'打开任务：' + taskTitle(barTask)"
+              @click="openTaskById(barTask.task_id)">
+        <span class="ab-dot" :class="barTask.status === 'paused' ? 'paused' : ''"></span>
+        <span class="ab-main">
+          <b>{{ taskTitle(barTask) }}</b>
+          <small>{{ agentLabel(barTask.active_agent || barTask.agent) }} · {{ barTaskPhase(barTask) }}<template v-if="activeTaskList.length > 1"> · 共 {{ activeTaskList.length }} 单进行中</template></small>
+        </span>
+        <span class="ab-time mono">{{ barTaskElapsed(barTask) }}</span>
+        <span class="ab-go">查看 →</span>
+      </button>
+
       <main class="main">
         <div class="main-inner">
+          <!-- 路由切换不做 out-in 过渡: 启动时首页→新手引导/隐藏窗口时 rAF
+               可能暂停, 过渡会把旧页面卡在 opacity:0 并挡住新页面。直接渲染。 -->
           <router-view v-slot="{ Component }">
-            <transition name="page" mode="out-in">
-              <component :is="Component" />
-            </transition>
+            <component :is="Component" />
           </router-view>
         </div>
       </main>
     </div>
 
     <FeedbackHost />
+    <FeedbackModal :open="feedbackOpen" @close="feedbackOpen = false" />
+    <WhatsNewModal :open="whatsNewOpen" :version="whatsNewData.version"
+                   :items="whatsNewData.items" @close="closeWhatsNew" />
+    <ForceUpdateModal v-if="forceUpdate" :open="!!forceUpdate" :info="forceUpdate" />
   </div>
 </template>
 
@@ -105,10 +136,16 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from './components/AppIcon.vue'
 import FeedbackHost from './components/FeedbackHost.vue'
+import FeedbackModal from './components/FeedbackModal.vue'
+import WhatsNewModal from './components/WhatsNewModal.vue'
+import ForceUpdateModal from './components/ForceUpdateModal.vue'
 import { brand, loadBrand } from './brand.js'
-import { toast } from './feedback.js'
+import { toast, showError } from './feedback.js'
+import { explainError } from './utils/errors.js'
 import { api } from './api.js'
 import { agentLabel } from './utils/agents.js'
+import { dur } from './utils/fmt.js'
+import { phaseLabel, sortTasksCreated } from './utils/taskStatus.js'
 import { maskPaths } from './utils/text.js'
 
 const route = useRoute()
@@ -117,16 +154,65 @@ const router = useRouter()
 const isClient = new URLSearchParams(location.search).has('client')
 const markSrc = '/console/mark-128.png'
 const active = computed(() => route.path)
+const isWelcome = computed(() => route.path === '/welcome')
 const pageTitle = computed(() => route.meta.title || '概览')
 // 需要用户处理(2026-12-14): 全局轮询, 侧栏角标 + 顶栏显眼入口 + 新事项 toast
 const needCount = ref(0)
 const needItems = ref([])
+const activeTasks = ref(0)
+const activeTaskList = ref([])
+const stopAllBusy = ref(false)
+const feedbackOpen = ref(false)
+const whatsNewOpen = ref(false)
+const whatsNewData = ref({ version: '', items: [] })
+// 更新: 后台定时检查清单; force=true 的清单会弹出不可跳过的强制更新层
+const updateAvailable = ref(null)
+const forceUpdate = ref(null)
+function openFeedback() { feedbackOpen.value = true }
+async function stopAllTasks() {
+  if (stopAllBusy.value) return
+  stopAllBusy.value = true
+  try {
+    const r = await api.stopAllTasks()
+    if (r && r.ok === false) throw new Error(r.message || '停止没有生效')
+    toast(r.message || '已停止全部任务', 'success')
+    loadTaskStates()
+    loadNeeds()
+  } catch (e) {
+    showError({ ...explainError(e, '停止全部任务失败'), retry: stopAllTasks })
+  } finally {
+    stopAllBusy.value = false
+  }
+}
+async function closeWhatsNew() {
+  whatsNewOpen.value = false
+  try { await api.whatsNewSeen() } catch { /* 记录失败下次再提示 */ }
+}
+async function checkOnboarding() {
+  try {
+    const r = await api.onboardingSummary()
+    if (r && r.auto_start && route.path !== '/welcome') {
+      router.replace('/welcome')
+      return
+    }
+  } catch { /* 首次引导失败不阻塞首页 */ }
+  if (route.path === '/welcome') return
+  try {
+    const w = await api.whatsNew()
+    if (w && w.show) {
+      whatsNewData.value = { version: w.version || '', items: w.items || [] }
+      whatsNewOpen.value = true
+    }
+  } catch { /* 更新要点读取失败不阻塞使用 */ }
+}
 const needTitle = computed(() => needItems.value.slice(0, 3)
   .map(x => x.title || x.task_id).join('\n') || '有任务需要你处理')
 
 // 时钟:统一在工具条里走秒,页面内不再重复
 const now = ref(new Date())
 let timer = null
+let updateTimer = null
+let updateBootTimer = null
 let needTimer = null
 let needSeenInit = false
 let taskTimer = null
@@ -144,8 +230,10 @@ onMounted(() => {
   timer = setInterval(() => (now.value = new Date()), 1000)
   // 品牌/版本单一来源(scripts/brand.py → /api/brand); 加载成功即代表本机服务在线
   loadBrand()
+  checkOnboarding()
   loadNeeds()
   loadTaskStates()
+  window.addEventListener('bc-open-feedback', openFeedback)
   needTimer = setInterval(() => {
     if (!document.hidden) loadNeeds()
   }, 5000)
@@ -153,21 +241,53 @@ onMounted(() => {
     if (!document.hidden) loadTaskStates()
   }, 5000)
   window.addEventListener('keydown', onShortcut)
+  // 客户端更新: 启动后稍后检查一次, 之后每 30 分钟后台检查;
+  // 清单 "force": true 时强制更新弹窗不可关闭, 普通更新只亮顶栏入口。
+  if (isClient) {
+    updateBootTimer = setTimeout(checkBackgroundUpdate, 3500)
+    updateTimer = setInterval(checkBackgroundUpdate, 30 * 60 * 1000)
+  }
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
+  if (updateTimer) clearInterval(updateTimer)
+  if (updateBootTimer) clearTimeout(updateBootTimer)
   if (needTimer) clearInterval(needTimer)
   if (taskTimer) clearInterval(taskTimer)
   window.removeEventListener('keydown', onShortcut)
+  window.removeEventListener('bc-open-feedback', openFeedback)
 })
 
-// 客户端模式的更新入口: 这里只做快速检查; 发现新版本时转到设置页的
-// 更新面板走「下载 → 校验 → 安装并重启」(2026-12-14 Phase 2)。
+async function fetchUpdateCheck() {
+  const r = await fetch('/api/update/check')
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+function applyUpdateInfo(j) {
+  if (!j || j.ok === false) return
+  if (j.has_update && j.force) {
+    forceUpdate.value = j
+    updateAvailable.value = null
+  } else if (j.has_update) {
+    updateAvailable.value = j
+  } else {
+    updateAvailable.value = null
+  }
+}
+
+async function checkBackgroundUpdate() {
+  if (!isClient) return
+  try { applyUpdateInfo(await fetchUpdateCheck()) } catch { /* 后台检查失败不打扰 */ }
+}
+
+// 客户端模式的更新入口: 这里只做快速检查; 普通更新跳设置页走
+// 「下载 → 校验 → 安装并重启」, 强制更新直接打开不可跳过的更新层。
 async function checkUpdate() {
   try {
-    const r = await fetch('/api/update/check')
-    if (!r.ok) throw new Error('HTTP ' + r.status)
-    const j = await r.json()
+    const j = await fetchUpdateCheck()
+    applyUpdateInfo(j)
+    if (j.has_update && j.force) return
     if (j.has_update) {
       toast(j.message || '发现新版本，正在打开更新面板', 'info', 4000)
       router.push('/settings')
@@ -207,9 +327,8 @@ async function loadNeeds() {
 
 function goNeeds() {
   const first = needItems.value[0]
-  router.push({ path: '/tasks', query: {
-    tab: 'action', ...(first && first.task_id ? { open: first.task_id } : {})
-  } })
+  if (first && first.task_id) router.push(`/tasks/${first.task_id}`)
+  else router.push({ path: '/tasks', query: { tab: 'action' } })
 }
 
 function readTaskSeen() {
@@ -223,7 +342,19 @@ function taskTitle(t) {
   return s.slice(0, 48) || t.task_id
 }
 function openTaskById(id) {
-  router.push({ path: '/tasks', query: { open: id } })
+  if (id) router.push(`/tasks/${id}`)
+  else router.push('/tasks')
+}
+const isTaskFocus = computed(() => /^\/tasks\/[^/]+/.test(route.path))
+const barTask = computed(() => activeTaskList.value[0] || null)
+const showActiveBar = computed(() => !!(barTask.value && !isTaskFocus.value && !isWelcome.value))
+function barTaskPhase(t) {
+  return phaseLabel(t, '处理中')
+}
+function barTaskElapsed(t) {
+  const start = Number(t.created_ts || t.ts || 0)
+  if (!start) return ''
+  return dur(Math.max(0, now.value.getTime() / 1000 - start))
 }
 
 // 任务完成/失败提醒(2026-12-14): 首页派发后不管在哪个页面都能收到; 首次加载
@@ -232,6 +363,11 @@ async function loadTaskStates() {
   try {
     const r = await api.tasks()
     const list = r.tasks || []
+    activeTasks.value = list.filter(t => t && ['queued', 'dispatching', 'running']
+      .includes(t.status)).length
+    activeTaskList.value = sortTasksCreated(
+      list.filter(t => t && ['queued', 'dispatching', 'running', 'awaiting_input', 'paused']
+        .includes(t.status)))
     const seen = readTaskSeen()
     const next = { ...seen }
     const fresh = []
@@ -275,15 +411,29 @@ function focusComposer() {
   }
 }
 
-// N = 新建任务; 输入框/弹窗内不抢占按键
+// N = 新建任务; ? = 打开帮助页的输入语法与快捷键; 输入框/弹窗内不抢占按键
+function focusHelpKeys() {
+  if (route.path === '/help') {
+    window.dispatchEvent(new CustomEvent('bc-focus-keys'))
+  } else {
+    router.push({ path: '/help', query: { section: 'keys' } })
+  }
+}
 function onShortcut(e) {
+  if (route.path === '/welcome') return
   if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
-  if (String(e.key).toLowerCase() !== 'n') return
+  const key = String(e.key || '')
+  if (key !== '?' && key.toLowerCase() !== 'n') return
   const el = e.target
   const tag = el && el.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el && el.isContentEditable)) return
-  if (document.querySelector('.fb-dialog')) return
+  if (document.querySelector('.fb-dialog') || document.querySelector('.fm-dialog')
+      || document.querySelector('.wn-dialog')) return
   e.preventDefault()
+  if (key === '?') {
+    focusHelpKeys()
+    return
+  }
   focusComposer()
 }
 
@@ -302,10 +452,12 @@ function toggleTheme() {
   try { localStorage.setItem('xzb-theme', isDark.value ? 'dark' : 'light') } catch {}
 }
 
-// 分组导航:标签用英文微大写,与 T3 客户端的分区语义一致
+// 分组导航(2026-12-17 信息架构整理, 参考 Magpie 的「使用/模型/观测/扩展」分层):
+// 一条主线: 使用(发任务/任务/决策) → 执行体(发现/配置/能力/用量) → 系统。
+// 插件不再单列导航: 已支持 Agent 统一在执行体页管理; 高级模板导入收进执行体页入口。
 const groups = [
   {
-    label: 'Overview',
+    label: '使用',
     items: [
       { to: '/home', icon: 'home', text: '首页' },
       { to: '/tasks', icon: 'tasks', text: '任务中心' },
@@ -313,18 +465,18 @@ const groups = [
     ]
   },
   {
-    label: 'Operations',
+    label: '执行体',
     items: [
       { to: '/agents', icon: 'bot', text: '执行体' },
-      { to: '/usage', icon: 'chart', text: '会话与用量' },
-      { to: '/plugins', icon: 'grid', text: '插件中心' }
+      { to: '/usage', icon: 'chart', text: '会话与用量' }
     ]
   },
   {
-    label: 'System',
+    label: '系统',
     items: [
       { to: '/settings', icon: 'sliders', text: '设置' },
-      { to: '/diag', icon: 'bolt', text: '诊断' }
+      { to: '/diag', icon: 'bolt', text: '诊断' },
+      { to: '/help', icon: 'info', text: '帮助与反馈' }
     ]
   }
 ]
@@ -337,6 +489,28 @@ const groups = [
   height: 100vh;
   background: var(--bg);
   isolation: isolate;
+}
+
+/* 首次引导:全屏浮窗模式,隐藏控制台侧栏/顶栏,由 Welcome 自己占满舞台 */
+.app.is-welcome {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+}
+.app.is-welcome .side,
+.app.is-welcome .topbar {
+  display: none;
+}
+.app.is-welcome .work {
+  grid-column: 1 / -1;
+  height: 100vh;
+}
+.app.is-welcome .main {
+  overflow: hidden;
+}
+.app.is-welcome .main-inner {
+  max-width: none;
+  height: 100%;
+  padding: 0;
 }
 
 /* 极淡的蓝图网格:只在顶部 55% 可见,给纯黑底一点工艺感,不抢内容 */
@@ -539,19 +713,28 @@ const groups = [
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
 }
+.foot-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
 .theme-toggle {
   display: flex;
   align-items: center;
-  gap: 7px;
-  width: 100%;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
   height: 28px;
-  padding: 0 9px;
-  margin-bottom: 8px;
+  padding: 0 7px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--bg-elev);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
   transition: background var(--t), border-color var(--t), color var(--t);
 }
 .theme-toggle:hover {
@@ -643,6 +826,35 @@ const groups = [
   color: var(--fg-faint);
 }
 
+/* 全局活动任务条: 轻量一条, 不抢主内容; 点击回任务聚焦线程 */
+.active-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 18px;
+  border: 0;
+  border-bottom: 1px solid var(--accent-line);
+  background: var(--accent-fill);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t), border-color var(--t);
+}
+.active-bar:hover { background: var(--accent-soft); }
+.ab-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--accent); animation: abpulse 1.2s ease-in-out infinite;
+}
+.ab-dot.paused { background: var(--warn); animation: none; }
+@keyframes abpulse { 50% { opacity: .35; } }
+.ab-main { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
+.ab-main b { font-size: 12px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ab-main small { font-size: 10.5px; color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ab-time { flex: none; font-size: 10.5px; color: var(--fg-muted); }
+.ab-go { flex: none; font-size: 11px; color: var(--accent); font-weight: 600; white-space: nowrap; }
+
 .main {
   flex: 1;
   min-height: 0;
@@ -726,6 +938,27 @@ const groups = [
   cursor: pointer;
 }
 .top-update:hover { border-color: var(--accent); }
+/* 全局急停(借鉴 computer-use 的急停语义): 只在有活动任务时出现 */
+.top-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+  border-radius: 99px;
+  background: var(--bad-soft);
+  color: var(--bad);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.top-stop:hover:not(:disabled) {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 16%, transparent);
+}
+.top-stop:disabled { opacity: .55; cursor: default; }
 /* 需要用户处理: 顶栏常显入口(琥珀色), 不依赖用户主动点任务中心 */
 .top-need {
   display: inline-flex;

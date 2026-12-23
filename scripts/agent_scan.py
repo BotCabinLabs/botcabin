@@ -3,7 +3,7 @@
 
 扫描本机已安装的 AI 应用(注册表卸载项 + 程序目录 + Electron 特征),
 对每个候选生成可导入的 manifest:
-  - 已内置的执行体(WB/CB/Trae/Qoder/豆包)→ 标记 builtin,前端跳过;
+  - 已内置的执行体(WB/CB/Trae/豆包等)→ 标记 builtin,前端跳过;
   - 已知应用(签名库里有验证过模板的,如豆包)→ 用实战验证过的选择器模板;
   - 未知 Electron 应用 → 通用模板(多候选输入框选择器,导入后可试, marked unverified)。
 
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import winreg
 from pathlib import Path
@@ -21,8 +22,9 @@ BUILTIN = {
     "workbuddy": ["workbuddy"],
     "codebuddy": ["codebuddy", "code buddy"],
     "trae": ["trae"],
-    "qoder": ["qoder"],
     "doubao": ["豆包", "doubao"],
+    "deepseek-harness": ["deepseek harness", "deepseek-harness"],
+    "opencode": ["opencode"],
 }
 
 # 浏览器/系统/自身 —— 不当执行体
@@ -59,7 +61,7 @@ AI_KEYWORDS_EN = [
     "ai", "gpt", "chat", "chatbot", "assistant", "copilot", "bot",
     "kimi", "qwen", "glm", "deepseek", "claude", "gemini",
     "cherry", "chatbox", "chatwise", "anythingllm", "lm studio",
-    "ollama", "openwebui", "msty", "jan", "buddy", "qoder", "trae",
+    "ollama", "openwebui", "msty", "jan", "buddy", "trae",
 ]
 AI_KEYWORDS_ZH = ["通义", "文心", "讯飞", "智谱", "豆包", "包", "智", "言",
                   "思", "问", "答", "秘", "灵"]
@@ -80,8 +82,27 @@ def _is_ai_candidate(display: str, electron: bool) -> bool:
     return bool(electron)  # Electron 应用也列出来,让用户自己挑
 
 
+def _clean_icon_path(raw: str) -> str:
+    """DisplayIcon 清洗: 带引号/逗号索引/环境变量/尾部逗号都兼容。"""
+    import os
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = os.path.expandvars(s)
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        if end > 0:
+            s = s[1:end]
+        else:
+            s = s.strip('"')
+    else:
+        s = s.split(",")[0].strip()
+    s = re.sub(r",\s*-?\d+\s*$", "", s).strip().strip('" ')
+    return s
+
+
 def _reg_display_icons() -> list:
-    """注册表卸载项 → [{display, exe, location}]。"""
+    """注册表卸载项 → [{display, exe, location, icon}] (64/32 位 + 每用户视角)。"""
     out = []
     roots = [
         (winreg.HKEY_LOCAL_MACHINE,
@@ -90,37 +111,43 @@ def _reg_display_icons() -> list:
          r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
         (winreg.HKEY_CURRENT_USER,
          r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER,
+         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
     ]
     for hive, path in roots:
         try:
             key = winreg.OpenKey(hive, path)
         except OSError:
             continue
-        i = 0
-        while True:
-            try:
-                sub = winreg.EnumKey(key, i)
-                i += 1
-            except OSError:
-                break
-            try:
-                with winreg.OpenKey(key, sub) as k:
-                    def val(n, default=""):
-                        try:
-                            v, _ = winreg.QueryValueEx(k, n)
-                            return v if isinstance(v, str) else default
-                        except OSError:
-                            return default
-                    display = (val("DisplayName") or "").strip()
-                    if not display:
-                        continue
-                    icon = val("DisplayIcon").split(",")[0].strip('" ')
-                    location = val("InstallLocation").strip('" ')
-                    exe = icon if icon.lower().endswith(".exe") and Path(icon).exists() else ""
-                    out.append({"display": display, "exe": exe,
-                                "location": location, "src": "reg"})
-            except OSError:
-                continue
+        with key:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, i)
+                    i += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(key, sub) as k:
+                        def val(n, default=""):
+                            try:
+                                v, _ = winreg.QueryValueEx(k, n)
+                                return v if isinstance(v, str) else default
+                            except OSError:
+                                return default
+                        display = (val("DisplayName") or "").strip()
+                        if not display:
+                            continue
+                        icon = _clean_icon_path(val("DisplayIcon"))
+                        location = os.path.expandvars(
+                            val("InstallLocation").strip().strip('" '))
+                        exe = (icon if icon.lower().endswith(".exe")
+                               and Path(icon).exists() else "")
+                        out.append({"display": display, "exe": exe,
+                                    "location": location, "icon": icon,
+                                    "src": "reg"})
+                except OSError:
+                    continue
     return out
 
 
@@ -128,11 +155,23 @@ def _program_dir_exes() -> list:
     """常见安装目录下的顶层应用 exe(带 Electron 特征优先)。"""
     out = []
     import os
-    bases = [
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
-        Path(os.environ.get("ProgramFiles", "")),
-        Path(os.environ.get("ProgramFiles(x86)", "")),
+    raw_bases = [
+        (os.environ.get("LOCALAPPDATA", ""), "Programs"),
+        (os.environ.get("ProgramFiles", ""), ""),
+        (os.environ.get("ProgramFiles(x86)", ""), ""),
+        (os.environ.get("ProgramW6432", ""), ""),
     ]
+    bases, seen = [], set()
+    for raw, sub in raw_bases:
+        raw = (raw or "").strip()
+        if not raw:
+            continue
+        base = Path(raw) / sub if sub else Path(raw)
+        key = str(base).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        bases.append(base)
     for base in bases:
         if not base.is_dir():
             continue
@@ -167,7 +206,18 @@ def _slugify(display: str) -> str:
     return s or "agent"
 
 
+_DOUBAO_WORK_MARKS = ("doubaowork", "doubao work", "豆包工作")
+
+
+def _is_doubao_work_name(display: str) -> bool:
+    """豆包工作是独立应用, 不能套用豆包的 builtin/known 模板(2026-12-21)。"""
+    t = display.lower()
+    return any(m in t for m in _DOUBAO_WORK_MARKS)
+
+
 def _match_builtin(display: str) -> str | None:
+    if _is_doubao_work_name(display):
+        return None
     t = display.lower()
     for name, kws in BUILTIN.items():
         if any(kw.lower() in t for kw in kws):
@@ -176,6 +226,8 @@ def _match_builtin(display: str) -> str | None:
 
 
 def _match_known(display: str) -> dict | None:
+    if _is_doubao_work_name(display):
+        return None
     for kw, sig in KNOWN.items():
         if kw.lower() in display.lower():
             return sig

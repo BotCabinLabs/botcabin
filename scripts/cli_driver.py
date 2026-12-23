@@ -49,7 +49,8 @@ def _run(args: list[str], timeout: float = 60) -> tuple[int, str]:
     exe = shutil.which(_EXE) or _EXE
     try:
         r = subprocess.run([exe, *args], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "(timeout)"

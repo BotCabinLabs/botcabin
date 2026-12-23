@@ -1,49 +1,59 @@
 <template>
   <div class="page">
-    <PageHeader icon="bot" eyebrow="Operations · 执行体" title="执行体" subtitle="本机已注册的 AI 执行体：启停、登录态与 CDP 通道集中查看。" />
+    <PageHeader icon="bot" eyebrow="Agents · 执行体" title="执行体"
+                subtitle="本机 AI 执行体统一管理：在线状态、打开/停止、登录、每日签到、模型与参与路由。" />
 
     <div class="agent-toolbar">
       <button @click="load()" class="tool-refresh">↻ 刷新</button>
       <span v-if="updated" class="tool-meta">更新于 {{ updated }}</span>
       <div class="tool-stats">
         <!-- 加载中显示「—」而不是 0: 否则首屏会让人以为一个执行体都没有 -->
-        <span><b>{{ loading ? '—' : nRun }}</b> 运行</span>
+        <span><b>{{ loading ? '—' : nReady }}</b> 可用</span>
         <span><b>{{ loading ? '—' : agents.length }}</b> 注册</span>
         <span v-if="!loading">默认 <b>{{ defName }}</b></span>
       </div>
     </div>
 
     <details class="login-tip">
-      <summary>首次接入 / 登录说明</summary>
+      <summary>第一次使用 / 登录说明</summary>
       <p>
-        第一次使用：点卡片里的「启动 / 打开」把应用打开 → 在应用内登录你自己的账号
+        第一次使用：点卡片里的「启动」把应用打开 → 在应用内登录你自己的账号
         （BotCabin 不会代为登录，也不保存账号密码）→ 回到本页刷新。
-        任务失败时先看错误提示：登录墙、模型失效、额度不足都有对应指引。
+        任务失败时先看错误提示：需要登录、模型暂不可用、额度不足都有对应指引。
       </p>
     </details>
 
-    <!-- 首次配置发现(2026-12-14): 本机到底装没装、装在哪, 一眼看到 -->
+    <!-- 本机 Agent 发现与支持表(2026-12-17 合并): 执行体页唯一的发现入口 -->
     <details class="discovery" open>
       <summary>
-        本机安装发现
-        <span class="disc-count">{{ Object.keys(discovery).length }}/{{ KNOWN.length }} 已找到</span>
-        <button type="button" class="disc-rescan" :disabled="discBusy"
-                @click.stop.prevent="loadDiscovery">
-          {{ discBusy ? '扫描中…' : '重新扫描' }}
+        本机 Agent 支持表
+        <span class="disc-count">
+          {{ catalog ? (catalog.supported_n || 0) + ' 已支持 · ' + (catalog.watchlist_n || 0) + ' 待适配' : '扫描中…' }}
+        </span>
+        <button type="button" class="disc-rescan" :disabled="catBusy"
+                title="从官网更新支持列表，只更新识别信息，不下载或执行任何代码"
+                @click.stop.prevent="loadCatalog(true)">
+          {{ catBusy ? '刷新中…' : '刷新支持表' }}
         </button>
       </summary>
-      <div class="disc-grid">
-        <div v-for="[id, name] in KNOWN" :key="id" class="disc-row"
-             :class="discovery[id] ? 'found' : 'missing'">
+      <div v-if="catalog && (catalog.installed || []).length" class="disc-grid">
+        <div v-for="a in catalog.installed" :key="a.id" class="disc-row"
+             :class="a.status === 'supported' ? 'found' : 'missing'"
+             :title="a.status === 'supported' ? '点击定位下方执行体卡片' : ''"
+             @click="scrollToAgentCard(a)">
           <span class="disc-dot"></span>
-          <span class="disc-name">{{ name }}</span>
-          <b>{{ discovery[id] ? '已找到' : '未找到' }}</b>
-          <small :title="discovery[id]?.exe || ''">
-            {{ discovery[id] ? maskPaths(discovery[id].exe) : '注册表和常见目录都没找到' }}
-          </small>
+          <span class="disc-name">{{ a.name }}</span>
+          <b>{{ a.status === 'supported' ? '已支持' : '待适配' }}</b>
+          <small>{{ agentCatalogStateText(a) }}</small>
         </div>
       </div>
-      <p class="disc-note">只读扫描注册表与常见安装目录，不会启动或登录任何客户端。</p>
+      <div v-else-if="catalog" class="wl-note">未在本机发现支持列表里的 AI 应用。</div>
+      <p class="disc-note">
+        只读检查本机常见安装位置和启动入口，不会启动任何应用；刷新支持表只更新识别信息，不下载代码。
+        <span v-if="catalog?.unknown_candidates?.length">另有 {{ catalog.unknown_candidates.length }} 个未识别的 AI 应用。</span>
+        <router-link to="/plugins" class="cat-adv-link"
+                     title="扫描/导入未识别的 AI 应用（高级）">扫描/导入未识别应用 →</router-link>
+      </p>
     </details>
 
     <div v-if="loading" class="glass p-5"><SkeletonBlock :rows="6" /></div>
@@ -54,17 +64,19 @@
     <div v-else-if="!agents.length" class="glass p-5">
       <div class="empty">
         <b>没有发现可用的执行体</b>
-        <p>先安装并登录 WorkBuddy、Trae、CodeBuddy、QwenWork 或豆包，再回来刷新。</p>
+        <p>先安装任一支持的执行体（WorkBuddy、CodeBuddy、Trae、千问办公、豆包、豆包工作、DeepSeek Harness 或 OpenCode），再回来刷新。</p>
         <button class="tool-refresh" @click="load()">重新扫描</button>
       </div>
     </div>
     <div v-else class="agent-grid">
-      <article v-for="a in agents" :key="a.name" class="agent-card">
+      <article v-for="a in agents" :key="a.name" class="agent-card"
+               :id="'agent-card-' + a.name" :data-agent="a.name">
         <header class="agent-head">
-          <span class="dot" :class="a.status?.running ? 'g' : (a.enabled ? 'y' : 'gy')"></span>
+          <img v-if="agentIconSrc(a.name)" class="agent-ic" :src="agentIconSrc(a.name)" alt="" />
+          <span class="dot" :class="agentPhase(a) === 'ready' ? 'g' : (a.enabled ? 'y' : 'gy')"></span>
           <div class="agent-name">
             <b>{{ labelFor(a) }}</b>
-            <small>{{ a.driver }}</small>
+            <small>{{ agentKindText(a) }}</small>
           </div>
           <span v-if="a.default" class="default-pill">默认</span>
           <label class="route-toggle">
@@ -74,13 +86,34 @@
         </header>
 
         <div class="agent-state">
-          <span class="state-pill" :class="a.status?.running ? 'on' : 'off'">进程 {{ a.status?.running ? '✓' : '✗' }}</span>
-          <span class="state-pill" :class="a.status?.cdp ? 'on' : 'off'">CDP {{ a.status?.cdp ? '✓' : '✗' }}</span>
-          <span class="state-pill" :class="a.status?.visible ? 'on' : 'off'">可见 {{ a.status?.visible ? '✓' : '✗' }}</span>
+          <span class="state-pill" :class="agentPhaseClass(a)" :title="agentStatusHint(a)">
+            {{ agentStatusText(a) }}
+          </span>
+          <span :id="'state-hint-' + a.name" class="state-hint">{{ agentStatusHint(a) }}</span>
           <span v-if="a.busy" class="busy-pill">● 执行中</span>
         </div>
 
-        <p class="agent-desc">{{ a.description || '—' }}</p>
+        <div v-if="canCheckin(a.name)" class="checkin-row"
+             :class="{ done: isCheckinDone(a) }">
+          <span class="checkin-badge">
+            <i class="checkin-dot"></i>{{ checkinStatusText(a) }}
+          </span>
+          <small v-if="a.checkin && a.checkin.ts">
+            {{ relTime(a.checkin.ts) }} 更新
+          </small>
+          <small v-else>今天还没有签到记录</small>
+        </div>
+
+        <label v-if="canCheckin(a.name)" class="auto-checkin-row"
+               :title="'每天约 10:31 由 BotCabin 自动签到；需保持应用已登录'">
+          <input type="checkbox" :checked="checkinPrefs[a.name] !== false"
+                 :disabled="ops[a.name] === 'prefs'"
+                 @change="doAutoCheckin(a, $event)" />
+          <span>每日自动签到</span>
+          <small>{{ checkinPrefs[a.name] === false ? '已关闭' : '约 10:31 自动执行' }}</small>
+        </label>
+
+        <p class="agent-desc">{{ agentFriendlyDescription(a) }}</p>
 
         <div v-if="a.latest_task" class="recent">
           <div class="recent-head"><span>最近任务</span><span>{{ relTime(a.latest_task.ts) }}</span></div>
@@ -96,21 +129,29 @@
         </div>
 
         <details v-if="hasDetails(a)" class="agent-details">
-          <summary>详情 · 模型 / 健康 / 本机会话</summary>
+          <summary>更多信息 · 模型 {{ (a.models || []).length }} / 状态 / 最近会话</summary>
+          <div v-if="a.version" class="detail-line">
+            版本 <b>{{ a.version }}</b>
+            <span v-if="a.compat && !['tested', 'missing'].includes(a.compat.state)"
+                  class="mini-chip bad" :title="a.compat.note || '未在实测基线内'">
+              {{ a.compat.state === 'unknown' ? '版本未知' : '版本待验证' }}
+            </span>
+          </div>
+          <div v-if="a.compat && a.compat.note && !['tested'].includes(a.compat.state)"
+               class="detail-line" style="opacity:.75">{{ a.compat.note }}</div>
           <div v-if="a.model_prefix" class="detail-line">模型档 <b>{{ a.model_prefix }}</b></div>
-          <div v-if="a.limits" class="detail-line" :title="a.limits.note || ''">
-            输入上限 <b>{{ limitText(a.limits) }}</b>
+          <div v-if="a.limits" class="detail-line">
+            输入长度 <b>{{ limitText(a.limits) }}</b>
           </div>
           <div v-if="(a.models || []).length" class="mini-chips">
             <span v-for="m in (a.models || []).slice(0, 6)" :key="m" class="mini-chip">{{ m }}</span>
+            <span v-if="(a.models || []).length > 6" class="mini-chip">
+              +{{ (a.models || []).length - 6 }}
+            </span>
           </div>
           <div class="mini-chips">
             <span v-if="a.health" class="mini-chip" :class="a.health.ok ? 'ok' : 'bad'">
-              健康 {{ a.health.ok ? '✓' : '✗' }}{{ a.health.code ? ' · ' + a.health.code : '' }}
-            </span>
-            <span v-if="a.checkin" class="mini-chip" :class="a.checkin.ok ? 'ok' : 'warn'">
-              今日签到 {{ a.checkin.already ? '✓ 已签' : (a.checkin.ok ? '✓' : '✗') }}
-              <span v-if="a.checkin.via"> · {{ a.checkin.via }}</span>
+              最近状态 {{ a.health.ok ? '✓ 正常' : '需要检查' }}
             </span>
           </div>
           <div v-if="scanFor(a.name).sessions.length" class="session-list">
@@ -129,14 +170,15 @@
           <div v-if="tierCaps(a.name).read" class="tier-box">
             <div class="tier-head">
               <span>产品档位</span>
-              <span class="tier-hint">{{ tierCaps(a.name).note }}</span>
+              <span :id="'tier-hint-' + a.name" class="tier-hint">{{ tierCaps(a.name).note }}</span>
             </div>
             <div class="tier-row">
               <button class="act" :disabled="tiers[a.name]?.busy"
+                      :aria-describedby="'tier-hint-' + a.name"
                       @click="doReadTier(a.name)">
-                {{ tiers[a.name]?.busy ? '读取中…' : '读当前档位' }}
+                {{ tiers[a.name]?.busy ? '读取中…' : '读取档位' }}
               </button>
-              <span v-if="tiers[a.name]?.err" class="tier-err">{{ tiers[a.name].err }}</span>
+              <span v-if="tiers[a.name]?.err" class="tier-err" role="alert">{{ tiers[a.name].err }}</span>
             </div>
             <div v-if="tiers[a.name]?.model" class="tier-cur">
               模型 <b>{{ tiers[a.name].model }}</b>
@@ -180,16 +222,29 @@
         </details>
 
         <footer class="agent-actions">
-          <button v-if="canCheckin(a.name)" @click="doCheckin(a.name)" :disabled="ops[a.name] === 'checkin'" class="act checkin">
-            {{ ops[a.name] === 'checkin' ? '签到中…' : '签到' }}
+          <span v-if="a.default" class="act muted" title="当前默认执行体">默认执行体</span>
+          <button v-else @click="doDefault(a)" :disabled="ops[a.name] === 'default'"
+                  class="act default" title="未指定执行体时默认交给它（会同时启用路由）">
+            {{ ops[a.name] === 'default' ? '设置中…' : '设为默认' }}
+          </button>
+          <button v-if="canCheckin(a.name)" @click="doCheckin(a.name)"
+                  :disabled="ops[a.name] === 'checkin' || isCheckinDone(a)"
+                  class="act checkin"
+                  :title="isCheckinDone(a) ? '今天已经签到过了' : '立即签到并查看今日奖励'">
+            {{ ops[a.name] === 'checkin' ? '签到中…' : isCheckinDone(a) ? '今日已签 ✓' : '签到' }}
           </button>
           <span v-else class="act muted" title="该执行体没有签到活动">无签到</span>
-          <button @click="doStart(a.name)" :disabled="ops[a.name] === 'start'" class="act start">
-            {{ ops[a.name] === 'start' ? '启动中…' : '▶ 启动 / 打开' }}
-          </button>
-          <button @click="doStop(a.name)" :disabled="ops[a.name] === 'stop'" class="act stop">
-            {{ ops[a.name] === 'stop' ? '停止中…' : '■ 停止' }}
-          </button>
+          <template v-if="isGuiAgent(a)">
+            <button @click="doStart(a.name)" :disabled="ops[a.name] === 'start' || !a.installed"
+                    class="act start" :title="a.installed ? '启动或打开应用' : '未检测到安装'">
+              {{ ops[a.name] === 'start' ? '启动中…' : '▶ 启动' }}
+            </button>
+            <button @click="doStop(a.name)" :disabled="ops[a.name] === 'stop' || !a.running"
+                    class="act stop" :title="a.running ? '停止当前执行回合' : '当前未运行'">
+              {{ ops[a.name] === 'stop' ? '停止中…' : '■ 停止' }}
+            </button>
+          </template>
+          <span v-else class="act muted" title="无需打开或停止窗口，发送任务时后台按需运行">后台按需运行</span>
         </footer>
       </article>
     </div>
@@ -206,6 +261,13 @@ import { toast, showError } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 import { relTime } from '../utils/fmt.js'
 import { agentLabel } from '../utils/agents.js'
+import {
+  agentPhase, agentPhaseClass, agentStatusText, agentStatusHint,
+  agentKindText, agentFriendlyDescription, agentCatalogStateText,
+  isGuiAgent
+} from '../utils/agentStatus.js'
+import { agentIconSrc } from '../utils/agentIcons.js'
+import { statusLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
 
 const agents = ref([])
@@ -218,17 +280,13 @@ const scan = ref({ agents: [] })
 const caps = ref({})
 const tiers = ref({})
 // 首次配置发现(2026-12-14): 注册表 + 常见目录扫描已安装客户端
-const discovery = ref({})
-const discBusy = ref(false)
-const KNOWN = [
-  ['workbuddy', 'WorkBuddy'],
-  ['codebuddy', 'CodeBuddy CN'],
-  ['trae', 'Trae CN'],
-  ['doubao', '豆包'],
-  ['qwenwork', '千问办公'],
-]
+// 本机 Agent 支持表(2026-12-17: 从高级接入合并到执行体页唯一入口)
+const catalog = ref(null)
+const catBusy = ref(false)
+// 每日自动签到开关(引导第 3 步与执行体页共用同一份 recurring 预设)
+const checkinPrefs = ref({})
 
-const nRun = computed(() => agents.value.filter(a => a.status?.running).length)
+const nReady = computed(() => agents.value.filter(a => agentPhase(a) === 'ready').length)
 const defName = computed(() => {
   const a = agents.value.find(x => x.default)
   return a ? labelFor(a) : '—'
@@ -238,17 +296,37 @@ function labelFor(a) {
   return agentLabel(a.name)
 }
 
-// 只有这三家提供签到活动; codebuddy/qwenwork 等没有签到通道
+// 支持签到活动的四家; codebuddy/qwenwork 等没有签到通道
 function canCheckin(name) {
-  return ['workbuddy', 'doubao', 'trae'].includes(name)
+  return ['workbuddy', 'doubao', 'doubaowork', 'trae'].includes(name)
+}
+function isCheckinDone(a) {
+  const c = a && a.checkin
+  return !!(c && (c.ok || c.already))
+}
+function checkinStatusText(a) {
+  const c = (a && a.checkin) || null
+  if (!isCheckinDone(a)) {
+    return c && c.ok === false ? '今日未签到 · 可再试一次' : '今日未签到'
+  }
+  const bits = ['今日已签']
+  const raw = c.reward !== undefined ? c.reward : c.credit
+  const reward = Number(raw)
+  if (Number.isFinite(reward) && reward > 0) {
+    bits.push('+' + reward + ' 积分')
+  } else {
+    const streak = Number(c.streak)
+    if (Number.isFinite(streak) && streak > 0) bits.push('连续 ' + streak + ' 天')
+  }
+  return bits.join(' · ')
 }
 
 function checkinFailureText(res) {
   const code = (res && res.ui_fallback && res.ui_fallback.code) || (res && res.code)
   if (code === 710010702) {
-    return '豆包服务端拒绝了这次自动签到（710010702 系统错误）。本机接口查询和真实鼠标点击都被拒。' +
+    return '豆包/豆包工作服务端拒绝了这次自动签到（710010702 系统错误）。本机接口查询和真实鼠标点击都被拒。' +
       '历史记录看，同一天反复重试没有成功过，所以今天不用再试；' +
-      '请在豆包左下角点「立即签到」手动完成，签完后这里的核查会显示已签。'
+      '请在应用左下角点「立即签到」手动完成，签完后这里的核查会显示已签。'
   }
   return (res && (res.err || res.note)) || '签到没有完成，请稍后重试。'
 }
@@ -260,16 +338,16 @@ function scanFor(name) {
 
 function hasDetails(a) {
   return Boolean(a.model_prefix || (a.models || []).length || a.health || a.checkin
-    || a.limits || scanFor(a.name).sessions.length)
+    || a.limits || a.version || scanFor(a.name).sessions.length)
 }
 
 // 输入上限(2026-12-13 实测): hard_cap=超过即被输入框静默截断; at_least=写到这个数
 // 仍未截断(真实上限更高或未知); unknown=没测过
 function limitText(l) {
   const n = Number(l.input_chars || 0).toLocaleString('en-US')
-  if (l.input_chars_kind === 'hard_cap') return `${n} 字（硬上限，超出会被静默截断）`
-  if (l.input_chars_kind === 'at_least') return `≥ ${n} 字（未探到顶）`
-  return '未测'
+  if (l.input_chars_kind === 'hard_cap') return `最多约 ${n} 字（超出会被截断）`
+  if (l.input_chars_kind === 'at_least') return `至少 ${n} 字（实际可能更长）`
+  return '尚未测试'
 }
 
 // ---- 产品档位(2026-12-13) ----
@@ -346,15 +424,73 @@ function prettyText(s) {
   return maskPaths(s).replace(/\s+/g, ' ').trim()
 }
 
-async function loadDiscovery() {
-  discBusy.value = true
+async function loadCheckinPrefs() {
   try {
-    const r = await api.discovery()
-    discovery.value = r.agents || {}
-  } catch {
-    discovery.value = {}
+    const r = await api.checkinPrefs()
+    if (r && r.ok !== false) {
+      const next = {}
+      for (const c of (r.items || [])) next[c.agent] = c.enabled !== false
+      checkinPrefs.value = next
+    }
+  } catch { /* 读不到时按默认开启显示，不阻塞主视图 */ }
+}
+
+async function doAutoCheckin(a, ev) {
+  const want = Boolean(ev.target.checked)
+  const prev = checkinPrefs.value[a.name]
+  checkinPrefs.value = { ...checkinPrefs.value, [a.name]: want }
+  ops.value = { ...ops.value, [a.name]: 'prefs' }
+  try {
+    const r = await api.checkinPrefsSet({ [a.name]: want })
+    if (!r || r.ok === false) throw new Error((r && r.message) || '保存失败')
+    const next = {}
+    for (const c of (r.items || [])) next[c.agent] = c.enabled !== false
+    checkinPrefs.value = next
+    toast(want ? `${labelFor(a)} 已开启每日自动签到` : `${labelFor(a)} 已关闭每日自动签到`, 'success')
+  } catch (e) {
+    checkinPrefs.value = { ...checkinPrefs.value, [a.name]: prev }
+    ev.target.checked = prev !== false
+    showError({
+      ...explainError(e, '保存自动签到设置失败'),
+      retry: () => {
+        const fake = { target: { checked: want } }
+        return doAutoCheckin(a, fake)
+      }
+    })
   } finally {
-    discBusy.value = false
+    const nextOps = { ...ops.value }
+    delete nextOps[a.name]
+    ops.value = nextOps
+  }
+}
+
+function scrollToAgentCard(a) {
+  const el = document.getElementById('agent-card-' + a.name)
+  if (!el) return
+  try { el.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+  catch { el.scrollIntoView() }
+  el.classList.remove('card-flash')
+  void el.offsetHeight
+  el.classList.add('card-flash')
+  setTimeout(() => el.classList.remove('card-flash'), 1600)
+}
+
+async function loadCatalog(refresh = false) {
+  if (refresh) catBusy.value = true
+  try {
+    const r = refresh ? await api.agentCatalogRefresh() : await api.agentCatalog()
+    if (r && r.ok !== false) {
+      catalog.value = r
+      if (refresh) toast(r.message || `支持表已刷新（${(r.installed || []).length} 个本机 Agent）`, 'success')
+    } else if (refresh) {
+      toast((r && r.message) || '支持表刷新失败，继续使用本地支持表', 'info')
+      const local = await api.agentCatalog()
+      if (local && local.ok !== false) catalog.value = local
+    }
+  } catch (e) {
+    if (refresh) toast(explainError(e, '刷新支持表失败').message, 'info')
+  } finally {
+    catBusy.value = false
   }
 }
 
@@ -363,7 +499,8 @@ onMounted(() => {
   load()
   loadScan()
   loadCaps()
-  loadDiscovery()
+  loadCatalog()
+  loadCheckinPrefs()
   pollTimer = setInterval(() => {
     if (!document.hidden) {
       load(true)
@@ -396,6 +533,32 @@ async function load(silent = false) {
     if (!silent) error.value = explainError(e, '无法加载执行体').message
   } finally {
     if (!silent) loading.value = false
+  }
+}
+
+async function doDefault(a) {
+  const name = a.name
+  if (!name || ops.value[name]) return
+  ops.value[name] = 'default'
+  try {
+    const r = await api.agentSetDefault(name)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('设置默认失败 · ' + labelFor(a),
+          r.message || '没有设为默认执行体', JSON.stringify(r, null, 2)),
+        retry: () => doDefault(a),
+      })
+    } else {
+      toast(`${labelFor(a)} 已设为默认执行体`, 'success')
+    }
+  } catch (e) {
+    showError({
+      ...explainError(e, '设置默认失败 · ' + labelFor(a)),
+      retry: () => doDefault(a),
+    })
+  } finally {
+    ops.value[name] = ''
+    setTimeout(() => load(true), 400)
   }
 }
 
@@ -434,7 +597,7 @@ async function doStop(name) {
         retry: () => doStop(name),
       })
     } else {
-      toast(`${labelFor({ name })} 停止：${r.message || (r.stopped ? '已停止' : '当前无运行回合')}`,
+      toast(`${labelFor({ name })} 停止：${r.message || (r.stopped ? '已停止执行体' : '当前无运行回合')}`,
         r.stopped ? 'success' : 'info')
     }
   } catch (e) {
@@ -462,7 +625,7 @@ async function doCheckin(name) {
       if (res.reward) bits.push(`+${res.reward}`)
       if (res.credit) bits.push(`+${res.credit}`)
       if (res.streak) bits.push(`连${res.streak}`)
-      toast(`${labelFor({ name })} 签到：${bits.join(' ') || res.note || '完成'}`, 'success')
+      toast(`${labelFor({ name })} 签到：${bits.join(' ') || res.note || '签到完成'}`, 'success')
     } else {
       showError({
         title: '签到失败 · ' + labelFor({ name }),
@@ -478,7 +641,7 @@ async function doCheckin(name) {
     })
   } finally {
     ops.value[name] = ''
-    setTimeout(() => load(true), 2000)
+    setTimeout(() => load(true), 500)
   }
 }
 
@@ -509,14 +672,6 @@ function dotSm(s) {
   if (s === 'done') return 'g'
   if (s === 'failed') return 'r'
   return 'y'
-}
-
-function statusLabel(s) {
-  return {
-    confirm: '待确认', pending: '排队中', dispatching: '派发中',
-    running: '执行中', awaiting_input: '等待指令', paused: '已暂停',
-    done: '完成', failed: '失败', cancelled: '已取消'
-  }[s] || s
 }
 </script>
 
@@ -560,6 +715,14 @@ function statusLabel(s) {
 .login-tip p { margin: 7px 0 0; }
 
 /* 首次配置发现 */
+.cat-adv-link {
+  display: inline-block;
+  margin-left: 8px;
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.cat-adv-link:hover { text-decoration: underline; }
 .discovery {
   margin: 0 0 16px;
   padding: 9px 12px;
@@ -643,8 +806,22 @@ function statusLabel(s) {
   border-radius: 13px;
   background: var(--bg-card);
   box-shadow: var(--shadow-panel);
+  transition: border-color .3s, box-shadow .3s;
 }
-.agent-head { display: flex; align-items: center; gap: 9px; }
+.agent-card.card-flash {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-fill, rgba(59,130,246,.15));
+}
+.agent-head { display: flex; align-items: center; gap: 8px; }
+.agent-ic {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  object-fit: contain;
+}
 .agent-name { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
 .agent-name b { font-size: 13.5px; font-weight: 600; color: var(--fg); }
 .agent-name small { color: var(--fg-faint); font: 10px var(--mono); }
@@ -676,6 +853,7 @@ function statusLabel(s) {
 }
 .state-pill.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 28%, transparent); background: var(--ok-soft); }
 .state-pill.off { color: var(--fg-faint); }
+.state-hint { font-size: 10.5px; line-height: 1.5; color: var(--fg-dim); align-self: center; }
 .busy-pill { color: var(--accent); font-size: 10.5px; }
 .agent-desc {
   margin: 10px 0 0;
@@ -771,6 +949,39 @@ function statusLabel(s) {
 .session-row { display: flex; align-items: center; gap: 5px; margin-top: 5px; min-width: 0; }
 .session-title { overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
 .session-time { margin-left: auto; color: var(--fg-faint); white-space: nowrap; }
+.checkin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 9px 0 0;
+  padding: 6px 9px;
+  border: 1px solid var(--border-faint);
+  border-radius: 8px;
+  background: rgb(var(--ink) / 0.025);
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+.checkin-row small { margin-left: auto; font-size: 10px; color: var(--fg-faint); white-space: nowrap; }
+.checkin-badge { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; color: var(--fg-muted); }
+.checkin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-faint); flex: none; }
+.checkin-row.done { border-color: color-mix(in srgb, var(--ok) 28%, transparent); background: var(--ok-soft); }
+.checkin-row.done .checkin-badge { color: var(--ok); }
+.checkin-row.done .checkin-dot { background: var(--ok); }
+.auto-checkin-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 2px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-faint);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.auto-checkin-row input { accent-color: var(--accent); cursor: pointer; }
+.auto-checkin-row small { margin-left: auto; font-size: 10.5px; color: var(--fg-faint); }
 .agent-actions { display: flex; gap: 6px; margin-top: auto; padding-top: 13px; border-top: 1px solid var(--border-faint); }
 .act {
   padding: 5px 8px;
@@ -781,6 +992,7 @@ function statusLabel(s) {
 }
 .act:hover { border-color: var(--border-strong); }
 .act.checkin { color: var(--accent); background: var(--accent-fill); }
+.act.default { color: var(--accent); background: var(--accent-soft); }
 .act.start { color: var(--ok); background: var(--ok-soft); }
 .act.stop { margin-left: auto; color: var(--bad); background: var(--bad-soft); }
 .act.muted {

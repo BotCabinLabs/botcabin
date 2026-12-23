@@ -22,7 +22,7 @@
       <!-- 状态收成一行, 不抢主操作 -->
       <div class="statusline">
         <span class="dot" :class="online ? 'g' : 'r'"></span>
-        <span>{{ agents.length || '—' }} 个执行体</span>
+        <span>{{ agents.length || '—' }} 个执行体 · {{ usableCount }} 可用</span>
         <span class="sep">·</span>
         <span>今日签到 {{ checkinOk }}/{{ checkinTotal }}</span>
         <template v-if="attention.length">
@@ -41,6 +41,37 @@
           <small>{{ needSummary }}</small>
         </span>
         <span class="nh-go">去处理 →</span>
+      </section>
+
+      <!-- 离开期间摘要(2026-12-15): 重新打开控制台时告诉你完成了多少任务 -->
+      <section v-if="away" class="need-home away-home" role="button" tabindex="0"
+               @click="openAway" @keydown.enter="openAway">
+        <span class="nh-icon" aria-hidden="true">✓</span>
+        <span class="nh-main">
+          <b>你不在时完成了 {{ away.done }} 个任务<span v-if="away.other">，另有 {{ away.other }} 个需查看</span></b>
+          <small>点击查看最近结果</small>
+        </span>
+        <span class="nh-go">查看 →</span>
+      </section>
+
+      <!-- 首次准备清单(beta.2): 不打扰的轻提示, 完成后/忽略后消失 -->
+      <section v-if="showChecklist" class="setup-home" aria-label="首次准备清单">
+        <span class="sh-badge" aria-hidden="true">准备</span>
+        <span class="sh-main">
+          <b>还差几步就能发第一个任务</b>
+          <span class="sh-items">
+            <span :class="{ ok: onboarding.steps?.env_ok }">
+              {{ onboarding.steps?.env_ok ? '✓' : '○' }} 环境检查</span>
+            <span :class="{ ok: onboarding.steps?.agent_ok }">
+              {{ onboarding.steps?.agent_ok ? '✓' : '○' }} 至少一个 AI 应用可用</span>
+            <span :class="{ ok: onboarding.steps?.has_task }">
+              {{ onboarding.steps?.has_task ? '✓' : '○' }} 发出第一个任务</span>
+          </span>
+        </span>
+        <span class="sh-ops">
+          <button type="button" class="sh-btn primary" @click="goWelcome">继续准备</button>
+          <button type="button" class="sh-btn" @click="dismissChecklist">不再提示</button>
+        </span>
       </section>
 
       <!-- 运行态(2026-12-14): 派发后不只给一个 toast, 直接看到走到哪一步 -->
@@ -108,14 +139,17 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import DispatchComposer from '../components/DispatchComposer.vue'
 import WidgetDock from '../components/WidgetDock.vue'
 import { agentLabel } from '../utils/agents.js'
+import { agentPhase } from '../utils/agentStatus.js'
 import { relTime, dur, fmtClock } from '../utils/fmt.js'
+import { phaseLabel as taskPhaseLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
 
+const route = useRoute()
 const router = useRouter()
 const markSrc = '/console/mark-128.png'
 const composer = ref(null)
@@ -127,6 +161,47 @@ const usage = ref({})
 const decisions = ref({})
 const online = ref(false)
 const nowTs = ref(Date.now() / 1000)
+const away = ref(null)
+const onboarding = ref(null)
+const showChecklist = computed(() =>
+  !!(onboarding.value && onboarding.value.show_checklist))
+async function goWelcome() { router.push('/welcome') }
+async function dismissChecklist() {
+  try {
+    await api.onboardingUpdate({ action: 'dismiss_checklist' })
+  } catch { /* 本地先隐藏, 失败下次再提示 */ }
+  if (onboarding.value) onboarding.value = { ...onboarding.value, show_checklist: false }
+}
+let awayChecked = false
+const AWAY_KEY = 'bc.lastSeenTs'
+function markSeen() {
+  try { localStorage.setItem(AWAY_KEY, String(Date.now() / 1000)) } catch (e) {}
+}
+function checkAway(list) {
+  if (awayChecked || !Array.isArray(list)) return
+  awayChecked = true
+  let last = 0
+  try { last = Number(localStorage.getItem(AWAY_KEY) || 0) } catch (e) {}
+  if (!last) { markSeen(); return }
+  const visible = list.filter(t => (t.lifecycle || 'open') !== 'closed')
+  const done = visible.filter(t => t.status === 'done' && Number(t.ts || 0) > last)
+  const other = visible.filter(t => ['failed', 'cancelled'].includes(t.status)
+    && Number(t.ts || 0) > last)
+  if (done.length || other.length) {
+    away.value = {
+      done: done.length,
+      other: other.length,
+      ids: done.concat(other).map(t => t.task_id),
+    }
+  }
+  markSeen()
+}
+function openAway() {
+  const ids = (away.value && away.value.ids) || []
+  away.value = null
+  if (ids[0]) router.push(`/tasks/${ids[0]}`)
+  else router.push({ path: '/tasks', query: { tab: 'done' } })
+}
 
 const examples = [
   { label: '写文件', desc: '生成笔记、清单、报告，完成后报出路径',
@@ -139,8 +214,10 @@ const examples = [
     text: '写入数字 1 到 20 每行一个，每写 5 个停 3 秒，写完报总行数。' }
 ]
 
+const usableCount = computed(() =>
+  agents.value.filter(a => agentPhase(a) === 'ready').length)
 const checkinTotal = computed(() =>
-  agents.value.filter(a => a.checkin).length || 3)
+  agents.value.filter(a => a.checkin).length || 4)
 const checkinOk = computed(() =>
   agents.value.filter(a => a.checkin && a.checkin.ok).length)
 // 首页列表改成真实任务(2026-12-14): 原先「最近任务」取的是执行体会话, 完成
@@ -153,7 +230,8 @@ const recentTasks = computed(() =>
     .slice(0, 6))
 const recentDone = computed(() =>
   tasks.value
-    .filter(t => ['done', 'failed', 'cancelled'].includes(t.status))
+    .filter(t => (t.lifecycle || 'open') !== 'closed'
+      && ['done', 'failed', 'cancelled'].includes(t.status))
     .sort((a, b) => (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
     .slice(0, 5))
 const needSummary = computed(() => {
@@ -164,9 +242,8 @@ const needSummary = computed(() => {
 })
 function goNeeds() {
   const first = needs.value[0]
-  router.push({ path: '/tasks', query: {
-    tab: 'action', ...(first && first.task_id ? { open: first.task_id } : {})
-  } })
+  if (first && first.task_id) router.push(`/tasks/${first.task_id}`)
+  else router.push({ path: '/tasks', query: { tab: 'action' } })
 }
 const active = computed(() =>
   tasks.value
@@ -174,21 +251,8 @@ const active = computed(() =>
     .sort((a, b) => (b.created_ts || b.ts || 0) - (a.created_ts || a.ts || 0))
     .slice(0, 3))
 
-const PHASE_LABEL = {
-  accepted: '已受理',
-  preparing: '准备执行体',
-  waiting_reply: '等待回复',
-  running: '执行中',
-  dispatching: '派发中',
-  queued: '排队中',
-  awaiting_input: '等你回复',
-  paused: '已暂停',
-  done: '已完成',
-  failed: '失败',
-  cancelled: '已停止'
-}
 function phaseLabel(t) {
-  return PHASE_LABEL[t.phase] || PHASE_LABEL[t.status] || t.status || '处理中'
+  return taskPhaseLabel(t, '处理中')
 }
 function lastEvent(t) {
   const ev = (t.events || []).slice(-1)[0]
@@ -202,7 +266,7 @@ function elapsed(t) {
   return dur(Math.max(0, nowTs.value - start))
 }
 function openRuntime(t) {
-  router.push({ path: '/tasks', query: { open: t.task_id } })
+  router.push(`/tasks/${t.task_id}`)
 }
 
 function fillExample(e) {
@@ -213,14 +277,20 @@ function focusComposer() {
   if (composer.value) composer.value.focus()
 }
 
-function onDispatched() {
+function onDispatched(taskId) {
+  // 2026-12-17: 首页/新建任务提交成功后直接进入该任务的聚焦线程，
+  // 不再停留首页只靠 toast 提示去任务中心手动找。
+  if (taskId) {
+    router.push(`/tasks/${taskId}`)
+    return
+  }
   loadTasks()
   setTimeout(loadTasks, 1200)
   setTimeout(loadRecent, 4000)
 }
 
 function openTask(t) {
-  router.push({ path: '/tasks', query: { open: t.task_id } })
+  router.push(`/tasks/${t.task_id}`)
 }
 
 function dotCls(s) {
@@ -245,9 +315,9 @@ async function loadTasks() {
 }
 
 async function loadRecent() {
-  const [a, w, u, tk, na, dc] = await Promise.allSettled([
+  const [a, w, u, tk, na, dc, ob] = await Promise.allSettled([
     api.agentsOverview(), api.watchdog(), api.usage(1), api.tasks(),
-    api.attention(), api.decisions(20, 7)
+    api.attention(), api.decisions(20, 7), api.onboardingSummary()
   ])
   if (a.status === 'fulfilled') {
     agents.value = a.value.agents || []
@@ -257,7 +327,10 @@ async function loadRecent() {
     attention.value = (w.value.attention || [])
   }
   if (u.status === 'fulfilled') usage.value = u.value || {}
-  if (tk.status === 'fulfilled') tasks.value = tk.value.tasks || []
+  if (tk.status === 'fulfilled') {
+    tasks.value = tk.value.tasks || []
+    checkAway(tasks.value)
+  }
   if (na.status === 'fulfilled') needs.value = na.value.tasks || []
   if (dc.status === 'fulfilled') {
     const by = (dc.value.stats || {}).by_decision || {}
@@ -267,6 +340,7 @@ async function loadRecent() {
       prefs: (dc.value.prefs || []).length
     }
   }
+  if (ob.status === 'fulfilled') onboarding.value = ob.value || null
 }
 
 let tickTimer = null
@@ -274,6 +348,13 @@ let taskTimer = null
 let slowTimer = null
 onMounted(() => {
   loadRecent()
+  const draft = typeof route.query.draft === 'string' ? route.query.draft : ''
+  if (draft) {
+    setTimeout(() => {
+      if (composer.value) composer.value.fill(draft)
+      router.replace({ path: '/home' })
+    }, 160)
+  }
   tickTimer = setInterval(() => { nowTs.value = Date.now() / 1000 }, 1000)
   taskTimer = setInterval(() => {
     if (!document.hidden) loadTasks()
@@ -282,13 +363,16 @@ onMounted(() => {
     if (!document.hidden) loadRecent()
   }, 45000)
   window.addEventListener('bc-focus-composer', focusComposer)
+  window.addEventListener('beforeunload', markSeen)
   setTimeout(focusComposer, 80)
 })
 onBeforeUnmount(() => {
   if (tickTimer) clearInterval(tickTimer)
   if (taskTimer) clearInterval(taskTimer)
   if (slowTimer) clearInterval(slowTimer)
+  markSeen()
   window.removeEventListener('bc-focus-composer', focusComposer)
+  window.removeEventListener('beforeunload', markSeen)
 })
 </script>
 
@@ -405,6 +489,57 @@ h1 {
   white-space: nowrap;
 }
 .nh-go { flex: none; font-size: 11px; color: var(--warn); }
+.setup-home {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-line);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-fill);
+}
+.sh-badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+.sh-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.sh-main b { font-size: 12px; color: var(--fg); font-weight: 600; }
+.sh-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+.sh-items .ok { color: var(--ok); }
+.sh-ops { flex: none; display: flex; align-items: center; gap: 6px; }
+.sh-btn {
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+.sh-btn:hover { color: var(--fg); border-color: var(--border-strong); }
+.sh-btn.primary {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+@media (max-width: 720px) {
+  .setup-home { flex-wrap: wrap; }
+  .sh-ops { width: 100%; justify-content: flex-end; }
+}
 .runtime {
   width: 100%;
   margin-top: 18px;

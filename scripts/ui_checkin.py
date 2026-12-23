@@ -32,8 +32,8 @@ AGENTS = {
     "trae": {"module": "trae_driver", "url_fn": "_page_url",
              "pre_click_css": ".icube-titlebar-cn-free-upgrade-button"},
     "doubao": {"module": "doubao_driver", "url_fn": "_chat_url"},
+    "doubaowork": {"module": "doubaowork_driver", "url_fn": "_chat_url"},
     "workbuddy": {"module": "cdp_driver", "url_fn": "_page"},
-    "qoder": {"module": "qoder_driver", "url_fn": "_page_url"},
     "codebuddy": {"module": "codebuddy_driver", "url_fn": "_find_chat_target"},
 }
 
@@ -194,7 +194,7 @@ def ui_checkin(agent: str, quiet: bool = False) -> dict:
         return {"ok": False, "error": f"不支持的执行体: {agent}"}
 
     # 专用通道: 零额度、零聊天、确定性最高
-    dedicated = {"doubao": "doubao_driver", "doubaox": "doubao_driver",
+    dedicated = {"doubao": "doubao_driver", "doubaowork": "doubaowork_driver",
                  "trae": "trae_driver", "workbuddy": "workbuddy_api"}
     mod_name = dedicated.get(agent)
     if mod_name:
@@ -237,7 +237,7 @@ def ui_checkin(agent: str, quiet: bool = False) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("用法: python scripts/ui_checkin.py <trae|doubao|workbuddy|qoder|codebuddy>")
+        print("用法: python scripts/ui_checkin.py <trae|doubao|workbuddy|codebuddy>")
         sys.exit(2)
     agent = sys.argv[1].strip().lower()
     r = ui_checkin(agent)

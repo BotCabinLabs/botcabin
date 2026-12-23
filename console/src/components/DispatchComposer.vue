@@ -8,10 +8,15 @@
        @drop.prevent="onDrop">
     <div class="dc" :class="{ focus: focused, pulse: pulsing }">
       <textarea ref="ta" v-model="text" rows="1"
-                placeholder="描述任务，或输入 / 调命令…"
+                placeholder="描述任务，输入 @ 指定执行体，或输入 / 调命令…"
                 @focus="focused = true" @blur="focused = false"
                 @keydown="onKeydown"
+                @input="onTextInput" @click="syncCaret" @keyup="syncCaret"
                 @keydown.enter.exact="onEnter" @paste="onPaste"></textarea>
+
+      <!-- @ 执行体面板(2026-12-21): 首页/新建任务 —— 选中即把本单交给该执行体 -->
+      <AgentMentionPanel v-if="atOpen" :items="atMatches" :selected="atSel"
+                         @pick="pickAgent" @hover="i => (atSel = i)" />
 
       <!-- 斜杠命令面板: 本地命令 + 当前执行体的技能 -->
       <div v-if="cmdOpen && cmdMatches.length" class="cmd-panel" role="listbox">
@@ -155,7 +160,10 @@
             <span v-else class="send-ico" aria-hidden="true">↑</span>
           </button>
         </div>
-        <span class="dc-hint">Enter 发送 · Shift+Enter 换行 · / 命令</span>
+        <span class="dc-hint">Enter 发送 · Shift+Enter 换行 · / 命令 · @ 执行体
+          <router-link class="dc-hint-link" :to="{ path: '/help', query: { section: 'keys' } }"
+                       title="打开帮助页的输入语法与快捷键（非输入态按 ?）">快捷键 ?</router-link>
+        </span>
       </div>
 
       <div v-if="text.length" class="size-row" :class="{ warn: overCap }" :title="sizeTitle">
@@ -187,7 +195,15 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { api } from '../api.js'
 import AppIcon from './AppIcon.vue'
 import MenuPicker from './MenuPicker.vue'
+import AgentMentionPanel from './AgentMentionPanel.vue'
+import {
+  mentionQuery, removeMention, filterAgentChoices,
+  loadRecentAgents, rememberAgent, orderByRecent, agentStateOfPhase
+} from '../utils/mention.js'
 import { agentLabel } from '../utils/agents.js'
+import {
+  agentKind, agentMenuDesc, agentPhase, agentStatusHint
+} from '../utils/agentStatus.js'
 import { explainError } from '../utils/errors.js'
 import { confirmAction, toast } from '../feedback.js'
 
@@ -201,6 +217,7 @@ const focused = ref(false)
 const pulsing = ref(false)
 const catalogs = ref({})
 const caps = ref({})
+const roster = ref([])
 const dispatching = ref(false)
 const uploading = ref(false)
 const msg = ref('')
@@ -217,12 +234,10 @@ const dragDepth = ref(0)
 const paramsOpen = ref(false)
 const paramsDir = ref('up')
 const ppWrap = ref(null)
-const agentList = ['workbuddy', 'codebuddy', 'trae', 'doubao',
-  'qwenwork', 'doubaox', 'openai-compat']
+const agentList = ['workbuddy', 'codebuddy', 'trae', 'doubao', 'doubaowork',
+  'qwenwork', 'deepseek-harness', 'opencode', 'openai-compat']
 
-const agentCaps = computed(() =>
-  caps.value[agent.value] ||
-  (agent.value === 'doubaox' ? caps.value.doubao : null))
+const agentCaps = computed(() => caps.value[agent.value] || null)
 const modeOpts = computed(() => (agentCaps.value && agentCaps.value.modes) || [])
 
 // 产品档位: 驱动声明能切 + 选中的模型确实有多档, 两个条件同时满足才显示
@@ -300,18 +315,41 @@ const modelTitle = computed(() => catalog.value.length
   : '该执行体暂无模型目录, 由路由自动选档')
 
 const agentOptions = computed(() => {
-  const known = new Set(agentList)
-  const extra = Object.keys(caps.value).filter(a => !known.has(a))
+  // 已下线的历史执行体不进入新任务选择器。
+  const hidden = new Set(['doubaox'])
+  // 统一来源: 后端 roster(支持表 + 注册表 + 实际可用性); 未加载时用内置名单兜底。
+  // 支持表内 7 个执行体始终列出; 额外插件/实验执行体仅在已启用时列出。
+  let rows = roster.value.filter(a => !hidden.has(a.name) && (
+    a.supported || a.plugin || (a.enabled && a.phase === 'ready')))
+  if (!rows.length) {
+    const known = new Set(agentList)
+    const extra = Object.keys(caps.value).filter(a => !known.has(a) && !hidden.has(a))
+    rows = [...agentList, ...extra].map(name => ({
+      name, label: agentLabel(name), phase: '',
+      kind: (name === 'deepseek-harness' || name === 'opencode') ? 'cli' : 'gui',
+    }))
+  }
   return [
     { value: '', label: '自动路由', desc: '按任务挑最合适的执行体', hint: '推荐' },
-    ...[...agentList, ...extra].map(a => {
-      const c = caps.value[a] || (a === 'doubaox' ? caps.value.doubao : null)
+    ...rows.map(a => {
+      const c = caps.value[a.name] || null
       const n = (c && Array.isArray(c.models_detail)) ? c.models_detail.length : 0
+      const phase = agentPhase(a)
+      const bad = phase === 'missing' || phase === 'disabled'
+      const comp = a.compat || {}
+      const verHint = comp.state && !['tested', 'missing'].includes(comp.state)
+        ? (comp.state === 'unknown' ? '版本未知' : '版本待验证') : ''
+      const hint = [n ? `${n} 模型` : '', verHint].filter(Boolean).join(' · ')
       return {
-        value: a,
-        label: agentLabel(a),
-        desc: (c && c.blocked && c.blocked.reason) || '',
-        hint: a === 'doubaox' ? '同豆包' : (n ? `${n} 模型` : '')
+        value: a.name,
+        label: a.label || agentLabel(a.name),
+        desc: a.phase ? agentMenuDesc(a) : '',
+        title: [a.phase ? agentStatusHint(a) : '', comp.note || ''].filter(Boolean).join('；'),
+        phase: a.phase || '',
+        state: agentStateOfPhase(a.phase),
+        kind: agentKind(a),
+        disabled: bad,
+        hint
       }
     })
   ]
@@ -322,10 +360,16 @@ function modelDesc(m) {
   if (tiers.length) {
     bits.push('上下文 ' + tiers.join('/')
       + (tiers.length > 1 && m.context_default ? `（默认 ${m.context_default}）` : ''))
+  } else if (m.context) {
+    bits.push('上下文 ' + fmtCtx(m.context))
   }
-  const lv = (m.reasoning && m.reasoning.product && m.reasoning.product.levels) || []
+  const r = m.reasoning || {}
+  let lv = (r.product && r.product.levels) || []
+  if (!lv.length && r.mode === 'independent') lv = r.levels || []
   if (lv.length) bits.push('思考 ' + lv.join('/'))
   if (m.max_mode) bits.push('Max ' + m.max_mode)
+  if (m.max_output) bits.push('输出 ' + fmtCtx(m.max_output))
+  if (m.free) bits.push('免费')
   if (m.blocked) bits.push(m.blocked.reason || '当前不可用')
   return bits.join(' · ')
 }
@@ -382,21 +426,31 @@ function modelTip(m) {
   if (tiers.length) {
     bits.push('上下文档位 ' + tiers.join(' / ') + (tiers.length > 1
       ? '（默认 ' + m.context_default + '，切高档更费积分）' : ''))
+  } else if (m.context) {
+    bits.push('上下文 ' + fmtCtx(m.context))
   } else {
-    bits.push(m.max_mode ? '上下文 不开 Max 时产品未标' : '上下文档位 未读到')
+    bits.push(m.max_mode ? '上下文 不开 Max 时产品未标' : '上下文未标')
   }
   if (m.max_mode) bits.push('可开 Max → ' + m.max_mode + '（更费积分）')
-  const think = (m.reasoning && m.reasoning.product) || {}
-  if (think.levels && think.levels.length) {
-    bits.push('思考强度 ' + think.levels.join('/') +
-      (think.driven ? '' : '（产品里有，BotCabin 暂不支持切换）'))
+  const r = m.reasoning || {}
+  const think = r.product || {}
+  let lv = think.levels || []
+  if (!lv.length && r.mode === 'independent') lv = r.levels || []
+  if (lv.length) {
+    const labels = (r.mode === 'independent' && r.labels && r.labels.length)
+      ? r.labels : lv
+    bits.push('推理档 ' + labels.join('/') +
+      (think.driven || r.mode === 'independent' ? '' : '（仅展示，未接入切换）'))
   } else if (think.read) {
-    bits.push('思考强度 产品不提供')
+    bits.push('推理档 产品不提供')
+  } else if (r.note) {
+    bits.push(r.note)
   }
-  if (m.vendor_context) bits.push('厂商 API 口径 ' + fmtCtx(m.vendor_context))
-  if (m.max_output) bits.push('最大输出 ' + fmtCtx(m.max_output) + '（厂商口径）')
+  if (m.vendor_context) bits.push('厂商口径 ' + fmtCtx(m.vendor_context))
+  if (m.max_output) bits.push('最大输出 ' + fmtCtx(m.max_output))
   if (m.vision === true) bits.push('支持图片')
   else if (m.vision === false) bits.push('仅文本')
+  if (m.note) bits.push(m.note)
   if (m.product_note) bits.push(m.product_note)
   if (m.blocked) bits.push(m.blocked.reason || '当前不可用')
   return bits.join(' · ') || '参数未公开'
@@ -430,7 +484,8 @@ const EFFORT_OPTS = {
     { v: 'high', l: '极致 1.00x' }
   ]
 }
-const NO_EFFORT = new Set(['trae', 'codebuddy', 'doubaox', 'qwenwork'])
+const NO_EFFORT = new Set(['trae', 'codebuddy',
+  'qwenwork', 'deepseek-harness', 'opencode'])
 const effortOpts = computed(() => {
   if (agentCaps.value && agentCaps.value.blocked) return []
   const m = catalog.value.find(x => x.id === model.value)
@@ -499,10 +554,67 @@ const SKILL_RISK_TAGS = ['payment', 'external', 'system']
 
 function onEnter(e) {
   if (e.isComposing || e.keyCode === 229) return
+  if (e.defaultPrevented) return          // @ 面板的 Enter 已在 onKeydown 里处理(选定执行体)
   if (cmdOpen.value && cmdMatches.value.length) return
   e.preventDefault()
   if (handleSlash()) return
   doDispatch()
+}
+
+// ---------------- @ 执行体提及(2026-12-21) ----------------
+// 输入 @ → 弹出已安装/支持的执行体(与页脚执行体选择器同一份名单);
+// 继续输入按 名称/机器名 过滤; ↑↓ 选择, Enter/Tab 或点击选定, Esc 关闭。
+// 选定后把 @token 从正文里移除, 并把本单执行体设为它(与页脚 MenuPicker 同一状态)。
+const caretPos = ref(0)
+const atClosed = ref(false)
+const atSel = ref(0)
+const recentAgents = ref(loadRecentAgents())
+const atHit = computed(() => atClosed.value ? null : mentionQuery(text.value, caretPos.value))
+const atMatches = computed(() => {
+  const h = atHit.value
+  if (!h) return []
+  const choices = agentOptions.value.filter(o => o.value && !o.disabled).map(o => {
+    // 面板已有在线/离线徽标，说明行只留状态之外的补充信息
+    let desc = o.desc || ''
+    if (o.phase === 'ready') desc = o.kind === 'cli' ? '后台运行' : '就绪'
+    else if (o.phase === 'stopped') desc = '已安装 · 未启动（派发时自动拉起）'
+    return { ...o, desc }
+  })
+  const filtered = filterAgentChoices(choices, h.query)
+  return orderByRecent(filtered, recentAgents.value)
+    .map(c => ({ ...c, recent: recentAgents.value.includes(c.value) }))
+})
+const atOpen = computed(() => !!(atHit.value && atMatches.value.length))
+// 只在 @ 查询串变化时重置选中项; 名单后台刷新(20s roster/catalog)重算 atMatches 时不跳回第一项
+watch(() => (atHit.value ? atHit.value.query : null), () => { atSel.value = 0 })
+watch(atMatches, (list) => { if (atSel.value >= list.length) atSel.value = 0 })
+
+function onTextInput(e) {
+  caretPos.value = (e && e.target && e.target.selectionStart) || 0
+  atClosed.value = false
+}
+function syncCaret(e) {
+  caretPos.value = (e && e.target && e.target.selectionStart) || 0
+}
+function pickAgent(a) {
+  const h = atHit.value
+  if (!h || !a) return
+  const r = removeMention(text.value, h.start, h.end)
+  atClosed.value = true
+  text.value = r.text
+  caretPos.value = r.caret
+  const same = agent.value === a.value
+  agent.value = a.value
+  recentAgents.value = rememberAgent(a.value)
+  nextTick(() => {
+    const el = ta.value
+    if (el) {
+      el.focus()
+      try { el.setSelectionRange(r.caret, r.caret) } catch (err) { /* 老浏览器 */ }
+    }
+    autogrow()
+  })
+  if (!same) toast(`已指定执行体：${a.label}`, 'success')
 }
 
 // ---------------- 斜杠命令 ----------------
@@ -579,6 +691,24 @@ function handleSlash() {
 }
 
 function onKeydown(e) {
+  if (atOpen.value) {
+    const n = atMatches.value.length
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      atSel.value = (atSel.value + 1) % n
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      atSel.value = (atSel.value - 1 + n) % n
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      atClosed.value = true
+    } else if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing) {
+      e.preventDefault()
+      e.stopPropagation()
+      pickAgent(atMatches.value[atSel.value])
+    }
+    return
+  }
   if (!cmdOpen.value || !cmdMatches.value.length) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
@@ -630,6 +760,16 @@ async function runCommand(line) {
 async function doDispatch() {
   const t = text.value.trim()
   if (!t || dispatching.value || uploading.value) return
+  if (agent.value) {
+    const row = roster.value.find(a => a.name === agent.value)
+    if (row && (row.phase === 'missing' || row.phase === 'disabled')) {
+      ok.value = false
+      msg.value = row.phase === 'missing'
+        ? `${row.label || agentLabel(row.name)} 未安装，请先安装或改回自动路由`
+        : `${row.label || agentLabel(row.name)} 已停用路由，请到执行体页启用或改回自动路由`
+      return
+    }
+  }
   const info = skillInfo.value
   const risky = info ? (info.tags || []).filter(x => SKILL_RISK_TAGS.includes(x)) : []
   if (risky.length) {
@@ -658,6 +798,7 @@ async function doDispatch() {
       msg.value = '已受理,执行进度可在任务中心跟踪'
       text.value = ''
       attachments.value = []
+      if (agent.value) recentAgents.value = rememberAgent(agent.value)
       skill.value = ''
       paramsOpen.value = false
       emit('dispatched', r.task_id || '')
@@ -772,20 +913,34 @@ function fill(t) {
 defineExpose({ focus, fill })
 
 let refreshTimer = null
+let rosterTimer = null
 onMounted(() => {
   loadCatalog()
+  loadRoster()
   nextTick(autogrow)
   document.addEventListener('mousedown', onDocDown, true)
   document.addEventListener('keydown', onDocKey)
   window.addEventListener('resize', onWinResize)
   refreshTimer = setInterval(loadCatalog, 120000)
+  rosterTimer = setInterval(loadRoster, 20000)
 })
 onBeforeUnmount(() => {
   if (refreshTimer) clearInterval(refreshTimer)
+  if (rosterTimer) clearInterval(rosterTimer)
   document.removeEventListener('mousedown', onDocDown, true)
   document.removeEventListener('keydown', onDocKey)
   window.removeEventListener('resize', onWinResize)
 })
+
+async function loadRoster() {
+  try {
+    const r = await fetch('/api/agent-roster')
+    if (r.ok) {
+      const j = await r.json()
+      roster.value = Array.isArray(j.agents) ? j.agents : []
+    }
+  } catch { /* roster 缺席时用内置名单/能力表兜底 */ }
+}
 
 async function loadCatalog() {
   try {
@@ -927,6 +1082,12 @@ async function loadCatalog() {
   font-size: 10.5px;
   color: var(--fg-faint);
 }
+.dc-hint-link {
+  margin-left: 6px;
+  color: var(--fg-muted);
+  text-decoration: none;
+}
+.dc-hint-link:hover { color: var(--accent); }
 .icon-chip {
   display: inline-flex;
   align-items: center;

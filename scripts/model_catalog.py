@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""model_catalog.py —— 模型与执行体的参数目录（2026-12-13 重构）。
+"""model_catalog.py —— 模型与执行体的参数目录。
 
 BotCabin 驱动的是**客户端**(WorkBuddy/CodeBuddy/Trae/豆包/QwenWork), 不直接调
 模型厂商的 API。所以「模型带的上下文是多少」要看**产品在客户端里给这个模型
@@ -8,13 +8,13 @@ BotCabin 驱动的是**客户端**(WorkBuddy/CodeBuddy/Trae/豆包/QwenWork), �
 
 数据分三层, 各带来源, 不混用:
 
-①' PRODUCT —— 产品内实际提供的(主数据, 2026-12-13 在客户端界面逐模型读出):
+①' PRODUCT —— 产品内实际提供的(主数据, 在客户端界面逐模型读出):
    context_tiers 上下文档位(如 300K/600K/960K)、context_default 默认档、
    max_mode(Trae 的 Max 开关)、thinking_levels 思考强度档(逐模型不同)。
    没读到的模型如实留空, 不拿厂商数字去补。
 ① VENDOR —— 厂商 API 文档的口径(旁证): 上下文/最大输入/最大输出/模态,
    VENDOR_SOURCES 是出处。只作参考, **不参与拦截**。
-② agent_context —— 2026-12-10 目录里的沿用值(出处已回溯不到), 同样只是旁证。
+② agent_context —— 目录里的沿用值(出处已回溯不到), 同样只是旁证。
 ③ 执行体硬限制与实测边界 —— scripts/agent_registry.json 的 limits
    (输入框单次上限 / 默认模型实测通过、失败的 token 数), 由
    tools/model_params_probe.py 实测后同步进去。
@@ -28,14 +28,16 @@ BotCabin 驱动的是**客户端**(WorkBuddy/CodeBuddy/Trae/豆包/QwenWork), �
 + 产品内: context_tiers, context_default, max_mode, thinking_levels, context_source
 + 旁证: max_input, vision, video, vendor_context, agent_context
 
-重要语义（2026-12-10 复核）：
+重要语义：
   - 豆包：推理强度是**独立五档**，逐模型不同（见 DOUBAO_MODELS 的 efforts）；
   - WorkBuddy：前三项「快速/均衡/极致」是**模型档位**，不是独立推理档；
-    产品另有独立的「思考强度」设置(2026-12-13 文档确认, 入口未读到);
-  - CodeBuddy / Trae：产品都有逐模型的「思考强度」(PRODUCT.thinking), 但
-    BotCabin **还没有实现切换** —— efforts_for() 仍返回空, 不冒充支持;
-  - QwenWork：输入区没有独立的思考档控件(2026-12-13 截图); 模型菜单内未核实。
-`efforts_for()` 对 WB/Qoder 仍返回 low/medium/high，含义是“档位映射”，
+    产品另有独立的「思考强度」设置;
+  - CodeBuddy / Trae：产品都有逐模型的「思考强度」(PRODUCT.thinking)，已通过
+    产品档位控制暴露（tier_controls.thinking / select_thinking_level，2026-12-13
+    实机验证能读能切），不是独立 reasoning 档；select_effort() 仍不支持；
+    WorkBuddy 的思考强度同样走产品档位控制。
+  - QwenWork：输入区没有独立的思考档控件; 模型菜单内未核实。
+`efforts_for()` 对 WB 仍返回 low/medium/high，含义是“档位映射”，
 由 agent_adapter 的 reasoning.mode=model_tier 明确标注，UI 不冒充思考档。
 """
 from __future__ import annotations
@@ -44,14 +46,14 @@ import json
 import re
 from pathlib import Path
 
-EFFORT_ORDER = ["none", "low", "medium", "high", "ultra", "max", "xhigh"]
+EFFORT_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"]
 
 # 豆包推理强度菜单（独立于模型，逐模型生效）
 DOUBAO_EFFORTS = ["low", "medium", "high", "ultra", "max"]
 
 
 # =====================================================================
-# ① 厂商官方口径（2026-12-13 联网逐个查证；数字为 tokens）
+# ① 厂商官方口径
 #    conf: official=官方文档明示 | media=仅媒体报道 | partial=部分核实 | unknown=未公开
 # =====================================================================
 def _v(context=0, max_input=None, max_output=None, vision=None, video=None,
@@ -123,9 +125,6 @@ VENDOR = {
     "kimi-k3": _v(1_048_576, None, 131_072, vision=True, video=True, src="kimi"),
     "kimi-k2.8-preview": _v(1_048_576, None, None, vision=True, video=True,
                             src="kimi-code", note="最大输出官方未公开"),
-    # Qoder 自研模型: 官方未披露任何参数
-    "qoder-sonus": _v(conf="unknown", note="Qoder 内置模型, 官方未公开"),
-    "qoder-cantus": _v(conf="unknown", note="Qoder 内置模型, 官方未公开"),
 }
 
 VENDOR_SOURCES = {
@@ -205,7 +204,7 @@ def _m(mid: str, display: str, key: str | None = None, efforts=None,
             "credits": credits, "free": free, "note": note}
 
 
-# ---- 豆包（2026-12-10 模型面板实测 18 项；推理档按模型枚举） ----
+# ---- 豆包 ----
 _D_LOW = ["low", "medium", "high"]
 _D_LHM = ["low", "high", "max"]
 _D_LHU = ["low", "high", "ultra"]
@@ -217,7 +216,7 @@ DOUBAO_MODELS = [
     _m("豆包 2.1 Lite", "豆包 2.1 Lite", "doubao-2.1-lite", _D_LOW,
        credits="限时优惠 0.01x", free=True, note="仅低/中/高"),
     _m("豆包 2.1 Pro", "豆包 2.1 Pro", "doubao-2.1-pro", [],
-       credits="0.65x", note="当前账号点选弹「升级豆包订阅」，档位未采"),
+       credits="0.65x", note="需升级订阅后可用；档位未声明"),
     _m("DeepSeek V4.1 Flash", "DeepSeek V4.1 Flash", "deepseek-v4.1-flash", _D_ALL,
        credits="面板未标价", note="完整五档"),
     _m("GLM 5.4", "GLM 5.4", "glm-5.4", _D_LHM, credits="新上线 0.80x",
@@ -229,7 +228,7 @@ DOUBAO_MODELS = [
     _m("Kimi K3.1 Pro 高速", "Kimi K3.1 Pro 高速", "kimi-k3.1-pro-highspeed", _D_ALL,
        credits="1.44x", note="完整五档"),
     _m("Kimi K3", "Kimi K3", "kimi-k3", [],
-       credits="1.48x", note="当前账号点选弹「升级豆包订阅」，档位未采"),
+       credits="1.48x", note="需升级订阅后可用；档位未声明"),
     _m("GLM 5.3", "GLM 5.3", "glm-5.3", _D_LHM, credits="0.80x",
        note="低/高/最高"),
     _m("GLM 5.3 Flash", "GLM 5.3 Flash", "glm-5.3-flash", _D_LHM, credits="0.08x",
@@ -249,7 +248,7 @@ DOUBAO_MODELS = [
        credits="0.03x", note="仅低/中/高"),
 ]
 
-# ---- WorkBuddy（2026-12-10 实测 19 个可选模型；前三项是模型档位） ----
+# ---- WorkBuddy ----
 WORKBUDDY_MODELS = [
     _m("快速", "快速档位", None, credits="0.15x", note="模型档位，非独立推理档",
        agent_context=200000),
@@ -281,62 +280,40 @@ WORKBUDDY_MODELS = [
        credits="0.13x", agent_context=200000),
 ]
 
-# ---- Qoder（0.6.2 实测；档位/倍率即模型，不是独立推理档） ----
-QODER_MODELS = [
-    _m("Auto", "Auto", None, credits="0.3×", note="模型/计费档", agent_context=200000),
-    _m("极致", "极致", None, credits="2.0×", note="模型/计费档", agent_context=200000),
-    _m("快速", "快速", None, credits="0.6×", note="模型/计费档", agent_context=200000),
-    _m("经济", "经济", None, credits="0.1×", note="模型/计费档", agent_context=200000),
-    _m("Sonus", "Sonus", "qoder-sonus", credits="8.0×", agent_context=200000),
-    _m("Cantus", "Cantus", "qoder-cantus", credits="4.0×", agent_context=200000),
-    _m("Qwen4-Max", "Qwen 4 Max", "qwen4-max", credits="0.4×", agent_context=200000),
-    _m("Qwen3.8-Max", "Qwen 3.8 Max", "qwen3.8-max", credits="0.5×", agent_context=200000),
-    _m("Qwen3.8-Flash", "Qwen 3.8 Flash", "qwen3.8-flash", credits="", agent_context=200000),
-    _m("MiniMax-M4", "MiniMax-M4", "minimax-m4", credits="0.16×（上新）",
-       agent_context=512000),
-    _m("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash", "minimax-m3.1-flash", credits="",
-       agent_context=512000),
-    _m("Step-5", "Step-5", "step-5", credits="0.18×", agent_context=200000),
-    _m("GLM-5.4", "GLM 5.4", "glm-5.4", credits="0.8×", agent_context=1000000),
-    _m("GLM-5.3", "GLM 5.3", "glm-5.3", credits="", agent_context=1000000),
-    _m("GLM-5.3-Flash", "GLM 5.3 Flash", "glm-5.3-flash", credits="", agent_context=1000000),
-    _m("Kimi-K3.1-Pro", "Kimi K3.1 Pro", "kimi-k3.1-pro", credits="1.0×",
-       agent_context=1000000),
-    _m("Kimi-K2.8-Preview", "Kimi K2.8 Preview", "kimi-k2.8-preview", credits="",
-       agent_context=256000),
-    _m("DeepSeek-V4-Pro", "DeepSeek V4 Pro", "deepseek-v4-pro", credits="",
-       agent_context=1000000),
-    _m("DeepSeek-Flash", "DeepSeek Flash", "deepseek-v4.1-flash", credits="",
-       agent_context=1000000),
-    _m("MiMo-V2.6-Pro", "MiMo V2.6 Pro", "mimo-v2.6-pro", credits="", agent_context=200000),
-]
-
-# ---- Trae（2026-12-10 实测 23 项；产品有逐模型「思考强度」与 Max 开关，见 PRODUCT） ----
+# ---- Trae（菜单 25 项；产品有逐模型「思考强度」与 Max 开关，见 PRODUCT） ----
+# 旧目录里的 Kuka-T / Seed-2.1-Pro-0915 / Seed-Evolving 已从客户端菜单消失；
+# Trae 当前没有 0.00x 免费档，最低为 Seed-Code（专属补贴 0.06x）。
 TRAE_MODELS = [
-    _m("Kuka-T", "Kuka-T", "kuka-t", credits="限时免费 0.00x", free=True,
+    _m("Seed-2.2-Turbo", "Seed 2.2 Turbo", None, credits="专属补贴 0.11x",
+       agent_context=200000, note="支持思考强度 轻/高 + Max"),
+    _m("Seed-2.1-Turbo", "Seed 2.1 Turbo", "seed-2.1-turbo", credits="专属补贴 0.20x",
+       agent_context=200000),
+    _m("Seed-Code", "Seed-Code", "seed-code", credits="专属补贴 0.06x",
        agent_context=128000),
-    _m("Seed-2.1-Turbo", "Seed 2.1 Turbo", "seed-2.1-turbo", credits="0.20x",
-       agent_context=200000),
-    _m("Seed-2.1-Pro-0915", "Seed 2.1 Pro 0915", "doubao-2.1-pro", credits="0.80x",
-       agent_context=200000),
-    _m("Seed-Evolving", "Seed Evolving", "seed-evolving", credits="0.80x",
-       agent_context=200000),
-    _m("Seed-Code", "Seed-Code", "seed-code", credits="0.06x", agent_context=128000),
+    _m("Coze-2.2-Turbo", "Coze 2.2 Turbo", None, credits="0.22x",
+       note="仅支持 Max，无思考强度"),
+    _m("DeepSeek-V4.1-Flash-1214", "DeepSeek V4.1 Flash 1214", "deepseek-v4.1-flash",
+       credits="闲时折扣 0.06x",
+       note="支持思考强度 轻/高/极高 + Max"),
+    _m("Kimi-K3.2-Flash", "Kimi K3.2 Flash", None, credits="0.13x",
+       note="支持思考强度 轻/高/极高 + Max"),
     _m("GLM-5.4", "GLM 5.4", "glm-5.4", credits="0.78x",
-       note="当前账号受限: 免费方案下带锁(2026-12-13 悬浮实读)"),
+       note="免费方案下带锁（受限）"),
     _m("GLM-5.3-Flash", "GLM 5.3 Flash", "glm-5.3-flash", credits="0.08x"),
     _m("GLM-5.3-FlashX", "GLM 5.3 FlashX", "glm-5.3-flashx", credits="0.31x"),
     _m("GLM-5.3", "GLM 5.3", "glm-5.3", credits="0.78x"),
+    _m("MiniMax-M4-Highspeed", "MiniMax-M4 Highspeed", None, credits="0.75x",
+       note="档位未声明"),
     _m("MiniMax-M4", "MiniMax-M4", "minimax-m4", credits="0.37x",
        note="芯片上的 Max 是「更大上下文(Max)」开着的标记, 不是推理档",
        agent_context=512000),
     _m("DeepSeek-V4.1-Flash", "DeepSeek V4.1 Flash", "deepseek-v4.1-flash",
-       credits="0.06x"),
-    _m("DeepSeek-V4-Pro", "DeepSeek V4 Pro", "deepseek-v4-pro", credits="0.72x"),
+       credits="闲时折扣 0.06x"),
+    _m("DeepSeek-V4-Pro", "DeepSeek V4 Pro", "deepseek-v4-pro", credits="闲时折扣 0.72x"),
     _m("Kimi-K3.1-Pro-Highspeed", "Kimi K3.1 Pro Highspeed", "kimi-k3.1-pro-highspeed",
-       credits="1.91x", note="当前账号受限: 免费方案下带锁(2026-12-13 悬浮实读)"),
+       credits="1.91x", note="免费方案下带锁（受限）"),
     _m("Kimi-K3.1-Pro", "Kimi K3.1 Pro", "kimi-k3.1-pro", credits="1.20x",
-       note="当前账号受限: 免费方案下带锁(2026-12-13 悬浮实读)"),
+       note="免费方案下带锁（受限）"),
     _m("Kimi-K3", "Kimi K3", "kimi-k3", credits="1.83x", agent_context=256000),
     _m("MiMo-V2.6-Flash", "MiMo V2.6 Flash", "mimo-v2.6-flash", credits="0.06x",
        agent_context=200000),
@@ -348,14 +325,14 @@ TRAE_MODELS = [
        agent_context=512000),
     _m("Step-5", "Step-5", "step-5", credits="0.61x", agent_context=200000),
     _m("Qwen4-Max", "Qwen 4 Max", "qwen4-max", credits="0.69x",
-       note="当前账号受限: 免费方案下带锁(2026-12-13 悬浮实读)", agent_context=200000),
+       note="免费方案下带锁（受限）", agent_context=200000),
     _m("Qwen3.8-Flash", "Qwen 3.8 Flash", "qwen3.8-flash", credits="0.08x",
        agent_context=200000),
     _m("Qwen3.8-Max", "Qwen 3.8 Max", "qwen3.8-max", credits="1.50x",
        agent_context=200000),
 ]
 
-# ---- CodeBuddy（2026-12-10 实测 17 项；产品有逐模型「思考强度」滑杆与上下文档位，见 PRODUCT） ----
+# ---- CodeBuddy ----
 CODEBUDDY_MODELS = [
     _m("Auto", "Auto", None, credits="自动", agent_context=200000),
     _m("Hy4", "Hy4", "hy4", credits="0.29x（上新）", agent_context=192000),
@@ -381,45 +358,152 @@ CODEBUDDY_MODELS = [
        credits="0.13x", agent_context=200000),
 ]
 
-# ---- QwenWork（GUI 实测 15 项, 2026-12-11; credits 是界面上的计费档文案） ----
-_QW_NOTE = "GUI 实测模型菜单；键盘序号选择 + OCR 回读芯片文字"
+# ---- QwenWork（GUI 实测 16 项, 复核 2.7.1; credits 是界面计费档文案） ----
+_QW_NOTE = "产品模型菜单"
+_QW_TH = ["low", "auto", "high"]
 QWENWORK_MODELS = [
     _m("标准", "标准（自动·会员限免）", None, credits="免费", free=True, note=_QW_NOTE),
     _m("高级", "高级（自动·更高质量）", None, credits="适中", note=_QW_NOTE),
-    _m("Qwen4-Max", "Qwen 4 Max", "qwen4-max", credits="较高", note=_QW_NOTE),
-    _m("Qwen3.8-Max", "Qwen 3.8 Max", "qwen3.8-max", credits="较高", note=_QW_NOTE),
-    _m("Qwen3.8-Flash", "Qwen 3.8 Flash", "qwen3.8-flash", credits="极低", note=_QW_NOTE),
-    _m("MiniMax-M4", "MiniMax-M4", "minimax-m4", credits="较低", note=_QW_NOTE),
-    _m("Step-5", "Step-5", "step-5", credits="较低", note=_QW_NOTE),
-    _m("GLM-5.4", "GLM-5.4", "glm-5.4", credits="适中", note=_QW_NOTE),
-    _m("Ling-3.1-Flash", "Ling-3.1-Flash", "ling-3.1-flash", credits="极低", note=_QW_NOTE),
-    _m("DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash",
-       credits="极低", note=_QW_NOTE),
-    _m("DeepSeek-V4-Pro", "DeepSeek-V4-Pro", "deepseek-v4-pro", credits="", note=_QW_NOTE),
-    _m("GLM-5.3", "GLM-5.3", "glm-5.3", credits="适中", note=_QW_NOTE),
-    _m("GLM-5.3-Flash", "GLM-5.3-Flash", "glm-5.3-flash", credits="极低", note=_QW_NOTE),
-    _m("Kimi-K3.1-Pro", "Kimi-K3.1-Pro", "kimi-k3.1-pro", credits="较高", note=_QW_NOTE),
-    _m("MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash", "minimax-m3.1-flash", credits="适中",
+    _m("Qwen4-Max", "Qwen 4 Max", "qwen4-max", _QW_TH, credits="较高", note=_QW_NOTE),
+    _m("Qwen3.8-Max", "Qwen 3.8 Max", "qwen3.8-max", _QW_TH, credits="较高", note=_QW_NOTE),
+    _m("Qwen3.8-Flash", "Qwen 3.8 Flash", "qwen3.8-flash", _QW_TH, credits="极低",
        note=_QW_NOTE),
+    _m("Kimi-K3.2-Flash", "Kimi-K3.2-Flash", None, _QW_TH,
+       credits="较低", note="厂商参数未声明"),
+    _m("MiniMax-M4", "MiniMax-M4", "minimax-m4", _QW_TH, credits="较低", note=_QW_NOTE),
+    _m("Step-5", "Step-5", "step-5", _QW_TH, credits="较低", note=_QW_NOTE),
+    _m("GLM-5.4", "GLM-5.4", "glm-5.4", _QW_TH, credits="适中", note=_QW_NOTE),
+    _m("Ling-3.1-Flash", "Ling-3.1-Flash", "ling-3.1-flash", credits="极低",
+       note=_QW_NOTE + "；无思考强度"),
+    _m("DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", _QW_TH,
+       credits="极低", note=_QW_NOTE),
+    _m("DeepSeek-V4-Pro", "Deepseek-V4-Pro", "deepseek-v4-pro", _QW_TH,
+       credits="极低", note=_QW_NOTE + "；界面显示 Deepseek-V4-Pro"),
+    _m("GLM-5.3", "GLM-5.3", "glm-5.3", _QW_TH, credits="适中", note=_QW_NOTE),
+    _m("GLM-5.3-Flash", "GLM-5.3-Flash", "glm-5.3-flash", _QW_TH, credits="极低",
+       note=_QW_NOTE),
+    _m("Kimi-K3.1-Pro", "Kimi-K3.1-Pro", "kimi-k3.1-pro", _QW_TH, credits="较高",
+       note=_QW_NOTE),
+    _m("MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash", "minimax-m3.1-flash", _QW_TH,
+       credits="适中", note=_QW_NOTE),
 ]
+
+# ---- 豆包工作（与豆包桌面版同一套模型面板；复用同一目录，独立执行体） ----
+import copy as _copy
+
+DOUBAOWORK_MODELS = _copy.deepcopy(DOUBAO_MODELS)
+
+# ---- OpenCode：目录只来自用户本机 OpenCode 原生配置/CLI 动态发现 ----
+# 不在源码内置开发者本机的免费模型清单或实测推理档；用户机器上配置了什么
+# 模型，就只展示什么模型（见 model_discovery.discover_models("opencode")）。
+OPENCODE_MODELS: list[dict] = []
+
+
+def _dsh_model_rows() -> list[dict]:
+    """DSH 执行体模型目录: 内置 pi-ai 目录 + profile 覆盖/路由继承 + 官方默认模型。
+
+    - 模型 id 用 `provider/model` 完整口径（provider 名不含 '/'，模型 id 可含 '/'）
+    - 内置 pi-ai 目录提供默认模型能力（上下文/输出/模态/thinkingLevelMap 推理档）；
+    - profile 显式字段覆盖目录；未写 reasoningEfforts 继承目录，false 禁用，
+      显式 dict 替换；无 models 列表的路由继承该 provider 全量内置模型；
+    - Magpie 路由缺失的元数据可由 Magpie 本地缓存补齐（见 model_discovery）；
+    - deepseek-official 默认模型来自 DSH 始终挂载的官方路由。
+    """
+    try:
+        import dsh_driver
+        rows = dsh_driver.list_models()
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        provider = str(r.get("provider") or "")
+        mid = str(r.get("id") or "")
+        if not provider or not mid:
+            continue
+        declared = [str(x).strip().lower() for x in (r.get("efforts") or []) if x]
+        efforts = list(declared)
+        name = str(r.get("name") or mid)
+        display = name if provider == "opencode-go" else "%s · %s" % (name, provider)
+        ctx = int(r.get("context") or 0)
+        max_out = int(r.get("max_tokens") or 0) or None
+        inp = [str(x).lower() for x in (r.get("input") or [])]
+        vision = (True if "image" in inp else (False if inp else None))
+        esrc = str(r.get("efforts_source") or "")
+        cat = str(r.get("catalog") or "")
+        if esrc == "pi_ai_catalog":
+            think_src = "dsh_pi_ai_catalog"
+            note = "DSH 内置 pi-ai 目录"
+            pnote = ""
+        elif esrc == "magpie_cache":
+            think_src = "magpie_cache"
+            note = "Magpie 本机缓存"
+            pnote = ""
+        elif esrc == "dsh_profile" or r.get("efforts_declared"):
+            think_src = "dsh_profile" if efforts else ""
+            note = "DSH profile"
+            pnote = ""
+        elif r.get("efforts_disabled"):
+            think_src = ""
+            note = "DSH profile"
+            pnote = "DSH profile 明确禁用推理档"
+        elif cat == "dsh_official":
+            think_src = ""
+            note = "DSH 官方默认模型"
+            pnote = ""
+        elif cat == "pi_ai":
+            think_src = ""
+            note = "DSH 内置 pi-ai 目录"
+            pnote = ""
+        else:
+            think_src = "dsh_profile" if efforts else ""
+            note = "DSH profile"
+            pnote = "DSH profile 未声明推理档" if not efforts else ""
+        m = _m("%s/%s" % (provider, mid), display, None,
+               efforts=efforts, max_output=max_out,
+               credits="免费" if r.get("free") else "",
+               free=bool(r.get("free")),
+               note="%s · %s" % (provider, note))
+        m.update({
+            "provider": provider,
+            "model_id": mid,
+            "context": ctx,
+            "context_source": ("dsh_profile" if esrc == "dsh_profile" else
+                               ("dsh_pi_ai_catalog" if cat == "pi_ai" else
+                                ("dsh_official" if cat == "dsh_official" else
+                                 ("magpie_cache" if esrc == "magpie_cache" else
+                                  ("dsh_profile" if ctx else "unknown"))))),
+            "context_tiers": [],
+            "context_default": "",
+            "max_mode": "",
+            "thinking_levels": list(efforts),
+            "thinking_source": think_src,
+            "thinking_read": bool(efforts),
+            "product_note": pnote,
+            "vision": vision,
+            "catalog_source": cat,
+        })
+        out.append(m)
+    return out
+
 
 CATALOGS = {
     "doubao": DOUBAO_MODELS,
+    "doubaowork": DOUBAOWORK_MODELS,
     "workbuddy": WORKBUDDY_MODELS,
-    "qoder": QODER_MODELS,
     "trae": TRAE_MODELS,
     "codebuddy": CODEBUDDY_MODELS,
     "qwenwork": QWENWORK_MODELS,
-    "doubaox": DOUBAO_MODELS,
+    "opencode": OPENCODE_MODELS,
 }
 
 AGENT_LABELS = {"workbuddy": "WorkBuddy", "codebuddy": "CodeBuddy", "trae": "Trae",
-                "doubao": "豆包", "doubaox": "豆包", "qwenwork": "QwenWork",
-                "qoder": "Qoder"}
+                "doubao": "豆包", "doubaowork": "豆包工作",
+                "qwenwork": "QwenWork", "deepseek-harness": "DeepSeek Harness",
+                "opencode": "OpenCode"}
 
 
 # =====================================================================
-# ①' 产品内实际提供的参数(2026-12-13 在客户端界面里逐模型读出)
+# ①' 产品内实际提供的参数
 #    我们驱动的是客户端: 模型「带的上下文」是产品按模型给的**档位**, 默认档
 #    通常比模型对外宣称的上限小(多数默认 300K), 切到更高档要手动操作且更费
 #    积分。这和厂商 API 文档的数字是两回事。没读到的模型不写(如实留空),
@@ -442,7 +526,7 @@ def _prod(agent: str, ids, tiers=None, default=None, thinking=None,
 # WorkBuddy: 逐模型的「上下文窗口 / 思考强度」在**模型选择器的信息卡**上
 #   (悬浮模型行 -> 信息卡, 每项后面有 ›, 悬浮展开子菜单; 官方文档《模型配置》的入口)。
 #   上下文还能在输入框的「上下文用量圆环」面板底部切(档位只对当前任务生效)。
-#   2026-12-13 19 个模型逐个实读; 思考强度档位与官方配图不同处按界面为准。
+#   19 个模型逐个实读; 思考强度档位与官方配图不同处按界面为准。
 _W_L5 = ["低", "中", "高", "超高", "极致"]
 _W_L3 = ["低", "高", "极致"]
 _W_L2 = ["高", "超高"]
@@ -462,7 +546,7 @@ _prod("workbuddy", ["快速", "均衡"], [], "", [],
       note="自动档位: 信息卡上没有逐模型的上下文/思考强度入口")
 
 # CodeBuddy: 模型面板里 hover 模型行, 弹出信息层, 里面是「上下文」「思考强度」滑杆。
-#   2026-12-13 17 个模型全部读到(面板下半部分要先把行滚进视口再 hover)。
+#   17 个模型全部读到(面板下半部分要先把行滚进视口再 hover)。
 #   上下文滑杆都停在最左档 300K; 思考强度档逐模型不同, 个别模型没有这个控件。
 _L3, _L3H, _L2 = ["Low", "High", "Max"], ["Low", "High", "X-High"], ["Low", "Medium", "High"]
 _prod("codebuddy", ["Auto"], ["256K"], "256K", [],
@@ -486,21 +570,26 @@ _prod("codebuddy", ["Xiaomi MiMo-V2.6-Pro"], _T3, "300K", [],
 # Trae: hover 模型行 → 信息层里的「思考强度」单选 + Max 开关。
 #   官方文档《TRAE 内置模型》: 轻 适合快速问答 / 高 适合常规编码 / 极高 适合复杂逻辑推理;
 #   Max「开启后上下文窗口扩展至 1M，适用于复杂长任务；更多积分消耗」。
-#   不开 Max 时的窗口大小产品没标。2026-12-13 23 个全部读到。
+#   不开 Max 时的窗口大小产品没标。23 个全部读到。
 _TL2, _TL3 = ["轻", "高"], ["轻", "高", "极高"]
 _TRAE_LOCK = ("带锁, 没显示档位: 「因资源有限，暂时仅限 Lite, Pro, Pro+, Ultra, Express "
-              "用户使用，升级后即可解锁」(当前账号是免费方案)")
-_prod("trae", ["Kuka-T", "Seed-Evolving", "MiMo-V2.6-Flash", "MiMo-V2.6-Pro", "MiniMax-M3"],
+              "用户使用，升级后即可解锁」(免费方案下受限)")
+_prod("trae", ["Coze-2.2-Turbo", "MiMo-V2.6-Flash", "MiMo-V2.6-Pro", "MiniMax-M3"],
       None, None, [], max_mode="1M", note="只有 Max 开关, 没有思考强度")
-# 2026-12-14 复核: Seed-Code / Seed-2.1-Turbo / Seed-2.1-Pro-0915 / Step-5 / GLM-5.3
-# 当前产品信息层只有 Max, 没有「思考强度」滑杆(实机逐一复读), 不再对外声明思考档。
-_prod("trae", ["Seed-2.1-Turbo", "Seed-Code", "Seed-2.1-Pro-0915", "Step-5", "GLM-5.3"],
-      None, None, [], max_mode="1M", note="只有 Max 开关, 2026-12-14 实读无思考强度")
-_prod("trae", ["GLM-5.3-Flash", "GLM-5.3-FlashX", "MiniMax-M4",
-               "DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro", "Kimi-K3", "MiniMax-M3.1-Flash",
+# 全量 hover 复读：Seed-Code / Seed-2.1-Turbo 为 轻/高 且无 Max；
+# Seed-2.2-Turbo / Step-5 为 轻/高 + Max；GLM-5.3 升级为 轻/高/极高 + Max。
+_prod("trae", ["Seed-2.2-Turbo", "Step-5"], None, None, _TL2, max_mode="1M",
+      note="支持思考强度 轻/高 + Max")
+_prod("trae", ["Seed-2.1-Turbo", "Seed-Code"], None, None, _TL2,
+      note="支持思考强度 轻/高；无 Max 开关")
+_prod("trae", ["GLM-5.3-Flash", "GLM-5.3-FlashX", "GLM-5.3", "MiniMax-M4",
+               "DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash-1214", "DeepSeek-V4-Pro",
+               "Kimi-K3", "Kimi-K3.2-Flash", "MiniMax-M3.1-Flash",
                "Qwen3.8-Flash", "Qwen3.8-Max"], None, None, _TL3, max_mode="1M")
 _prod("trae", ["GLM-5.4", "Kimi-K3.1-Pro-Highspeed", "Kimi-K3.1-Pro", "Qwen4-Max"],
       None, None, None, note=_TRAE_LOCK)
+_prod("trae", ["MiniMax-M4-Highspeed"], None, None, None,
+      note="思考强度/Max 档位未声明")
 
 
 def _tier_tokens(label) -> int:
@@ -522,10 +611,20 @@ def _apply_product() -> None:
             m["max_mode"] = p.get("max_mode") or ""
             m["product_note"] = p.get("note") or ""
             th = p.get("thinking")   # None=没读到; []=读到了, 产品不给这个模型思考强度控件
-            if th is None and agent in ("doubao", "doubaox") and m["efforts"]:
-                # 豆包的「推理强度」是产品面板上的独立菜单(2026-12-10 实测)
+            if th is None and m["efforts"] and agent in (
+                    "doubao", "doubaowork", "opencode"):
+                # 豆包/豆包工作:「推理强度」是产品面板上的独立菜单；
+                # OpenCode: 逐模型 #variant 由 CLI 路由校验实测。
                 m["thinking_levels"] = list(m["efforts"])
-                m["thinking_source"] = "product_ui_2026-12-10"
+                m["thinking_source"] = (m.get("thinking_source")
+                                        or "product_ui_2026-12-10")
+                m["thinking_read"] = True
+            elif agent == "qwenwork":
+                # 复核 QwenWork 2.7.1：指定模型 hover 出思考强度
+                # 子菜单（低/自动/高）；标准/高级/Ling-3.1-Flash 没有该控件。
+                m["thinking_levels"] = list(m["efforts"])
+                m["thinking_source"] = ("product_ui_2026-12-23"
+                                        if m["efforts"] else "")
                 m["thinking_read"] = True
             else:
                 m["thinking_levels"] = list(th or [])
@@ -540,8 +639,137 @@ def _apply_product() -> None:
 _apply_product()
 
 
+def _opencode_row_from_source(r: dict) -> dict:
+    """Build a catalog row from an OpenCode discovery source row (model.list/config/cache)."""
+    mid = str(r.get("id") or "").strip()
+    efforts = []
+    for x in (r.get("efforts") or []):
+        s = str(x or "").strip().lower()
+        if s and s not in efforts:
+            efforts.append(s)
+    ctx = int(r.get("context") or 0)
+    max_out = r.get("max_output") or None
+    src = str(r.get("source") or "opencode_discovery")
+    free = bool(r.get("free"))
+    m = _m(mid, str(r.get("display") or mid), None,
+           efforts=efforts, max_output=max_out,
+           credits=("免费" if free else ""), free=free,
+           note=str(r.get("note") or "OpenCode 本机模型源"))
+    cfg_src = src.startswith("opencode_config")
+    if src == "opencode_model_list" or src.startswith("opencode_model_list"):
+        ctx_src = "opencode_model_list"
+    elif cfg_src:
+        ctx_src = "opencode_config"
+    elif "models_dev_cache" in src:
+        ctx_src = "opencode_models_dev_cache"
+    else:
+        ctx_src = "opencode_cli" if ctx else "unknown"
+    if src == "opencode_model_list" or src.startswith("opencode_model_list"):
+        think_src = "opencode_model_list" if efforts else ""
+    elif cfg_src:
+        think_src = "opencode_config" if efforts else ""
+    else:
+        think_src = ""
+    m.update({
+        "provider": r.get("provider") or "",
+        "model_id": r.get("model") or "",
+        "source": src,
+        "context": ctx,
+        "context_source": ctx_src,
+        "context_tiers": [],
+        "context_default": "",
+        "max_mode": "",
+        "thinking_levels": list(efforts),
+        "thinking_source": think_src,
+        "thinking_read": bool(efforts or r.get("metadata_known")),
+        "product_note": ("" if r.get("metadata_known")
+                         else "本机 OpenCode 未声明该模型参数"),
+        "vision": r.get("vision"),
+        "status": r.get("status") or "",
+        "reasoning": bool(r.get("reasoning")) or bool(efforts),
+    })
+    return m
+
+
+def _opencode_model_rows() -> list[dict]:
+    """OpenCode 模型目录: 只使用用户本机 OpenCode 原生配置/CLI 动态发现结果。
+
+    - `opencode api model.list` 优先，其次 `opencode models` + 本机 config +
+      本机 models.dev 缓存；
+    - 不内置开发者本机的免费模型清单或逐档实测结果；发现不到时返回空目录，
+      由控制台提示用户先在本机 OpenCode 中完成配置。
+    """
+    disc: dict = {}
+    try:
+        import model_discovery
+        disc = model_discovery.discover_models("opencode")
+    except Exception:
+        disc = {}
+    raw_rows = disc.get("models") or []
+    out: list[dict] = []
+    used: set[str] = set()
+    for r in raw_rows:
+        if not isinstance(r, dict):
+            continue
+        mid = str(r.get("id") or "").strip()
+        if not mid or mid in used:
+            continue
+        used.add(mid)
+        out.append(_opencode_row_from_source(r))
+    return out
+
+
 def catalog_for(agent: str) -> list[dict]:
-    return [dict(m) for m in CATALOGS.get((agent or "").lower(), [])]
+    a = (agent or "").lower()
+    if a == "deepseek-harness":
+        return _dsh_model_rows()
+    if a == "opencode":
+        return _opencode_model_rows()
+    return [dict(m) for m in CATALOGS.get(a, [])]
+
+
+def catalog_meta(agent: str) -> dict:
+    """模型目录来源/刷新元数据（诊断/API 用；不泄露配置内容）。"""
+    a = (agent or "").lower()
+    if a == "opencode":
+        try:
+            import model_discovery
+            d = model_discovery.discover_models("opencode")
+            return {
+                "dynamic": True, "source": d.get("source"),
+                "refreshed_ts": d.get("refreshed_ts"),
+                "warnings": list(d.get("warnings") or []),
+                "config_files": [str(x).replace("\\", "/").rsplit("/", 1)[-1]
+                                 for x in (d.get("config_files") or [])],
+            }
+        except Exception as e:
+            return {"dynamic": True, "source": "opencode_unavailable",
+                    "warnings": [str(e)[:120]]}
+    if a == "deepseek-harness":
+        try:
+            import dsh_driver
+            p = dsh_driver._desktop_profile_patch()
+            return {"dynamic": True, "source": "dsh_profile",
+                    "profile": p.name, "exists": p.is_file(),
+                    "warnings": []}
+        except Exception as e:
+            return {"dynamic": True, "source": "dsh_profile",
+                    "warnings": [str(e)[:120]]}
+    return {"dynamic": False, "source": "static_catalog", "warnings": []}
+
+
+def invalidate_dynamic() -> None:
+    """配置/执行体升级后强制重读本地模型目录（DSH profile + OpenCode 配置/CLI）。"""
+    try:
+        import model_discovery
+        model_discovery.invalidate()
+    except Exception:
+        pass
+    try:
+        import dsh_driver
+        dsh_driver.invalidate_models()
+    except Exception:
+        pass
 
 
 # 免费档别名 → 面板/芯片上的名字(CodeBuddy 的 'Hy4Free' 芯片显示 'Hy4 flash')
@@ -573,16 +801,13 @@ MODALITY_SOURCE = "vendor_docs_" + VENDOR_VERIFIED
 
 
 def model_blocked(agent: str, m: dict) -> dict | None:
-    """目录层面的已知不可用(纯数据判定, 不碰 UI; 2026-12-10 面板实测)。
+    """目录层面的已知不可用(纯数据判定, 不碰 UI; 面板实测)。
 
     agent_adapter._model_details 与路由的输入长度闸共用这一处口径。
     """
     a = (agent or "").lower()
     note = m.get("note") or ""
-    if a == "qoder":
-        return {"code": "model_invalid",
-                "reason": "账号模型全部 aria-disabled=true"}
-    if a == "doubao" and "订阅" in note:
+    if a in ("doubao", "doubaowork") and "订阅" in note:
         return {"code": "subscription", "reason": "点选弹「升级豆包订阅」"}
     if a == "trae" and "受限" in note:
         return {"code": "restricted",
@@ -625,20 +850,24 @@ def model_params(m: dict | None) -> dict:
 def efforts_for(agent: str, model_id: str | None) -> list[str]:
     """该端可独立切换的推理档。
 
-    豆包=逐模型(最多五档)；WB/Qoder 的 low/medium/high 是**模型档位映射**（由
+    豆包=逐模型(最多五档)；WB 的 low/medium/high 是**模型档位映射**（由
     agent_adapter 的 reasoning.mode=model_tier 标注）；其余端取目录里的 efforts。
     """
     a = (agent or "").lower()
-    if a == "doubao":
+    if a in ("doubao", "doubaowork"):
         for m in DOUBAO_MODELS:
             if m["id"] == (model_id or ""):
                 return list(m["efforts"])
         return list(DOUBAO_EFFORTS)
     if a == "workbuddy":
         return ["low", "medium", "high"]
-    if a == "qoder":
-        return ["low", "medium", "high"]
-    for m in CATALOGS.get(a, []):
+    if a == "deepseek-harness":
+        rows = _dsh_model_rows()
+        for m in rows:
+            if m["id"] == (model_id or ""):
+                return list(m.get("efforts") or [])
+        return []
+    for m in catalog_for(a):
         if m["id"] == (model_id or "") and m["efforts"]:
             return m["efforts"]
     return []
@@ -651,9 +880,10 @@ def resolve_effort(agent: str, model_id: str | None,
     allowed = efforts_for(agent, model_id)
     if not allowed or effort in allowed:
         return effort
-    e = effort.lower()
+    e = str(effort).lower()
     order = [x for x in EFFORT_ORDER if x in allowed]
-    if not order:
+    if not order or e not in EFFORT_ORDER:
+        # 未知档位不映射（由调用方明确拒绝），避免 ValueError 裸抛
         return effort
     below = [x for x in order if EFFORT_ORDER.index(x) <= EFFORT_ORDER.index(e)]
     return below[-1] if below else order[0]
@@ -770,7 +1000,7 @@ _FIT_RANK = {"ok": 0, "warn": 1}
 
 
 def order_by_fit(agent: str, chain: list[str] | None, text: str) -> list[str]:
-    """候选链里装得下这段文本的模型, 按优先顺序排好(2026-12-13 按上下文择模)。
+    """候选链里装得下这段文本的模型, 按优先顺序排好。
 
     链是按价格/擅长排的。block(确定发不出去或会被截断)的直接剔除; 剩下的
     ok(实测通过范围内)排在前, warn(发得出去但超出实测范围)排在后, 同一级别
@@ -791,6 +1021,16 @@ def pick_fitting(agent: str, chain: list[str] | None, text: str) -> str | None:
     return ordered[0] if ordered else None
 
 
+def free_model(agent: str, text: str = "") -> str | None:
+    """目录里标记免费的模型(多个时取装得下这段文本的第一个); 没有返回 None。
+
+    纯查表, 不改任何选模行为: 给实机套件用 —— 积分用完时用例点名免费模型去跑,
+    而不是让桥的路由策略迁就测试。
+    """
+    chain = [m["id"] for m in catalog_for(agent) if m.get("free")]
+    return pick_fitting(agent, chain, text) or (chain[0] if chain else None)
+
+
 def vendor_sources() -> dict:
     return dict(VENDOR_SOURCES)
 
@@ -798,7 +1038,7 @@ def vendor_sources() -> dict:
 if __name__ == "__main__":
     import sys
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    for agent in ("workbuddy", "codebuddy", "trae", "doubao", "qwenwork", "qoder"):
+    for agent in ("workbuddy", "codebuddy", "trae", "doubao", "qwenwork"):
         ms = catalog_for(agent)
         lim = agent_limits(agent)
         print("== %s (%d 模型) limits=%s" % (

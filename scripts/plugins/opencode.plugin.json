@@ -1,10 +1,10 @@
 {
   "name": "opencode",
   "driver": "module:opencode_driver",
-  "enabled": false,
+  "enabled": true,
   "default": false,
   "timeout": 600,
-  "description": "可选：OpenCode CLI + magpie-community provider 插件（WorkBuddy/Trae/Qoder/豆包等云端 API 通道）。需要用户自行安装 opencode 并登录 provider；默认关闭，本地文件任务仍走桌面驱动。",
+  "description": "OpenCode CLI 编码代理（headless `opencode run --format json`）：模型列表与默认模型按用户本机 OpenCode 配置动态读取，独立会话可续接，需本机已安装 opencode CLI。",
   "match": {
     "en": [
       "opencode",
@@ -19,12 +19,5 @@
       "open code"
     ]
   },
-  "models": {
-    "named": {
-      "workbuddy": "workbuddy",
-      "trae": "trae",
-      "qoder": "qoder",
-      "doubao": "doubao-work"
-    }
-  }
+  "models": {}
 }

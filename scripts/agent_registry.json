@@ -65,15 +65,15 @@
     "limits": {
       "input_chars": 100000,
       "input_chars_kind": "hard_cap",
-      "measured": "2026-12-13",
+      "measured": "",
       "note": "输入框最多 100,000 字, 超出部分被静默截断(界面无提示); 路由按此拦截, 不截断发送",
-      "context_control": "两条路: 输入框「上下文用量圆环」→ 面板底部「上下文长度」单选; 或模型选择器悬浮模型行的信息卡 →「上下文窗口 ›」子菜单(300K / 600K / 960K 或 1M)。逐模型档位见 models_detail.context_tiers; 默认档 300K, 档位越高越费积分; 档位只对当前任务生效, 换模型/新建任务恢复默认档。BotCabin 已支持读取与切换(2026-12-13 实机验证)。",
-      "thinking_control": "模型选择器悬浮模型行 → 信息卡「思考强度 ›」子菜单(2026-12-13 实读)。逐模型: Hy4 / Hy4 flash 固定「高」; Xiaomi MiMo-V2.6-Pro 没有; 其余 2~5 档(低/中/高/超高/极致)。快速/均衡/极致 是自动档位, 卡上无此入口。BotCabin 已支持读取与切换(2026-12-13 实机验证)。",
+      "context_control": "两条路: 输入框「上下文用量圆环」→ 面板底部「上下文长度」单选; 或模型选择器悬浮模型行的信息卡 →「上下文窗口 ›」子菜单(300K / 600K / 960K 或 1M)。逐模型档位见 models_detail.context_tiers; 默认档 300K, 档位越高越费积分; 档位只对当前任务生效, 换模型/新建任务恢复默认档。BotCabin 已支持读取与切换。",
+      "thinking_control": "模型选择器悬浮模型行 → 信息卡「思考强度 ›」子菜单。逐模型: Hy4 / Hy4 flash 固定「高」; Xiaomi MiMo-V2.6-Pro 没有; 其余 2~5 档(低/中/高/超高/极致)。快速/均衡/极致 是自动档位, 卡上无此入口。BotCabin 已支持读取与切换。",
       "context_verified": {
         "model": "Hy4 flash",
         "ok_chars": 99000,
         "ok_tokens": 88612,
-        "tested_at": "2026-12-13",
+        "tested_at": "",
         "method": "needle",
         "note": "受输入框上限所限只验证到 99,000 字"
       }
@@ -83,7 +83,7 @@
     "driver": "cb",
     "enabled": true,
     "default": false,
-    "timeout": 180,
+    "timeout": 300,
     "model_prefix": "Hy4Free",
     "description": "CodeBuddy IDE 编程任务(CDP 9223)",
     "models": {
@@ -132,15 +132,15 @@
     "limits": {
       "input_chars": 100000,
       "input_chars_kind": "hard_cap",
-      "measured": "2026-12-13",
+      "measured": "",
       "note": "输入框最多 100,000 字, 超出部分被静默截断(界面无提示); 路由按此拦截, 不截断发送",
-      "context_control": "模型面板里 hover 模型行 → 「上下文」滑杆(默认停在最左档 300K; 下半部分的行要先把行滚进视口再 hover), 逐模型档位见 models_detail.context_tiers; 另有 Max Mode(文档: 对话过程中保留完整上下文)。BotCabin 已支持读取与切换(2026-12-13 实机验证; 改档位会把这个模型设为当前模型)。",
-      "thinking_control": "同一处有「思考强度」滑杆, 逐模型档位不同(见 models_detail.thinking_levels; 17 个模型全部实读: 2~5 档, Kimi-K3 / Xiaomi MiMo-V2.6-Pro / Auto 没有, Hy4 系固定 High); DeepSeek-V4-Pro 与 GLM-5.2 那一栏叫「思考模式」。BotCabin 已支持读取与切换(2026-12-13 实机验证; 只给固定档的模型返回 fixed, 没有滑杆)。",
+      "context_control": "模型面板里 hover 模型行 → 「上下文」滑杆(默认停在最左档 300K; 下半部分的行要先把行滚进视口再 hover), 逐模型档位见 models_detail.context_tiers; 另有 Max Mode(文档: 对话过程中保留完整上下文)。BotCabin 已支持读取与切换。",
+      "thinking_control": "同一处有「思考强度」滑杆, 逐模型档位不同(见 models_detail.thinking_levels; 17 个模型全部: 2~5 档, Kimi-K3 / Xiaomi MiMo-V2.6-Pro / Auto 没有, Hy4 系固定 High); DeepSeek-V4-Pro 与 GLM-5.2 那一栏叫「思考模式」。BotCabin 已支持读取与切换。",
       "context_verified": {
         "model": "Hy4Free",
         "ok_chars": 99000,
         "ok_tokens": 88612,
-        "tested_at": "2026-12-13",
+        "tested_at": "",
         "method": "needle",
         "note": "Hy4Free 即芯片上的 Hy4 flash; 受输入框上限所限只验证到 99,000 字"
       }
@@ -150,7 +150,7 @@
     "driver": "trae",
     "enabled": true,
     "default": false,
-    "timeout": 180,
+    "timeout": 300,
     "model_prefix": "",
     "description": "Trae CN IDE 协作(CDP 9225, Agent 档订阅内零边际成本)",
     "models": {
@@ -196,45 +196,19 @@
       "input_chars": 800000,
       "input_chars_kind": "at_least",
       "input_chars_stall": 900000,
-      "measured": "2026-12-13",
+      "measured": "",
       "note": "写到 800,000 字仍未截断; 900,000 字以上写入超时(渲染进程卡住), 真实上限未探到",
-      "context_control": "hover 模型行 → 「切换 Max」: 开启后上下文窗口扩展至 1M(复杂长任务, 更多积分消耗); 不开 Max 时的窗口大小产品没标(国际版文档称 200k, 未在 CN 版核实)。上下文只有 Max 开关可切: BotCabin 已支持开/关(2026-12-13 实机验证)。",
-      "thinking_control": "hover 模型行 → 「思考强度」单选(逐模型: 轻/高 或 轻/高/极高; Kuka-T / Seed-Evolving / MiMo 系 / MiniMax-M3 没有这一栏; 4 个模型在免费方案下带锁)。BotCabin 已支持读取与切换(2026-12-13 实机验证)。",
+      "context_control": "hover 模型行 → 「切换 Max」: 开启后上下文窗口扩展至 1M(复杂长任务, 更多积分消耗); 不开 Max 时的窗口大小产品没标(国际版文档称 200k, 未在 CN 版核实)。上下文只有 Max 开关可切: BotCabin 已支持开/关。",
+      "thinking_control": "hover 模型行 → 「思考强度」单选(逐模型: 轻/高 或 轻/高/极高; Coze-2.2-Turbo / MiMo 系 / MiniMax-M3 没有这一栏; Seed-2.1-Turbo / Seed-Code 为轻/高 且无 Max; 4 个模型在免费方案下带锁; 全量 hover 复读)。BotCabin 已支持读取与切换。",
       "context_verified": {
         "model": "Seed-Code",
         "ok_chars": 200000,
         "ok_tokens": 178392,
         "fail_chars": 400000,
         "fail_tokens": 356169,
-        "tested_at": "2026-12-13",
+        "tested_at": "",
         "method": "needle",
         "note": "400,000 字(约 356k token)时 Trae 报上下文超限(错误卡, 码 4026)"
-      }
-    }
-  },
-  "qoder": {
-    "driver": "qoder",
-    "enabled": false,
-    "default": false,
-    "timeout": 180,
-    "model_prefix": "",
-    "description": "Qoder agentic IDE(CDP 9226; 2026-12-10 账号 20 模型全部禁用, v1 停用; 保留驱动待恢复)",
-    "models": {
-      "named": {
-        "hunger": "HungerG Free",
-        "hungerg": "HungerG Free",
-        "免费": "HungerG Free"
-      },
-      "tiers": {
-        "simple": [
-          "HungerG Free"
-        ],
-        "medium": [
-          "HungerG Free"
-        ],
-        "complex": [
-          "HungerG Free"
-        ]
       }
     }
   },
@@ -242,9 +216,9 @@
     "driver": "qwenwork",
     "enabled": true,
     "default": false,
-    "timeout": 300,
+    "timeout": 600,
     "model_prefix": "",
-    "description": "QwenWork 2.5.2 已登录客户端 GUI: 文本/附件/7技能/15模型/连接器MCP/积分; 无独立推理档; 内置 qoderclicn CLI 需单独登录",
+    "description": "QwenWork 客户端 GUI：支持文本、附件、技能、模型切换、连接器 MCP、积分与思考强度；无独立上下文档位；内置 qoderclicn CLI 需单独登录",
     "models": {
       "tiers": {
         "simple": [
@@ -282,18 +256,18 @@
     },
     "limits": {
       "input_chars_kind": "paste_to_attachment",
-      "note": "前台实读: composer 粘贴长文本会自动转成「粘贴的文本」附件(50,000 字 → 135.8 KB),不截断、不卡死; 因此没有 WorkBuddy/CodeBuddy 那种 10 万字硬截断。输入框本身的字符上限没探到(粘贴超过阈值就转附件了), 路由按『不拦截』处理。",
-      "context_control": "产品没有上下文档位控件(2026-12-13 前台实读): 模型菜单只有「标准(会员限免) / 高级」两个自动档 + 15 个指定模型(Qwen4-Max、Qwen3.8-Max、Qwen3.8-Flash、MiniMax-M4、Step-5、GLM-5.4、DeepSeek-V4.1-Flash、GLM-5.3、GLM-5.3-Flash、Kimi-K3.1-Pro、MiniMax-M3.1-Flash 等),每项后面只标计费档(免费/适中/较高/较低/极低), 没有 token 数或档位可切。",
-      "thinking_control": "产品没有独立的思考强度档(2026-12-13 前台实读): 输入区只有 模型芯片/自动批准/麦克风/发送,模型菜单里也没有 低/自动/高 这类档位; 更新日志提到的说法在当前版本(2.5.2)的界面上找不到。结论: QwenWork 的『档位』就是 标准/高级/具体模型 三选一, 已由 select_model 支持。",
+      "note": "粘贴长文本会自动转为附件，不截断输入；路由不拦截长度。",
+      "context_control": "产品没有独立上下文档位，模型菜单分为自动档与指定模型。",
+      "thinking_control": "指定模型支持「思考强度」子菜单（低/自动/高），可切换并回读；部分自动档及 Ling 模型无此控件。",
       "input_chars": 50000,
-      "measured": "2026-12-13"
+      "measured": ""
     }
   },
   "doubao": {
     "driver": "doubao",
     "enabled": true,
     "default": false,
-    "timeout": 180,
+    "timeout": 300,
     "model_prefix": "",
     "description": "豆包桌面版(CDP 9227, ProseMirror; Lite/低档最省, 支持本地电脑 Agent)",
     "models": {
@@ -318,9 +292,9 @@
       "input_chars": 1500000,
       "input_chars_kind": "at_least",
       "input_chars_stall": 1600000,
-      "measured": "2026-12-13",
+      "measured": "",
       "note": "写到 1,500,000 字仍未截断; 1,600,000 字写入超时, 真实上限未探到",
-      "context_control": "产品没有上下文档位信息(面板与帮助中心都未标); 可用范围只有实测边界。",
+      "context_control": "产品没有上下文档位信息(面板与帮助中心都未标); 可用范围只有边界。",
       "thinking_control": "「推理强度」二级菜单, 逐模型不同(见 models_detail.thinking_levels)。BotCabin 已支持切换与回读(select_effort)。",
       "context_verified": {
         "model": "豆包 2.1 Lite",
@@ -328,10 +302,42 @@
         "ok_tokens": 178392,
         "fail_chars": 400000,
         "fail_tokens": 356169,
-        "tested_at": "2026-12-13",
+        "tested_at": "",
         "method": "needle",
-        "note": "400,000 字(约 356k token)时不报错但答非所问(回复变成复述填充文本); 厂商口径虽是 1M, 桌面版实测到不了"
+        "note": "400,000 字(约 356k token)时不报错但答非所问(回复变成复述填充文本); 厂商口径虽是 1M, 桌面版到不了"
       }
+    }
+  },
+  "doubaowork": {
+    "driver": "doubaowork",
+    "enabled": true,
+    "default": false,
+    "timeout": 300,
+    "model_prefix": "",
+    "description": "豆包工作桌面版(CDP 9229, DoubaoWork.exe; 与豆包桌面版复用同一套模型/技能/推理档能力)",
+    "models": {
+      "tiers": {
+        "simple": [
+          "豆包 2.1 Lite",
+          "DeepSeek V4.1 Flash"
+        ],
+        "medium": [
+          "DeepSeek V4.1 Flash",
+          "GLM 5.3 Flash",
+          "豆包 2.1 Lite"
+        ],
+        "complex": [
+          "Qwen 4 Max",
+          "Kimi K3.1 Pro",
+          "DeepSeek V4.1 Flash"
+        ]
+      }
+    },
+    "limits": {
+      "input_chars_kind": "unknown",
+      "note": "豆包工作桌面版(CDP 9229); 输入框上限待 实机复测, 在此之前不做硬性拦截",
+      "context_control": "与豆包桌面版一致: 产品未标上下文档位; 可用范围以边界为准。",
+      "thinking_control": "模型面板「推理强度」二级菜单(低/中/高/极高/最高), 逐模型档位见 models_detail; BotCabin 通过适配器切换并回读。"
     }
   },
   "doubao-cli": {

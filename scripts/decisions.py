@@ -135,19 +135,43 @@ def match_choice(options: list, text: str) -> str | None:
 
     多个选项同时命中时取最长的那条(更具体的优先)。对不上返回 None。
     """
-    opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    raw_opts = [str(o).strip() for o in (options or []) if str(o).strip()]
     t = (text or "").strip()
-    if not opts or not t:
+    if not raw_opts or not t:
         return None
+
+    def _strip_num(s: str) -> str:
+        return re.sub(r"^\s*\d{1,2}\s*[.、)）]\s*", "", s).strip()
+
+    # 去重(防止 ["1. A", "A", "2. B", "B"] 导致序号偏移)
+    opts: list[str] = []
+    seen: set[str] = set()
+    for o in raw_opts:
+        k = _strip_num(o).lower()
+        if k and k not in seen:
+            seen.add(k)
+            opts.append(o)
+    if not opts:
+        return None
+
     m = re.fullmatch(
         r"(?:选|选择|用|要|第)?\s*(\d{1,2})\s*(?:号|个|项)?\s*[。.．!！]?",
         t.strip())
-    if m and 1 <= int(m.group(1)) <= len(opts):
-        return opts[int(m.group(1)) - 1]
+    if m:
+        idx = int(m.group(1))
+        # 优先匹配自带显式编号前缀的选项(如 "2. 写入占位文本")
+        for o in opts:
+            pm = re.match(r"^\s*(\d{1,2})\s*[.、)）]", o)
+            if pm and int(pm.group(1)) == idx:
+                return o
+        if 1 <= idx <= len(opts):
+            return opts[idx - 1]
+    nt = norm_text(t)
     best = ""
     for o in opts:
         n = norm_text(o)
-        if len(n) >= 2 and n in norm_text(t) and len(o) > len(best):
+        is_cjk1 = len(n) == 1 and "\u4e00" <= n <= "\u9fff"
+        if (len(n) >= 2 or is_cjk1) and n in nt and len(o) > len(best):
             best = o
     return best or None
 
