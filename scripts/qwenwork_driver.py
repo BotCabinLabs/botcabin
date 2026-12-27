@@ -36,24 +36,87 @@ class QwenWorkTimeout(QwenWorkError):
     pass
 
 
+def _install_roots() -> list[Path]:
+    """QwenWork 安装根目录：环境变量/常见目录 + 注册表卸载项（可装在自定义盘）。"""
+    roots: list[Path] = []
+    env_home = os.environ.get("QWENWORK_HOME", "").strip()
+    if env_home:
+        roots.append(Path(env_home))
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        roots.extend([Path(local) / "Programs" / "QwenWorkCN",
+                      Path(local) / "QwenWorkCN"])
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            roots.append(Path(base) / "QwenWorkCN")
+    try:
+        import winreg
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                try:
+                    key = winreg.OpenKey(
+                        hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                        0, winreg.KEY_READ | view)
+                except OSError:
+                    continue
+                with key:
+                    for i in range(256):
+                        try:
+                            sub = winreg.EnumKey(key, i)
+                        except OSError:
+                            break
+                        try:
+                            with winreg.OpenKey(key, sub) as sk:
+                                vals = {}
+                                for val in ("DisplayName", "InstallLocation",
+                                            "DisplayIcon", "UninstallString"):
+                                    try:
+                                        vals[val] = str(winreg.QueryValueEx(sk, val)[0] or "")
+                                    except OSError:
+                                        vals[val] = ""
+                                blob = " ".join(vals.values()).lower()
+                                if "qwenwork" not in blob and "qoder" not in blob:
+                                    continue
+                                for val in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                                    raw = vals.get(val) or ""
+                                    raw = raw.strip().strip('"').split(",")[0].strip('"')
+                                    if not raw:
+                                        continue
+                                    p = Path(raw)
+                                    if p.suffix.lower() in (".exe", ".ico", ".cmd", ".bat"):
+                                        p = p.parent
+                                    roots.append(p)
+                        except OSError:
+                            continue
+    except Exception:
+        pass
+    out, seen = [], set()
+    for r in roots:
+        try:
+            if not r or not r.is_dir():
+                continue
+            k = str(r).lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(r)
+        except OSError:
+            continue
+    return out
+
+
 def _candidate_exes() -> list[Path]:
     out: list[Path] = []
     env = os.environ.get("QWENWORK_CLI", "").strip()
     if env:
         out.append(Path(env))
-    roots = [
-        Path.home() / "AppData/Local/Programs/QwenWorkCN",
-        Path(os.environ.get("ProgramFiles", "")) / "QwenWorkCN",
-    ]
-    pf86 = os.environ.get("ProgramFiles(x86)", "").strip()
-    if pf86:
-        roots.append(Path(pf86) / "QwenWorkCN")
-    for root in roots:
-        if not root.is_dir():
-            continue
-        # 版本目录 + 根目录都试
+    for root in _install_roots():
+        # 版本目录 + 根目录都试（2.7.x 起 CLI 在 <版本>/resources/bin/）
         out.extend(root.glob("*/resources/bin/qoderclicn.exe"))
-        out.append(root / "resources/bin/qoderclicn.exe")
+        out.extend(root.glob("resources/bin/qoderclicn.exe"))
+        out.extend(root.glob("*/resources/bin/qoderclicn-legacy.exe"))
+        out.extend(root.glob("resources/bin/qoderclicn-legacy.exe"))
     # 按修改时间从新到旧
     uniq = []
     for p in out:
@@ -122,12 +185,10 @@ def status() -> dict:
             "version": version(), "raw": text[:800], "returncode": code}
 
 
-def list_models() -> list[dict]:
-    """--list-models 输出逐行解析；格式随版本变化时保留 raw。"""
-    _, out, err = _run(["--list-models"], timeout=60)
-    text = out or err
+def parse_list_models(text: str) -> list[dict]:
+    """解析 qoderclicn --list-models 文本（纯函数，便于单测）。"""
     models = []
-    for raw in text.splitlines():
+    for raw in (text or "").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -139,6 +200,12 @@ def list_models() -> list[dict]:
         else:
             models.append({"id": line, "note": ""})
     return models
+
+
+def list_models() -> list[dict]:
+    """--list-models 输出逐行解析；格式随版本变化时保留 raw。"""
+    _, out, err = _run(["--list-models"], timeout=60)
+    return parse_list_models(out or err)
 
 
 def send_and_collect(prompt: str, *, model: str | None = None,

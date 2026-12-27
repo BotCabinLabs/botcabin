@@ -80,12 +80,13 @@
                 <span class="step-state" :class="paired ? 'ok' : 'todo'">
                   {{ paired ? '已配对' : '未配对' }}</span>
               </div>
-              <div class="step-desc">
+              <div id="pair-code-desc" class="step-desc">
                 对小智音箱说「<b>配对</b>」→ 它会播报 6 位数字 → 填到下面。
                 配对信息只保存在本机，不经过任何聊天窗口。
               </div>
               <div v-if="!paired" class="step-actions">
                 <input v-model="pairCode" class="pair-input" maxlength="6"
+                       aria-label="6 位配对码" aria-describedby="pair-code-desc"
                        placeholder="6 位配对码" inputmode="numeric" />
                 <button class="btn-p" @click="doPair" :disabled="ops.pair || pairCode.length !== 6">
                   {{ ops.pair ? '配对中…' : '配对' }}</button>
@@ -104,7 +105,7 @@
                 <span class="step-state ok">已就绪</span>
               </div>
               <div class="step-desc">
-                这个控制台本身就是入口：在「首页」输入框选执行体发任务，进度与结果都在
+                这个控制台本身就是入口：在「首页」输入框直接发任务，进度与结果都在
                 <router-link to="/tasks">任务中心</router-link>。不需要配对，也不需要额外启动服务。
               </div>
               <div class="step-actions">
@@ -176,12 +177,12 @@
             </div>
             <div class="step-desc">
               {{ mode === 'xiaozhi'
-                ? '对小智说「帮我算一下 7+5」或直接在任务中心打字下发。'
-                : '在任务中心直接打字下发，例如「用 WorkBuddy 算一下 7+5」。' }}
+                ? '对小智说「帮我算一下 7+5」或直接在首页输入框打字下发。'
+                : '在首页直接输入一句话下发，例如「用 WorkBuddy 算一下 7+5」。' }}
               执行结果会显示在 <router-link to="/tasks">任务中心</router-link>。
             </div>
             <div class="step-actions">
-              <button class="btn-p" @click="$router.push('/tasks')">去任务中心</button>
+              <button class="btn-p" @click="$router.push('/home')">去首页发任务</button>
             </div>
           </div>
         </div>
@@ -273,6 +274,9 @@
       </div>
     </section>
 
+    <!-- ===== 出站隐私防火墙(beta.5 B5-P1/P2/P7 实验底座，默认关闭) ===== -->
+    <PrivacyFirewallPanel />
+
     <!-- ===== 软件更新(2026-12-14 Phase 2) ===== -->
     <UpdatePanel />
 
@@ -289,8 +293,10 @@ import { useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import UpdatePanel from '../components/UpdatePanel.vue'
 import RemoteAccessPanel from '../components/RemoteAccessPanel.vue'
+import PrivacyFirewallPanel from '../components/PrivacyFirewallPanel.vue'
 import { api } from '../api.js'
 import { agentPhase } from '../utils/agentStatus.js'
+import { overview } from '../utils/overviewStore.js'
 import { toast, showError, confirmAction } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 
@@ -304,9 +310,11 @@ const pairCode = ref('')
 const pairMsg = ref('')
 const pairOk = ref(false)
 const autoOn = ref(false)
-const agentReady = ref(0)
+// beta.4 G3: 执行体/任务状态复用壳层唯一概览源，设置页不再自拉重接口
+const agentReady = computed(() =>
+  (overview.agents || []).filter(a => agentPhase(a) === 'ready').length)
 const discovered = ref(0)
-const hasTasks = ref(false)
+const hasTasks = computed(() => (overview.tasks || []).length > 0)
 const mcpCopied = ref(false)
 const epInput = ref('')
 const epMsg = ref('')
@@ -345,17 +353,6 @@ async function load() {
     st.value = await api.status()
   } catch { /* 保留旧值 */ }
   try {
-    const d = await api.agentsOverview()
-    const arr = Array.isArray(d.agents) ? d.agents : Object.values(d.agents || {})
-    // 与首页/执行体页同一口径: phase=ready (GUI 运行中或 CLI 已安装可用)
-    agentReady.value = arr.filter(a => agentPhase(a) === 'ready').length
-  } catch { /* 忽略 */ }
-  try {
-    // 轻量: 会话台账有记录即说明发过任务(不必拉全量任务列表)
-    const s = await api.sessions({ limit: 1 })
-    hasTasks.value = (s.sessions || []).length > 0
-  } catch { /* 忽略 */ }
-  try {
     // 首次运行发现: 本机已安装、尚未接入的 AI 应用数(扫描缓存在服务端)
     const p = await api.plugins()
     discovered.value = (p.available || []).length
@@ -371,6 +368,15 @@ async function load() {
     try { saved = localStorage.getItem('xzb-entry-mode') || '' } catch {}
     mode.value = saved === 'xiaozhi' ? 'xiaozhi' : 'local'
   }
+}
+
+// 周期刷新只拉轻量状态（daemon/autostart）；重数据由 App 唯一概览轮询或用户操作触发
+async function refreshStatus() {
+  try {
+    st.value = await api.status()
+    const a = st.value.autostart || {}
+    autoOn.value = !!(a.console || a.relay)
+  } catch { /* 保留旧值 */ }
 }
 
 async function doStart() {
@@ -596,7 +602,7 @@ async function doVerify() {
 onMounted(() => {
   try { epInput.value = '' } catch {}
   load()
-  timer = setInterval(() => { if (!document.hidden) load() }, 8000)
+  timer = setInterval(() => { if (!document.hidden) refreshStatus() }, 60000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>

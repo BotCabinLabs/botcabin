@@ -23,6 +23,7 @@ import asyncio
 import ctypes
 import http.client
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -30,6 +31,11 @@ import threading
 import weakref
 
 CDP_PORT = 9222
+# 国内版/国际版共用同一套 UI 驱动代码，由 workbuddy_ai_driver 在本模块加载后
+# 覆写以下模块级配置（隔离模块实例，CDP 端口/进程名/会话状态互不串线）。
+AGENT_NAME = "workbuddy"
+DISCOVERY_KEY = "workbuddy"
+LAUNCH_ENV_PORT = False
 
 import agent_fork  # noqa: E402  (FR-C11 分叉检测/自动应答)
 import result_judge  # noqa: E402  (B3-01 统一回合判定)
@@ -58,10 +64,13 @@ _cdp_lock = threading.Lock()  # 同一时刻只允许一个 CDP 操作
 # desk_lock；下一次 deliver_and_collect 开始时清空（2026-12-19 实机：停止后旧
 # 线程占锁导致下一条任务一直卡 dispatching）。
 _STOP_REQUEST = threading.Event()
-_MAX_RETRY = 1  # deliver 失败重试次数(WB 偶发未响应)
+_MAX_RETRY = 0  # B4-38/M2: 驱动层不盲重试；由路由层安全重试闸统一控制(最多 1 次)
 # WB 界面里的过渡/占位文案(不是任务回复):轮询时跳过,等真实内容
 TRANSIENT_MARKS = ("已完成", "准备中", "正在启动", "加载中", "思考中",
-                   "请稍候", "正在输入", "运行环境")
+                   "请稍候", "正在输入", "运行环境",
+                   "Preparing runtime environment", "Preparing runtime",
+                   "Setting things up", "Loading", "Thinking...",
+                   "Generating...")
 
 
 def _is_transient_reply(text: str) -> bool:
@@ -81,7 +90,12 @@ def _is_transient_reply(text: str) -> bool:
     # 避免误伤最终回答里正常提到这些词的文本）。
     if re.search(r"(?m)^\s*已处理\s*\d+", s):
         return True
-    if s.rstrip().endswith(("深度思考中", "正在思考", "正在生成")):
+    # 国际版英文界面状态头（Processed/Completed 1s / Preparing runtime...）
+    if re.search(r"(?im)^\s*(?:Processed|Completed)\s+\d+(?:\.\d+)?\s*(?:s|sec(?:onds?)?)?\s*$", s):
+        return True
+    if s.rstrip().endswith(("深度思考中", "正在思考", "正在生成",
+                            "Preparing runtime environment...", "Thinking...",
+                            "Generating...")):
         return True
     return False
 
@@ -160,7 +174,7 @@ def _find_wb_exe() -> Path | None:
             return Path(p)
     try:
         import agent_discovery
-        hit = agent_discovery.find_exe("workbuddy")
+        hit = agent_discovery.find_exe(DISCOVERY_KEY)
         if hit:
             return Path(hit)
     except Exception:
@@ -184,7 +198,13 @@ def _find_wb_exe() -> Path | None:
                     try:
                         with winreg.OpenKey(key, sub) as sk:
                             display = (winreg.QueryValueEx(sk, "DisplayName")[0] or "")
-                            if "workbuddy" not in display.lower():
+                            low = display.lower()
+                            if "workbuddy" not in low:
+                                continue
+                            _is_ai = ("workbuddy ai" in low or "workbuddyai" in low)
+                            if DISCOVERY_KEY == "workbuddy-ai" and not _is_ai:
+                                continue
+                            if DISCOVERY_KEY == "workbuddy" and _is_ai:
                                 continue
                             for vname in ("DisplayIcon", "InstallLocation"):
                                 try:
@@ -317,8 +337,12 @@ def ensure_wb(activate: bool = False) -> str:
         # 在跑但没开调试口:必须重启才能开通道
         _kill_wb()
         time.sleep(3)
+    env = None
+    if LAUNCH_ENV_PORT:
+        env = dict(os.environ)
+        env["WORKBUDDY_REMOTE_DEBUGGING_PORT"] = str(CDP_PORT)
     subprocess.Popen([str(exe), f"--remote-debugging-port={CDP_PORT}"],
-                     shell=False)
+                     shell=False, env=env)
     deadline = time.time() + 40
     while time.time() < deadline:
         time.sleep(2)
@@ -439,6 +463,8 @@ _REPLY_BODY_ARRAY_JS = """
             || (SENT && t.includes(SENT))
             || MODEL_CHIP_RE.test(t)
             || /^(已完成|准备中|思考中|进行中|正在)/.test(t)
+            || /^(?:Processed|Completed)\\s+\\d+(?:\\.\\d+)?\\s*(?:s|sec)?$/i.test(t)
+            || /^(?:Preparing runtime environment|Preparing runtime|Setting things up|Loading|Thinking|Generating)(?:\\.\\.\\.)?$/i.test(t)
             || /^(WorkBuddy AI|WorkBuddy|You|用户|助手)$/.test(t)
             || /^\\d{1,2}:\\d{2}$/.test(t)
             || /^\\d+(\\.\\d+)?\\s*(s|秒|分|分钟)$/.test(t)) return '';
@@ -875,7 +901,9 @@ async def _deliver_async(text: str, model_pref: str | None = None,
                     .filter(e => e.offsetParent !== null)
                     .find(e => {
                       const s = ((e.textContent || '') + ' ' + (e.title || '')).trim();
-                      return s === '新建任务' || s === '新对话' || s === '新建对话';
+                      return s === '新建任务' || s === '新对话' || s === '新建对话'
+                          || s === '新的任务' || s === '新任务'
+                          || s === 'New Task' || s === 'New task' || s === 'New chat';
                     });
                   if (!hit) return 'no-btn';
                   hit.click();
@@ -1390,13 +1418,23 @@ def select_effort(effort: str = "medium") -> str:
     选“极致1.00x”会把当前具体模型（如 MiniMax-M4）切走；目前 UI 没有
     “M4 + 最高思考”这种组合。此函数仅用于选择自动档位。
     """
-    tiers = {"low": "快速0.15x", "medium": "均衡0.50x",
-             "high": "极致1.00x", "ultra": "极致1.00x",
-             "max": "极致1.00x"}
-    tier = tiers.get((effort or "").lower())
-    if not tier:
+    tiers = {
+        "low": ("快速0.15x", "Fast 0.15x", "Fast"),
+        "medium": ("均衡0.50x", "Balanced 0.50x", "Balanced"),
+        "high": ("极致1.00x", "Ultra 1.00x", "Ultra"),
+        "ultra": ("极致1.00x", "Ultra 1.00x", "Ultra"),
+        "max": ("极致1.00x", "Ultra 1.00x", "Ultra"),
+    }
+    cands = tiers.get((effort or "").lower())
+    if not cands:
         raise RuntimeError("不支持的 WorkBuddy 推理档: %s" % effort)
-    return select_model(tier)
+    last = None
+    for tier in cands:
+        try:
+            return select_model(tier)
+        except Exception as e:
+            last = e
+    raise last
 
 
 # =====================================================================
@@ -1543,7 +1581,15 @@ _WB_CHIP_JS = """
     })()
 """
 
-_WB_KIND_LABEL = {"context": "上下文窗口", "thinking": "思考强度"}
+_WB_KIND_LABEL = {
+    "context": ("上下文窗口", "Context Window", "Context window", "Context length"),
+    "thinking": ("思考强度", "Reasoning effort", "Thinking effort",
+                 "Thinking intensity"),
+}
+_WB_LEVEL_ALIASES = {
+    "低": "Low", "中": "Medium", "高": "High", "超高": "X-High",
+    "极致": "Max", "标准": "Standard",
+}
 
 
 async def _wb_esc(call, times: int = 1) -> None:
@@ -1718,9 +1764,21 @@ async def _product_op_async(model: str | None, kind: str | None, target: str | N
         out: dict = {"model": name, "chip": chip_text, "actions": card}
         kinds = [kind] if kind else ["context", "thinking"]
         changed = None
+
+        def _find_entry(entries, k):
+            labels = _WB_KIND_LABEL[k]
+            for cand in labels:
+                e = next((a for a in entries
+                          if a.get("label") == cand
+                          or str(a.get("label") or "").startswith(cand)), None)
+                if e:
+                    return e
+            return None
+
         for k in kinds:
-            label = _WB_KIND_LABEL[k]
-            entry = next((a for a in card if a["label"] == label), None)
+            label_spec = _WB_KIND_LABEL[k]
+            entry = _find_entry(card, k)
+            label = entry["label"] if entry else label_spec[0]
             if not entry:
                 out[k] = {"supported": False,
                           "reason": "该模型的信息卡上没有「%s」入口" % label}
@@ -1732,7 +1790,9 @@ async def _product_op_async(model: str | None, kind: str | None, target: str | N
                 if not card:
                     out[k] = {"err": "信息卡在切换入口前收起了"}
                     continue
-                entry = next((a for a in card if a["label"] == label), entry)
+                entry = _find_entry(card, k) or next(
+                    (a for a in card if a["label"] == label), entry)
+                label = entry["label"]
             panel = await _wb_hover_entry(call, ev, entry)
             if not panel:
                 out[k] = {"err": "「%s」的二级菜单没展开" % label}
@@ -1742,13 +1802,18 @@ async def _product_op_async(model: str | None, kind: str | None, target: str | N
             rec = {"supported": True, "levels": levels, "current": cur,
                    "target": None, "changed": False}
             if target is not None:
-                if target not in levels:
+                want = target
+                if want not in levels:
+                    alt = _WB_LEVEL_ALIASES.get(target)
+                    if alt and alt in levels:
+                        want = alt
+                if want not in levels:
                     rec["err"] = "「%s」没有 %r 这一档(可选: %s)" % (label, target, levels)
                 else:
-                    item = next(i for i in panel["items"] if i["t"] == target)
+                    item = next(i for i in panel["items"] if i["t"] == want)
                     # DOM 事件切档(不走鼠标节流), 不行再回退坐标点击
-                    clicked = await ev(_WB_CLICK_ITEM_JS % json.dumps(target))
-                    if clicked != json.dumps({"clicked": target}):
+                    clicked = await ev(_WB_CLICK_ITEM_JS % json.dumps(want))
+                    if clicked != json.dumps({"clicked": want}):
                         await _wb_click(call, item["x"], item["y"])
                     # 回读: 重新 hover 到该入口, 看 active 是不是目标档
                     ok = False
@@ -1759,14 +1824,14 @@ async def _product_op_async(model: str | None, kind: str | None, target: str | N
                             rc, card2 = await _wb_hover_card(call, ev, key, timeout=10.0)
                             if not card2:
                                 continue
-                        e2 = next((a for a in card2 if a["label"] == label), None)
+                        e2 = _find_entry(card2, k)
                         if not e2:
                             continue
                         panel2 = await _wb_hover_entry(call, ev, e2, timeout=6.0)
                         if not panel2:
                             continue
                         cur2 = next((i["t"] for i in panel2["items"] if i["active"]), None)
-                        if cur2 == target:
+                        if cur2 == want:
                             ok = True
                             rec["current"] = cur2
                             rec["changed"] = True
@@ -1972,9 +2037,15 @@ _IDS_BEFORE_NEW_CHAT: set = set()
 # 的会话); 有并行任务时先 new_chat() 开全新会话再投递。
 _NEW_CHAT_JS = """
   (() => {
+    const LABELS = ['新建任务', '新的任务', '新对话', '新建对话', '新任务',
+                    'New Task', 'New task', 'New chat'];
+    const isNewTask = s => {
+      const t = (s || '').trim();
+      return LABELS.some(x => t === x || t.includes(x));
+    };
     const btns = [...document.querySelectorAll('button')]
       .filter(b => { const r = b.getBoundingClientRect();
-                     return (b.innerText || '').trim().includes('新建任务')
+                     return isNewTask(b.innerText)
                          && r.x < 400 && r.width > 5 && r.y < 200; })
       .sort((a, b) => a.getBoundingClientRect().width
                     - b.getBoundingClientRect().width);
@@ -2383,9 +2454,10 @@ def _ensure_session(title: str, marker: str, conv_id: str = "") -> None:
 
 
 _FOLLOWUP_NOISE_RE = re.compile(
-    r"^(?:\d{1,2}:\d{2}|WorkBuddy|已完成(?:\s*\d+(?:\.\d+)?\s*(?:s|秒))?|"
+    r"^(?:\d{1,2}:\d{2}|WorkBuddy AI|WorkBuddy|已完成(?:\s*\d+(?:\.\d+)?\s*(?:s|秒))?|"
+    r"(?:Processed|Completed)\s+\d+(?:\.\d+)?\s*(?:s|sec)?|"
     r"已消耗|默认权限|已停止|正在处理|运行中|"
-    r"涉及路径\s*[:：].*|内容由 AI 生成.*)$")
+    r"涉及路径\s*[:：].*|内容由 AI 生成.*)$", re.I)
 
 
 def _clean_follow_up_reply(segment: str, sent_text: str = "") -> str:
@@ -2408,6 +2480,8 @@ def _clean_follow_up_reply(segment: str, sent_text: str = "") -> str:
         t = raw.strip()
         if (t.startswith("已消耗") or t.startswith("今天帮你做些什么")
                 or t.startswith("@ 添加上下文") or t.startswith("内容由 AI 生成")
+                or t.startswith("AI can make mistakes")
+                or t.startswith("Give feedback")
                 or t == "默认权限"):
             cut = i
             break
@@ -2954,7 +3028,7 @@ def fork_watch_cycle(task_text: str = "", min_interval: float = 45.0) -> dict:
     if not task_text:
         try:
             import task_state
-            t = task_state.open_task_for_agent("workbuddy")
+            t = task_state.open_task_for_agent(AGENT_NAME)
             if t and t.get("fork_pending") \
                     and t.get("status") == task_state.AWAITING_INPUT:
                 return {"action": "skip", "reason": "awaiting_user_choice"}
@@ -2965,10 +3039,11 @@ def fork_watch_cycle(task_text: str = "", min_interval: float = 45.0) -> dict:
         _dbg("fork_watch: %s" % json.dumps(out, ensure_ascii=False)[:160])
         return out
     except Exception as e:
-        # 同一个错误(典型: WorkBuddy 没开, 端口拒连)10 分钟内只记一次
+        # 同一个错误(典型: WorkBuddy 没开, 端口拒连)1 小时内只记一次(2026-12-26 由 10
+        # 分钟放宽: 客户端整天没开时每 10 分钟刷一条纯噪声日志)
         global _watch_err_last
         msg = str(e)[:120]
-        if msg != _watch_err_last[0] or time.time() - _watch_err_last[1] > 600:
+        if msg != _watch_err_last[0] or time.time() - _watch_err_last[1] > 3600:
             _dbg("fork_watch error: %s" % msg)
             _watch_err_last = (msg, time.time())
         return {"action": "error", "reason": msg}
@@ -3044,15 +3119,24 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                     _dbg("latest session card: %s" % latest[:24])
                     if open_session_by_title(latest):
                         _dbg("switched to task session for collection")
+            try:
+                import desk_lock as _dl_w
+                _wait_cm = _dl_w.wait_scope()
+            except Exception:
+                import contextlib as _cl_w
+                _wait_cm = _cl_w.nullcontext()
+            with _wait_cm:
+                if follow_up:
+                    # Run-to-Done(v1.1.0):聊天列文本增量收集(虚拟化免疫+侧栏隔离)
+                    reply = asyncio.run(_poll_tail_async(snapshot, timeout, text))
+                else:
+                    reply = asyncio.run(_poll_reply_async(marker, timeout, snapshot))
             if follow_up:
-                # Run-to-Done(v1.1.0):聊天列文本增量收集(虚拟化免疫+侧栏隔离)
-                reply = asyncio.run(_poll_tail_async(snapshot, timeout, text))
                 if reply:
                     _dbg("reply(tail) (%d chars)" % len(reply))
                     return _handle_forks(reply, task_text or text, timeout)
                 last_err = "WB 未在时限内返回结果(跟进)"
             else:
-                reply = asyncio.run(_poll_reply_async(marker, timeout, snapshot))
                 if reply:
                     _dbg("reply (%d chars)" % len(reply))
                     try:

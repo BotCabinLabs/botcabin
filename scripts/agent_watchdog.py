@@ -38,6 +38,7 @@ CONFIG_FILE = ROOT / "data" / "watchdog.json"
 # 探针都用驱动里已有的零依赖函数; 只读, 不启动任何东西。
 PROBES = {
     "workbuddy": ("cdp_driver", "wb_running", "cdp_alive"),
+    "workbuddy-ai": ("workbuddy_ai_driver", "wb_running", "cdp_alive"),
     "codebuddy": ("codebuddy_driver", "cb_running", "cdp_alive"),
     "trae": ("trae_driver", "trae_running", "cdp_alive"),
     "doubao": ("doubao_driver", "doubao_running", "cdp_alive"),
@@ -137,10 +138,14 @@ def probe_agent(name: str) -> dict:
         code, age = "", 1e9
     state = classify_state(bool(running), cdp, code, age,
                            config().get("login_ttl_h", 24))
+    detail = ""
+    if state == "no_cdp":
+        detail = ("应用正在运行，但尚未开启自动连接；请手动完全退出后重新打开"
+                  "（BotCabin 不会自动结束进程）。")
     return {"agent": name, "state": state, "running": bool(running),
             "cdp": cdp, "last_error": code,
             "last_error_age_s": int(age) if age < 1e8 else None,
-            "detail": ""}
+            "detail": detail}
 
 
 def _launch_budget_ok(name: str, cfg: dict, now: float | None = None) -> bool:
@@ -160,6 +165,8 @@ def _ensure(name: str) -> str:
                "doubaowork": "doubaowork_driver",
                "qwenwork": "qwenwork_gui_driver"}
     mod_name = mod_map.get(spec.get("driver", ""))
+    if name == "workbuddy-ai":
+        mod_name = "workbuddy_ai_driver"
     if not mod_name:
         raise RuntimeError("驱动不支持启动: %s" % spec.get("driver"))
     import importlib

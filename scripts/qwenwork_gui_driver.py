@@ -1018,6 +1018,7 @@ def _copy_region(rx: float, ry: float) -> str:
     return _read_clipboard()
 
 
+@_gui
 def quota() -> dict:
     """账户 → 积分余额 → 订阅与用量：复制页面文本并解析积分/套餐。"""
     hwnd = _find_window()
@@ -2022,40 +2023,50 @@ def send_and_collect(prompt: str, timeout: float = 180.0,
         raise QwenWorkGuiError("prompt 不能为空")
     hwnd = _find_window()
     _clear_topmost(hwnd)
+    try:
+        import desk_lock as _dl_qw
+        _qw_wait_cm = _dl_qw.wait_scope()
+        _qw_brief_cm = _dl_qw.brief_action_scope
+    except Exception:
+        import contextlib as _cl_qw
+        _qw_wait_cm = _cl_qw.nullcontext()
+        _qw_brief_cm = _cl_qw.nullcontext
     if cdp_available():
-        if follow_up:
-            # 续聊走 CDP：不抢前台、不用剪贴板选中文本，也不会把窗口置顶
-            pre_chat = ""
-            try:
-                pre_chat = _cdp_read_chat()
-            except Exception:
+        # 纯 CDP 路径全程不抢前台、不碰剪贴板/真实键鼠：进入让锁上下文，与其他桌面执行体真并行。
+        with _qw_wait_cm:
+            if follow_up:
+                # 续聊走 CDP：不抢前台、不用剪贴板选中文本，也不会把窗口置顶
                 pre_chat = ""
-            # follow_up 模型/思考档切换（2026-12-23）：不新建任务，在当前
-            # 任务底部 composer 上直接切模型和思考档，再发送续发文本。
-            if model:
-                _cdp_select_model(model)
-            if thinking_level:
-                select_thinking_level(thinking_level, model)
-            _cdp_send_prompt(prompt, pre_chat=pre_chat)
-            return _collect(hwnd, prompt, timeout, skill=skill, pre_chat=pre_chat)
-        if not skill:
-            # 普通文本/附件/显式模型新任务都走 CDP：拖拽文件 + CDP 输入/发送/读取
-            # 不打开原生文件对话框，不抢前台，不选中可见文本。
-            for _try in range(2):
-                if _cdp_new_task():
-                    if model:
-                        _cdp_select_model(model)
-                    if thinking_level:
-                        select_thinking_level(thinking_level, model)
-                    if attachments:
-                        _cdp_attach_files(attachments)
-                    _cdp_send_prompt(prompt)
-                    return _collect(hwnd, prompt, timeout, skill=skill)
-                time.sleep(1.0)
-            # CDP 路径不可用但目标不在前台: 绝不落入真实键鼠回退抢焦点
-            if win32gui.GetForegroundWindow() != hwnd:
-                raise QwenWorkGuiError(
-                    "CDP 路径未就绪且 QwenWork 不在前台；已安全中止，不抢焦点")
+                try:
+                    pre_chat = _cdp_read_chat()
+                except Exception:
+                    pre_chat = ""
+                # follow_up 模型/思考档切换（2026-12-23）：不新建任务，在当前
+                # 任务底部 composer 上直接切模型和思考档，再发送续发文本。
+                if model:
+                    _cdp_select_model(model)
+                if thinking_level:
+                    select_thinking_level(thinking_level, model)
+                _cdp_send_prompt(prompt, pre_chat=pre_chat)
+                return _collect(hwnd, prompt, timeout, skill=skill, pre_chat=pre_chat)
+            if not skill:
+                # 普通文本/附件/显式模型新任务都走 CDP：拖拽文件 + CDP 输入/发送/读取
+                # 不打开原生文件对话框，不抢前台，不选中可见文本。
+                for _try in range(2):
+                    if _cdp_new_task():
+                        if model:
+                            _cdp_select_model(model)
+                        if thinking_level:
+                            select_thinking_level(thinking_level, model)
+                        if attachments:
+                            _cdp_attach_files(attachments)
+                        _cdp_send_prompt(prompt)
+                        return _collect(hwnd, prompt, timeout, skill=skill)
+                    time.sleep(1.0)
+                # CDP 路径不可用但目标不在前台: 绝不落入真实键鼠回退抢焦点
+                if win32gui.GetForegroundWindow() != hwnd:
+                    raise QwenWorkGuiError(
+                        "CDP 路径未就绪且 QwenWork 不在前台；已安全中止，不抢焦点")
     if thinking_level:
         raise QwenWorkGuiError("千问办公思考强度切换需要 CDP 路径，已拒绝投递")
     _focus(hwnd)
@@ -2160,7 +2171,8 @@ def _collect(hwnd: int, prompt: str, timeout: float, skill: str | None = None,
                 deadline += min(time.time() - away_since, max(1.0, timeout))
                 away_since = None
             try:
-                text = _copy_chat()
+                with _qw_brief_cm():
+                    text = _copy_chat()
             except QwenWorkGuiError as e:
                 if "检测到用户操作" in str(e):
                     if away_since is None:

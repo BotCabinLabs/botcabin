@@ -81,6 +81,7 @@
           <span v-if="a.default" class="default-pill">默认</span>
           <label class="route-toggle">
             <input type="checkbox" :checked="a.enabled"
+                   :aria-describedby="'state-hint-' + a.name"
                    @change="doEnabled(a.name, $event.target.checked)" /> 参与路由
           </label>
         </header>
@@ -105,12 +106,12 @@
         </div>
 
         <label v-if="canCheckin(a.name)" class="auto-checkin-row"
-               :title="'每天约 10:31 由 BotCabin 自动签到；需保持应用已登录'">
+               :title="'每天约 10:31 由 BotCabin 自动签到；未打开且已登录时会最小化唤醒客户端；不点击登录/授权弹窗'">
           <input type="checkbox" :checked="checkinPrefs[a.name] !== false"
                  :disabled="ops[a.name] === 'prefs'"
                  @change="doAutoCheckin(a, $event)" />
           <span>每日自动签到</span>
-          <small>{{ checkinPrefs[a.name] === false ? '已关闭' : '约 10:31 自动执行' }}</small>
+          <small>{{ checkinPrefs[a.name] === false ? '已关闭' : '约 10:31 自动执行；未打开时会最小化唤起' }}</small>
         </label>
 
         <p class="agent-desc">{{ agentFriendlyDescription(a) }}</p>
@@ -233,14 +234,14 @@
                   :title="isCheckinDone(a) ? '今天已经签到过了' : '立即签到并查看今日奖励'">
             {{ ops[a.name] === 'checkin' ? '签到中…' : isCheckinDone(a) ? '今日已签 ✓' : '签到' }}
           </button>
-          <span v-else class="act muted" title="该执行体没有签到活动">无签到</span>
+          <span v-else class="act muted" :title="creditNote(a)">{{ creditBadge(a) }}</span>
           <template v-if="isGuiAgent(a)">
             <button @click="doStart(a.name)" :disabled="ops[a.name] === 'start' || !a.installed"
                     class="act start" :title="a.installed ? '启动或打开应用' : '未检测到安装'">
               {{ ops[a.name] === 'start' ? '启动中…' : '▶ 启动' }}
             </button>
-            <button @click="doStop(a.name)" :disabled="ops[a.name] === 'stop' || !a.running"
-                    class="act stop" :title="a.running ? '停止当前执行回合' : '当前未运行'">
+            <button v-if="a.running" @click="doStop(a.name)" :disabled="ops[a.name] === 'stop'"
+                    class="act stop" title="停止当前执行回合">
               {{ ops[a.name] === 'stop' ? '停止中…' : '■ 停止' }}
             </button>
           </template>
@@ -257,7 +258,7 @@ import PageHeader from '../components/PageHeader.vue'
 import InlineNotice from '../components/InlineNotice.vue'
 import SkeletonBlock from '../components/SkeletonBlock.vue'
 import { api } from '../api.js'
-import { toast, showError } from '../feedback.js'
+import { toast, showError, confirmAction } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 import { relTime } from '../utils/fmt.js'
 import { agentLabel } from '../utils/agents.js'
@@ -269,6 +270,7 @@ import {
 import { agentIconSrc } from '../utils/agentIcons.js'
 import { statusLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
+import { track, modelFamily } from '../analytics.js'
 
 const agents = ref([])
 const loading = ref(true)
@@ -300,6 +302,15 @@ function labelFor(a) {
 function canCheckin(name) {
   return ['workbuddy', 'doubao', 'doubaowork', 'trae'].includes(name)
 }
+function creditProfile(a) {
+  return (a && a.credit_profile) || {}
+}
+function creditBadge(a) {
+  return creditProfile(a).badge || '无签到'
+}
+function creditNote(a) {
+  return creditProfile(a).note || '该执行体没有签到活动'
+}
 function isCheckinDone(a) {
   const c = a && a.checkin
   return !!(c && (c.ok || c.already))
@@ -323,12 +334,16 @@ function checkinStatusText(a) {
 
 function checkinFailureText(res) {
   const code = (res && res.ui_fallback && res.ui_fallback.code) || (res && res.code)
-  if (code === 710010702) {
+  const errText = String((res && (res.err || res.error)) || '')
+  if (code === 710010702 || /710010702|not_checked_all_queries|get_fail_all_queries/.test(errText)) {
     return '豆包/豆包工作服务端拒绝了这次自动签到（710010702 系统错误）。本机接口查询和真实鼠标点击都被拒。' +
-      '历史记录看，同一天反复重试没有成功过，所以今天不用再试；' +
-      '请在应用左下角点「立即签到」手动完成，签完后这里的核查会显示已签。'
+      '历史记录看，同一天反复重试很少成功，建议稍后再试；' +
+      '也可以在应用左下角点「立即签到」手动完成，签完后这里的核查会显示已签。'
   }
-  return (res && (res.err || res.note)) || '签到没有完成，请稍后重试。'
+  if (/running_not_ready/.test(errText)) {
+    return '应用正在运行，但没有开启调试连接。请完全退出应用后重新打开，或点「签到」让 BotCabin 重启应用并签到。'
+  }
+  return (res && (res.err || res.error || res.note)) || '签到没有完成，请稍后重试。'
 }
 
 function scanFor(name) {
@@ -402,9 +417,31 @@ async function doReadTier(name) {
   if (res) toast(`${labelFor({ name })} 档位已读取`)
 }
 
+const LEVEL_MAP = {
+  '低': 'low', '中': 'medium', '高': 'high', '超高': 'xhigh',
+  '极高': 'xhigh', '极致': 'max', '轻': 'low', 'ultra': 'max',
+  'x-high': 'xhigh', 'xhigh': 'xhigh', 'max': 'max',
+  'high': 'high', 'medium': 'medium', 'low': 'low',
+  'off': 'off', 'auto': 'auto',
+}
+function normTierLevel(v) {
+  const k = String(v || 'auto').trim().toLowerCase()
+  return LEVEL_MAP[k] || 'auto'
+}
+
 async function doSetTier(name, kind, level) {
   const res = await tierCall(name, { action: kind, level })
   adoptTierResult(name, res)
+  if (kind === 'thinking') {
+    const rec = (res && res.thinking) || {}
+    const ok = !!(res && !rec.err)
+    track('thinking_level_change', {
+      agent: name,
+      model_family: modelFamily((res && res.model) || (tiers.value[name.toLowerCase()] && tiers.value[name.toLowerCase()].model) || ''),
+      level: normTierLevel(level),
+      result: ok ? 'ok' : 'failed',
+    })
+  }
   if (!res) return
   const rec = res[kind] || {}
   if (rec.changed) toast(`${kind === 'context' ? '上下文' : '思考强度'}已切到 ${level}`)
@@ -414,8 +451,15 @@ async function doSetTier(name, kind, level) {
 async function doSetMax(name, on) {
   const res = await tierCall(name, { action: 'max', on })
   adoptTierResult(name, res)
+  const rec = (res && res.max) || {}
+  const ok = !!(res && !rec.err)
+  track('thinking_level_change', {
+    agent: name,
+    model_family: modelFamily((res && res.model) || (tiers.value[name.toLowerCase()] && tiers.value[name.toLowerCase()].model) || ''),
+    level: on ? 'max' : 'auto',
+    result: ok ? 'ok' : 'failed',
+  })
   if (!res) return
-  const rec = res.max || {}
   if (rec.changed) toast(`Max 已${on ? '开启' : '关闭'}`)
   else if (rec.err) toast(rec.err, 'error')
 }
@@ -611,7 +655,19 @@ async function doStop(name) {
   }
 }
 
+async function proactiveCheckinConfirm(name) {
+  const a = (agents.value || []).find(x => x.name === name)
+  if (!a || !a.running || !a.status || a.status.cdp !== false) return true
+  return await confirmAction({
+    title: `重启 ${labelFor(a)} 并签到？`,
+    message: '应用正在运行，但没有开启调试连接（BotCabin 默认不会结束正在运行的应用）。' +
+      '继续会先关闭并重新打开它，再完成今日签到；应用里未发送的输入可能丢失。',
+    confirmLabel: '重启并签到',
+  })
+}
+
 async function doCheckin(name) {
+  if (!(await proactiveCheckinConfirm(name))) return
   ops.value[name] = 'checkin'
   try {
     const d = await api.checkin(name)

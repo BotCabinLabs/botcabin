@@ -53,7 +53,13 @@ export function agentStatusHint(a) {
   if (phase === 'missing') return '没有在这台电脑上检测到安装'
   if (phase === 'disabled') return '路由已停用；在执行体页打开「参与路由」后可用'
   if (agentKind(a) === 'cli') return '已安装，后台按需运行，不需要打开窗口'
-  if (phase === 'ready') return '应用已打开并连接，可以接收任务'
+  if (phase === 'ready') {
+    if (a.status && typeof a.status === 'object'
+        && a.status.running && a.status.cdp === false) {
+      return '应用正在运行，但未开启自动连接；请手动完全退出后重新打开（不会自动结束进程）'
+    }
+    return '应用已打开并连接，可以接收任务'
+  }
   return '已安装但还没打开；发送任务时会自动帮你打开'
 }
 
@@ -93,6 +99,7 @@ export function friendlyText(raw) {
 
 const FRIENDLY_DESC = {
   workbuddy: '日常桌面助手：写文档、查资料、整理文件，默认优先使用。',
+  'workbuddy-ai': 'WorkBuddy 国际版客户端：独立账号与桌面助手。',
   codebuddy: '编程与开发助手，适合写代码、改项目、排查问题。',
   trae: '编程协作助手，适合代码任务和项目开发。',
   qwenwork: '办公助手：长文写作、文档处理、技能与资料整理。',

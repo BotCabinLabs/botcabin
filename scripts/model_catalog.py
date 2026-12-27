@@ -280,6 +280,12 @@ WORKBUDDY_MODELS = [
        credits="0.13x", agent_context=200000),
 ]
 
+# ---- WorkBuddy AI（国际版）：独立执行体/客户端；模型目录先与国内版同源，
+# 界面为英文（Select model / Context Window / Reasoning effort），实测范围见
+# docs/roadmap/BETA4-WORKBUDDY-INTL-COMPAT-2026-12-25.md；逐模型能力以国际版
+# 实际菜单为准，未确认的条目沿用国内版目录并保留 untested 版本标记。
+WORKBUDDY_AI_MODELS = [dict(m) for m in WORKBUDDY_MODELS]
+
 # ---- Trae（菜单 25 项；产品有逐模型「思考强度」与 Max 开关，见 PRODUCT） ----
 # 旧目录里的 Kuka-T / Seed-2.1-Pro-0915 / Seed-Evolving 已从客户端菜单消失；
 # Trae 当前没有 0.00x 免费档，最低为 Seed-Code（专属补贴 0.06x）。
@@ -490,13 +496,15 @@ CATALOGS = {
     "doubao": DOUBAO_MODELS,
     "doubaowork": DOUBAOWORK_MODELS,
     "workbuddy": WORKBUDDY_MODELS,
+    "workbuddy-ai": WORKBUDDY_AI_MODELS,
     "trae": TRAE_MODELS,
     "codebuddy": CODEBUDDY_MODELS,
     "qwenwork": QWENWORK_MODELS,
     "opencode": OPENCODE_MODELS,
 }
 
-AGENT_LABELS = {"workbuddy": "WorkBuddy", "codebuddy": "CodeBuddy", "trae": "Trae",
+AGENT_LABELS = {"workbuddy": "WorkBuddy", "workbuddy-ai": "WorkBuddy AI",
+                "codebuddy": "CodeBuddy", "trae": "Trae",
                 "doubao": "豆包", "doubaowork": "豆包工作",
                 "qwenwork": "QwenWork", "deepseek-harness": "DeepSeek Harness",
                 "opencode": "OpenCode"}
@@ -544,6 +552,13 @@ _prod("workbuddy", ["极致"], ["300K"], "300K", [],
       note="自动档位: 信息卡上没有逐模型参数; 圆环面板里只有一档 300K")
 _prod("workbuddy", ["快速", "均衡"], [], "", [],
       note="自动档位: 信息卡上没有逐模型的上下文/思考强度入口")
+
+# 国际版沿用同源模型档位登记；实际英文面板文案为 Context Window / Reasoning effort，
+# 统一入口标签支持中英双语（见 cdp_driver._WB_KIND_LABEL）。
+for _wb_m in WORKBUDDY_AI_MODELS:
+    _p = PRODUCT.get(("workbuddy", _wb_m["id"]))
+    if _p:
+        PRODUCT[("workbuddy-ai", _wb_m["id"])] = dict(_p)
 
 # CodeBuddy: 模型面板里 hover 模型行, 弹出信息层, 里面是「上下文」「思考强度」滑杆。
 #   17 个模型全部读到(面板下半部分要先把行滚进视口再 hover)。
@@ -719,43 +734,253 @@ def _opencode_model_rows() -> list[dict]:
     return out
 
 
+# beta.4 M6: 模型来源分组 —— 与模型优先/埋点共用稳定 source_group，label 用用户能懂的中文。
+SOURCE_GROUPS = {
+    "product_catalog": "产品内置目录",
+    "opencode_config": "本机 OpenCode 配置",
+    "opencode_cli": "OpenCode 命令行发现",
+    "opencode_cache": "OpenCode 本地模型缓存",
+    "opencode_builtin": "OpenCode 内置目录",
+    "dsh_config": "DSH 本机配置",
+    "magpie_cache": "Magpie 插件缓存",
+    "dsh_builtin": "DSH 内置目录",
+    "mixed": "多来源合并",
+    "other": "其他来源",
+}
+_PATH_RE = re.compile(
+    r"(?:(?:[A-Za-z]:[\\/])"
+    r"|(?:\\\\[^\\/\s]+[\\/][^\\/\s]+)"
+    r"|(?:(?<![\w])/(?:Users|home|root|var|tmp|opt|etc)/)"
+    r"|(?:~/))[^\r\n\"'<>|]*")
+
+
+def scrub_paths(text: str, limit: int = 200) -> str:
+    """来源/警告文本脱敏：绝不把本机绝对路径带进 API/控制台。"""
+    s = _PATH_RE.sub("[本地路径]", str(text or ""))
+    return s[:limit]
+
+
+def source_group_for(agent: str, row: dict | None) -> tuple[str, str]:
+    """(source_group, source_label)。只依据发现源元数据，不看模型名。"""
+    a = str(agent or "").lower()
+    r = row or {}
+    src = str(r.get("source") or "").strip().lower()
+    cs = str(r.get("context_source") or "").strip().lower()
+    ts = str(r.get("thinking_source") or "").strip().lower()
+    cat = str(r.get("catalog_source") or r.get("catalog") or "").strip().lower()
+    group = "other"
+    if a == "opencode":
+        blob = " ".join((src, cs, ts))
+        if "models_dev_cache" in blob or "opencode_cache" in blob:
+            group = "opencode_cache"
+        elif "opencode_config" in blob:
+            group = "opencode_config"
+        elif ("opencode_model_list" in blob or "opencode_models_cli" in blob
+              or "opencode_cli" in blob or "opencode_model_list" in cat):
+            group = "opencode_cli"
+        elif src.startswith("opencode_static") or not src:
+            group = "opencode_builtin"
+        else:
+            group = "other"
+    elif a == "deepseek-harness":
+        blob = " ".join((src, cs, ts, cat))
+        if "magpie" in blob:
+            group = "magpie_cache"
+        elif "dsh_profile" in blob:
+            group = "dsh_config"
+        elif cat in ("pi_ai", "dsh_official") or "dsh_pi_ai_catalog" in blob \
+                or "dsh_official" in blob:
+            group = "dsh_builtin"
+        elif r.get("provider"):
+            group = "dsh_config"
+        else:
+            group = "other"
+    elif src.startswith("opencode_") or cs.startswith("opencode_"):
+        # 非 OpenCode 适配器若引用了 OpenCode 发现源，按同一口径归类
+        return source_group_for("opencode", r)
+    elif a in ("workbuddy", "workbuddy-ai", "codebuddy", "trae", "doubao",
+               "doubaowork", "qwenwork", "qwenwork-cli"):
+        group = "product_catalog"
+    else:
+        group = "other"
+    return group, SOURCE_GROUPS.get(group, SOURCE_GROUPS["other"])
+
+
+def source_for_catalog(agent: str, rows: list[dict] | None,
+                       discovered_source: str = "") -> dict:
+    """执行体级来源摘要：同源给该组，多源给 mixed，供 /api/capabilities 顶层字段。"""
+    counts: dict[str, int] = {}
+    for r in (rows or []):
+        g, _ = source_group_for(agent, r if isinstance(r, dict) else {})
+        counts[g] = counts.get(g, 0) + 1
+    if not counts and discovered_source:
+        g, _ = source_group_for(agent, {"source": discovered_source})
+        counts[g] = 1
+    if not counts:
+        return {"source_group": "other", "source_label": SOURCE_GROUPS["other"],
+                "source_groups": []}
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    groups = [{"group": g, "label": SOURCE_GROUPS.get(g, g), "count": n}
+              for g, n in ordered]
+    if len(groups) == 1:
+        g = groups[0]["group"]
+        return {"source_group": g, "source_label": groups[0]["label"],
+                "source_groups": groups}
+    return {"source_group": "mixed", "source_label": SOURCE_GROUPS["mixed"],
+            "source_groups": groups}
+
+
+_MAGPIE_ENRICH_AGENTS = ("workbuddy", "workbuddy-ai", "trae", "qwenwork")
+
+
+def _enrich_from_magpie(agent: str, rows: list[dict]) -> list[dict]:
+    """可选增强：用本机 Magpie 归一化缓存补齐静态目录缺失的元数据。
+
+    · 只在机器恰好有 Magpie（plugin-providers.json）时生效；无 Magpie 时原样返回；
+    · 只读白名单字段（context/max_output/inputs/vision/free/variants），不读凭据；
+    · 只补缺失项，不覆盖产品内已核实的数据（产品档位/思考强度以产品为准）。
+    """
+    try:
+        import magpie_compat
+        prov = magpie_compat.discover_for_agent(agent)
+    except Exception:
+        prov = None
+    if not prov or not prov.get("models"):
+        return rows
+    by_name = {}
+    for mm in prov.get("models") or []:
+        if not isinstance(mm, dict):
+            continue
+        for key in (mm.get("id"), mm.get("display")):
+            k = _norm(key)
+            if k and k not in by_name:
+                by_name[k] = mm
+    for r in rows:
+        mm = by_name.get(_norm(r.get("id"))) or by_name.get(_norm(r.get("display")))
+        if not mm:
+            continue
+        if not r.get("max_output") and mm.get("max_output"):
+            r["max_output"] = mm["max_output"]
+            r["max_output_source"] = "magpie_cache"
+        # context/context_tiers 是产品内直读口径（可能与 API context 不同），不用 Magpie 覆盖；
+        # 仅保留旁证字段供诊断。
+        if mm.get("context"):
+            r["magpie_context"] = mm["context"]
+        if r.get("vision") is None and mm.get("vision") is not None:
+            r["vision"] = mm["vision"]
+        if not r.get("free") and mm.get("free"):
+            r["free"] = True
+            if not r.get("credits"):
+                r["credits"] = "免费"
+        r["_magpie_enriched"] = True
+    return rows
+
+
+def _qwenwork_dynamic_rows() -> list[dict] | None:
+    """QwenWork 原生 CLI（qoderclicn --list-models）动态目录；未登录/未安装时返回 None。"""
+    try:
+        import model_discovery
+        d = model_discovery.discover_models("qwenwork")
+    except Exception:
+        return None
+    ms = d.get("models") if isinstance(d, dict) else None
+    if not ms:
+        return None
+    static = {_norm(m["id"]): m for m in CATALOGS.get("qwenwork", [])}
+    out = []
+    for item in ms:
+        mid = str((item or {}).get("id") or "").strip()
+        if not mid:
+            continue
+        base = static.get(_norm(mid))
+        if base:
+            row = dict(base)
+            row["id"] = mid
+        else:
+            row = _m(mid, mid, None, efforts=[], max_output=None,
+                     credits="", free=False, note="Qoder CLI --list-models")
+        row["source"] = "qwenwork_cli"
+        if item.get("note"):
+            row["product_note"] = (row.get("product_note") or item["note"])[:200]
+        out.append(row)
+    return out or None
+
+
 def catalog_for(agent: str) -> list[dict]:
     a = (agent or "").lower()
     if a == "deepseek-harness":
         return _dsh_model_rows()
     if a == "opencode":
         return _opencode_model_rows()
-    return [dict(m) for m in CATALOGS.get(a, [])]
+    if a == "qwenwork":
+        dyn = _qwenwork_dynamic_rows()
+        if dyn:
+            return _enrich_from_magpie(a, dyn)
+    rows = [dict(m) for m in CATALOGS.get(a, [])]
+    if a in _MAGPIE_ENRICH_AGENTS:
+        rows = _enrich_from_magpie(a, rows)
+    return rows
 
 
 def catalog_meta(agent: str) -> dict:
-    """模型目录来源/刷新元数据（诊断/API 用；不泄露配置内容）。"""
+    """模型目录来源/刷新元数据（诊断/API 用；不泄露配置内容/本机绝对路径）。"""
     a = (agent or "").lower()
     if a == "opencode":
         try:
             import model_discovery
             d = model_discovery.discover_models("opencode")
+            sg, sl = source_group_for("opencode", {"source": d.get("source") or ""})
             return {
                 "dynamic": True, "source": d.get("source"),
                 "refreshed_ts": d.get("refreshed_ts"),
-                "warnings": list(d.get("warnings") or []),
+                "warnings": [scrub_paths(x) for x in (d.get("warnings") or [])],
                 "config_files": [str(x).replace("\\", "/").rsplit("/", 1)[-1]
                                  for x in (d.get("config_files") or [])],
+                "source_group": sg, "source_label": sl,
             }
         except Exception as e:
             return {"dynamic": True, "source": "opencode_unavailable",
-                    "warnings": [str(e)[:120]]}
+                    "warnings": [scrub_paths(e)],
+                    "source_group": "opencode_builtin",
+                    "source_label": SOURCE_GROUPS["opencode_builtin"]}
     if a == "deepseek-harness":
         try:
             import dsh_driver
             p = dsh_driver._desktop_profile_patch()
             return {"dynamic": True, "source": "dsh_profile",
                     "profile": p.name, "exists": p.is_file(),
-                    "warnings": []}
+                    "warnings": [],
+                    "source_group": "dsh_config",
+                    "source_label": SOURCE_GROUPS["dsh_config"]}
         except Exception as e:
             return {"dynamic": True, "source": "dsh_profile",
-                    "warnings": [str(e)[:120]]}
-    return {"dynamic": False, "source": "static_catalog", "warnings": []}
+                    "warnings": [scrub_paths(e)],
+                    "source_group": "other",
+                    "source_label": SOURCE_GROUPS["other"]}
+    if a == "qwenwork":
+        try:
+            import model_discovery
+            d = model_discovery.discover_models("qwenwork")
+            if d.get("models"):
+                return {"dynamic": True, "source": d.get("source") or "qwenwork_cli",
+                        "refreshed_ts": d.get("refreshed_ts"),
+                        "warnings": [scrub_paths(x) for x in (d.get("warnings") or [])],
+                        "source_group": "product_catalog",
+                        "source_label": SOURCE_GROUPS["product_catalog"]}
+        except Exception:
+            pass
+    enrich = ""
+    if a in _MAGPIE_ENRICH_AGENTS:
+        try:
+            import magpie_compat
+            if magpie_compat.discover_for_agent(a):
+                enrich = "magpie_cache"
+        except Exception:
+            enrich = ""
+    return {"dynamic": False, "source": "static_catalog", "warnings": [],
+            "enrichment": enrich,
+            "source_group": "product_catalog",
+            "source_label": SOURCE_GROUPS["product_catalog"]}
 
 
 def invalidate_dynamic() -> None:
@@ -859,7 +1084,7 @@ def efforts_for(agent: str, model_id: str | None) -> list[str]:
             if m["id"] == (model_id or ""):
                 return list(m["efforts"])
         return list(DOUBAO_EFFORTS)
-    if a == "workbuddy":
+    if a in ("workbuddy", "workbuddy-ai"):
         return ["low", "medium", "high"]
     if a == "deepseek-harness":
         rows = _dsh_model_rows()

@@ -11,7 +11,7 @@
       <div class="upd-row">
         <span class="upd-label">当前版本</span>
         <span class="upd-val mono">{{ curVersion || '—' }}</span>
-        <button class="upd-btn" :disabled="checking" @click="doCheck">
+        <button class="upd-btn" :disabled="checking" @click="doCheck(true)">
           {{ checking ? '检查中…' : '检查更新' }}</button>
       </div>
 
@@ -57,6 +57,7 @@
 // 后端链路: /api/update/check|download|status|install (updater.py)。
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api.js'
+import { track } from '../analytics.js'
 
 const curVersion = ref('')
 const checking = ref(false)
@@ -113,7 +114,7 @@ function stopPoll() {
   if (timer) { clearInterval(timer); timer = null }
 }
 
-async function doCheck() {
+async function doCheck(manual = true) {
   checking.value = true
   err.value = ''
   checkMsg.value = ''
@@ -125,12 +126,16 @@ async function doCheck() {
       ? (r.has_update ? `发现新版本 ${r.latest}` : (r.message || '已是最新'))
       : (r.message || '检查失败')
     if (r.current) curVersion.value = r.current
+    if (manual || r.has_update || !r.ok) {
+      track('update_check', { phase: 'check', result: r.ok ? 'ok' : 'failed' })
+    }
     // 已有下载到一半的更新: 恢复进度轮询
     if (r.has_update) pollStatus()
   } catch (e) {
     checkOk.value = false
     checkMsg.value = ''
     err.value = e?.message || '检查失败'
+    if (manual) track('update_check', { phase: 'check', result: 'failed' })
   }
   checking.value = false
 }
@@ -142,13 +147,16 @@ async function doDownload() {
     const r = await api.updateDownload()
     if (r && r.ok === false) {
       err.value = r.message || '下载没有开始'
+      track('update_check', { phase: 'download', result: 'failed' })
       return
     }
+    track('update_check', { phase: 'download', result: 'ok' })
     applyStatus(r && r.state ? r : null)
     stopPoll()
     timer = setInterval(pollStatus, 1000)
   } catch (e) {
     err.value = e?.message || '下载失败'
+    track('update_check', { phase: 'download', result: 'failed' })
   }
 }
 
@@ -158,9 +166,11 @@ async function doInstall() {
   try {
     const r = await api.updateInstall()
     installMsg.value = r?.message || '替换完成, 程序即将自动重启'
+    track('update_check', { phase: 'install', result: (r && r.ok === false) ? 'failed' : 'ok' })
     stopPoll()
   } catch (e) {
     err.value = e?.message || '安装失败'
+    track('update_check', { phase: 'install', result: 'failed' })
     pollStatus() // 安装失败后回读真实状态
   }
   installing.value = false
@@ -170,7 +180,7 @@ onMounted(() => {
   // 刷新页面后恢复: 下载进行中/已就绪的状态都在服务端
   pollStatus()
   // 进设置页就顺手检查一次: 顶栏「检查更新」发现新版本后也是跳到这里
-  doCheck()
+  doCheck(false)
 })
 onUnmounted(stopPoll)
 </script>

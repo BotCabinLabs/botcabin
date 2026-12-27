@@ -22,6 +22,9 @@ import winreg
 from pathlib import Path
 
 ALIASES = {
+    # 国际版必须排在 workbuddy 前，且别名更长(workbuddyai/workbuddy ai)，
+    # 否则国际版路径/显示名会被泛化的 "workbuddy" 抢走。
+    "workbuddy-ai": ("workbuddy-ai", "workbuddy ai", "workbuddyai"),
     "workbuddy": ("workbuddy",),
     "codebuddy": ("codebuddy", "codebuddy cn"),
     "trae": ("trae",),

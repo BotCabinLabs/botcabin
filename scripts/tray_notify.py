@@ -4,10 +4,16 @@
 桥(服务进程)和托盘(desktop_shell 进程)是两个进程, 不能直接调用 pystray。
 这里用追加式 JSONL 做最小队列: 服务端 push, 壳轮询读取后调 icon.notify。
 只用于「任务完成 / 失败 / 需要你处理」三类用户可见状态, 不记敏感内容。
+
+通知卫生(2026-12-26, 实测 592 条历史通知泄漏任务正文与本机路径后收紧):
+  · push() 统一做消息脱敏: 折叠换行、抹掉本机文件系统路径、截断;
+  · 同一任务同一状态 10 分钟内不重复打扰;
+  · 全局每小时最多 20 条, 超出丢弃 —— 上游连续失败不再刷屏。
 """
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -16,25 +22,52 @@ ROOT = Path(__file__).resolve().parent.parent
 QUEUE = ROOT / "data" / "tray_notify.jsonl"
 _lock = threading.Lock()
 _seen: dict[str, tuple[str, float]] = {}
-_MIN_GAP = 8.0
+_KEY_GAP = 600.0
+_HOURLY_CAP = 20
+_hour_window: list = [None, 0.0, 0]  # [queue_path, window_start, count]
 _MAX_BYTES = 256 * 1024
+
+# Windows 盘符路径(含正/反斜杠) / UNC / 深层 URL path 一律抹掉(通知气泡不承载路径)
+_PATH_RE = re.compile(
+    r"[A-Za-z]:[\\/][^\s]*|\\\\[^\s]*|(?:[\w.\-]+/){2,}[\w.\-]+"
+)
+
+
+def sanitize_message(msg: str, limit: int = 100) -> str:
+    """通知气泡文案脱敏: 抹路径、折叠空白、截断。对调用方透明, push 内统一执行。"""
+    s = _PATH_RE.sub("…", str(msg or ""))
+    s = " ".join(str(s).split())
+    s = s.strip()
+    if len(s) > limit:
+        s = s[:limit - 1] + "…"
+    return s
 
 
 def push(kind: str, title: str, message: str, task_id: str = "",
          status: str = "") -> bool:
-    """追加一条托盘通知; 同一任务同一状态 8 秒内只写一次。"""
+    """追加一条托盘通知; 同任务同状态限频 + 全局每小时限流 + 消息脱敏。"""
     key = task_id or title
     now = time.time()
     with _lock:
         prev = _seen.get(key)
-        if prev and prev[0] == (status or kind) and now - prev[1] < _MIN_GAP:
+        if prev and prev[0] == (status or kind) and now - prev[1] < _KEY_GAP:
             return False
         _seen[key] = (status or kind, now)
+        # 全局每小时限流: 超出直接丢弃(不排队, 上游连续失败不刷屏)
+        # 窗口按队列路径隔离: 测试把 QUEUE 指到临时文件时自动获得干净窗口
+        q_key = str(QUEUE)
+        if _hour_window[0] != q_key:
+            _hour_window[0], _hour_window[1], _hour_window[2] = q_key, now, 0
+        elif now - _hour_window[1] >= 3600.0:
+            _hour_window[1], _hour_window[2] = now, 0
+        if _hour_window[2] >= _HOURLY_CAP:
+            return False
+        _hour_window[2] += 1
         try:
             QUEUE.parent.mkdir(parents=True, exist_ok=True)
             rec = {"ts": now, "kind": str(kind or "info"),
-                   "title": str(title or "BotCabin")[:80],
-                   "message": str(message or "")[:240],
+                   "title": sanitize_message(title, 60),
+                   "message": sanitize_message(message),
                    "task_id": str(task_id or "")[:80],
                    "status": str(status or "")[:24]}
             with open(QUEUE, "a", encoding="utf-8") as f:
@@ -46,3 +79,11 @@ def push(kind: str, title: str, message: str, task_id: str = "",
             return True
         except Exception:
             return False
+
+
+def _reset_rate_limit_state_for_tests() -> None:
+    """测试专用: 清空进程内限频状态(不触碰磁盘队列)。"""
+    with _lock:
+        _seen.clear()
+        _hour_window[0], _hour_window[1], _hour_window[2] = None, 0.0, 0
+

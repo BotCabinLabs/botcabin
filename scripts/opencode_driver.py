@@ -398,10 +398,17 @@ def _model_with_effort(model: str | None, effort: str | None = None) -> str | No
 
 
 def _run(text: str, timeout: float, session_id: str = "",
-         model: str | None = None, effort: str | None = None) -> str:
+         model: str | None = None, effort: str | None = None,
+         cwd: str | Path | None = None) -> str:
     exe = _oc_exe()
     if not exe:
         raise RuntimeError("未找到可执行文件 opencode CLI(https://opencode.ai 安装)")
+    if cwd is not None and str(cwd).strip():
+        work_dir = Path(cwd)
+        if not work_dir.is_dir():
+            raise RuntimeError("配置缺失或不完整: 指定的隔离工作目录不存在")
+    else:
+        work_dir = _workspace()
     use_model = (_model_with_effort(model, effort)
                  or _MODEL or _default_model()).strip()
     argv = [exe, "run", "--format", "json"]
@@ -415,7 +422,7 @@ def _run(text: str, timeout: float, session_id: str = "",
     argv.append(body)
     nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
-        argv, cwd=str(_workspace()),
+        argv, cwd=str(work_dir),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, creationflags=nw,
     )
@@ -461,17 +468,19 @@ def _run(text: str, timeout: float, session_id: str = "",
 
 def send_and_collect(text: str, timeout: float = 300,
                      model: str | None = None,
-                     effort: str | None = None) -> str:
+                     effort: str | None = None,
+                     cwd: str | Path | None = None) -> str:
     """发送新任务(新 OpenCode session)；返回最终文本。"""
     new_session()
-    return _run(text, timeout, session_id="", model=model, effort=effort)
+    return _run(text, timeout, session_id="", model=model, effort=effort, cwd=cwd)
 
 
 def send_and_collect_follow_up(text: str, timeout: float = 300,
                                model: str | None = None,
                                session_id: str | None = None,
                                effort: str | None = None,
-                               allow_global_fallback: bool = True) -> str:
+                               allow_global_fallback: bool = True,
+                               cwd: str | Path | None = None) -> str:
     """跟进: 续接指定/上次 sessionID 的 OpenCode 会话。
 
     allow_global_fallback=False 时，任务没有保存 session_id 就不回退到进程
@@ -480,7 +489,7 @@ def send_and_collect_follow_up(text: str, timeout: float = 300,
     with _LOCK:
         sid = str(session_id or (
             _LAST_SESSION_ID if allow_global_fallback else "") or "")
-    return _run(text, timeout, session_id=sid, model=model, effort=effort)
+    return _run(text, timeout, session_id=sid, model=model, effort=effort, cwd=cwd)
 
 
 def last_session_id() -> str:

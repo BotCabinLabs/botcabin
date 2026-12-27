@@ -32,6 +32,8 @@ _TTL = 20.0
 # 2026-12-22 本机实测版本（测试基线；升级后不阻断，只标记 untested）
 TESTED_VERSIONS = {
     "workbuddy": "5.12.3",
+    # 2026-12-25 国际版 5.13.4 隔离实例实测（New Task→Send→采集反馈通过）
+    "workbuddy-ai": "5.13.4",
     "codebuddy": "1.122.1",
     "trae": "2.3.54149",
     "qwenwork": "2.6.2",
@@ -40,7 +42,8 @@ TESTED_VERSIONS = {
     "deepseek-harness": "0.3.0-rc.4",
     "opencode": "2.1.4",
 }
-_GUI_AGENTS = ("workbuddy", "codebuddy", "trae", "qwenwork", "doubao", "doubaowork")
+_GUI_AGENTS = ("workbuddy", "workbuddy-ai", "codebuddy", "trae",
+               "qwenwork", "doubao", "doubaowork")
 _CLI_AGENTS = ("deepseek-harness", "opencode")
 
 

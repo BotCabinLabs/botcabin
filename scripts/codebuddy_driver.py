@@ -1114,60 +1114,67 @@ async def _cb_send_and_collect_async(text: str, timeout: float,
         # stable_threshold=1（第 2 次相同观测即 done）承载。
         judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=1,
                                        check_candidate_markers=False)
-        while time.time() < deadline:
-            await asyncio.sleep(4)
-            if _STOP_REQUEST.is_set():
-                jr = judge.observe({"aborted": True, "streaming": False,
-                                    "candidate_text": last_candidate})
-                if jr.get("status") == "stopped":
-                    err = RuntimeError("用户已停止当前回合")
-                    err.partial_text = jr.get("text") or ""
-                    err.stopped = True
-                    raise err
-            raw = await ev(_POLL_JS)
-            try:
-                pv = json.loads(raw) if isinstance(raw, str) else (raw or {})
-            except Exception:
-                pv = {"n": 0, "text": str(raw or "")}
-            val = (pv.get("text") or "").strip()
-            if val and not _is_transient(val):
-                last_seen_text = val
-            if not pv.get("run"):
-                # 执行体停下提问: 「等你回答」卡片在 = 这一轮到此为止, 把题目和
-                # 选项并进回复交给分叉策略(不等"连续两轮稳定", 卡片本身就是终态)。
-                ask = await _ask_state(ev)
-                if ask.get("present"):
-                    jr = judge.observe(
-                        _cb_turn_snapshot(val, False, waiting=True))
-                    if jr.get("status") == "waiting_user":
-                        return _clean_reply(_compose_ask(val, ask))
-                # 页面级阻塞提示(额度/积分耗尽等): 等下去只会白等到超时, 立即失败
-                _notice = ""
+        try:
+            import desk_lock as _dl_w
+            _wait_cm = _dl_w.wait_scope()
+        except Exception:
+            import contextlib as _cl_w
+            _wait_cm = _cl_w.nullcontext()
+        with _wait_cm:
+            while time.time() < deadline:
+                await asyncio.sleep(4)
+                if _STOP_REQUEST.is_set():
+                    jr = judge.observe({"aborted": True, "streaming": False,
+                                        "candidate_text": last_candidate})
+                    if jr.get("status") == "stopped":
+                        err = RuntimeError("用户已停止当前回合")
+                        err.partial_text = jr.get("text") or ""
+                        err.stopped = True
+                        raise err
+                raw = await ev(_POLL_JS)
                 try:
-                    _notice = await ev(_NOTICE_JS) or ""
+                    pv = json.loads(raw) if isinstance(raw, str) else (raw or {})
                 except Exception:
+                    pv = {"n": 0, "text": str(raw or "")}
+                val = (pv.get("text") or "").strip()
+                if val and not _is_transient(val):
+                    last_seen_text = val
+                if not pv.get("run"):
+                    # 执行体停下提问: 「等你回答」卡片在 = 这一轮到此为止, 把题目和
+                    # 选项并进回复交给分叉策略(不等"连续两轮稳定", 卡片本身就是终态)。
+                    ask = await _ask_state(ev)
+                    if ask.get("present"):
+                        jr = judge.observe(
+                            _cb_turn_snapshot(val, False, waiting=True))
+                        if jr.get("status") == "waiting_user":
+                            return _clean_reply(_compose_ask(val, ask))
+                    # 页面级阻塞提示(额度/积分耗尽等): 等下去只会白等到超时, 立即失败
                     _notice = ""
-                if _notice:
-                    jr = judge.observe(
-                        _cb_turn_snapshot("", False, error=_notice))
-                    if jr.get("status") == "failed":
-                        raise RuntimeError(
-                            "CodeBuddy 积分额度不足(页面提示): %s" % _notice)
-            # 2026-12-14: 必须等「停止生成」按钮消失且文本连续两轮不变才算完成。
-            # 一轮回答会分多段渲染(「我先检查一下」→ 工具步骤 → 最终回复), 旧逻辑
-            # "条数一增加就返回"会把中间一段当成最终回复, 执行体后面的提问就丢了。
-            action, fresh_seen = _poll_verdict(
-                val, int(pv.get("n") or 0), bool(pv.get("run")), prev,
-                fresh_seen, baseline, base_assist_n, prompt_head, text)
-            if action != "wait" and val:
-                last_candidate = val
-            jr = judge.observe(_cb_turn_snapshot(
-                val if action != "wait" else "", bool(pv.get("run"))))
-            if action == "done" and jr.get("status") == "done":
-                if baseline and val.startswith(baseline):
-                    val = val[len(baseline):].strip() or val
-                return _clean_reply(val)
-            prev = val if action == "again" else ""
+                    try:
+                        _notice = await ev(_NOTICE_JS) or ""
+                    except Exception:
+                        _notice = ""
+                    if _notice:
+                        jr = judge.observe(
+                            _cb_turn_snapshot("", False, error=_notice))
+                        if jr.get("status") == "failed":
+                            raise RuntimeError(
+                                "CodeBuddy 积分额度不足(页面提示): %s" % _notice)
+                # 2026-12-14: 必须等「停止生成」按钮消失且文本连续两轮不变才算完成。
+                # 一轮回答会分多段渲染(「我先检查一下」→ 工具步骤 → 最终回复), 旧逻辑
+                # "条数一增加就返回"会把中间一段当成最终回复, 执行体后面的提问就丢了。
+                action, fresh_seen = _poll_verdict(
+                    val, int(pv.get("n") or 0), bool(pv.get("run")), prev,
+                    fresh_seen, baseline, base_assist_n, prompt_head, text)
+                if action != "wait" and val:
+                    last_candidate = val
+                jr = judge.observe(_cb_turn_snapshot(
+                    val if action != "wait" else "", bool(pv.get("run"))))
+                if action == "done" and jr.get("status") == "done":
+                    if baseline and val.startswith(baseline):
+                        val = val[len(baseline):].strip() or val
+                    return _clean_reply(val)
+                prev = val if action == "again" else ""
         # 2026-12-18 实机: 复杂 skill 任务 194s 才落盘，180s 超时旧实现返回空串，
         # 上层把空回复当 done（任务假成功）；改为明确抛出超时，让任务落 failed。
         partial_src = last_candidate or last_seen_text

@@ -4,8 +4,8 @@
   <img src="assets/mark-128.png" width="132" alt="BotCabin">
 </p>
 
-<p align="center"><strong>你的本地 AI 插排。一个机组，一个舱。</strong><br>
-把设备上已有的 AI 应用，接成一个听你指挥的团队。</p>
+<p align="center"><strong>你的本地 AI 舰队，都在这一舱。</strong><br>
+把设备上已有的 AI 应用，接成一支听你指挥的执行体舰队。</p>
 
 <p align="center">
   <a href="README.md">English</a> ·
@@ -20,19 +20,19 @@
 
 ## 下载
 
-**BotCabin v1.0.0-beta.3** — Windows 10/11 · 约 24 MB · 公开测试版
+**BotCabin v1.0.0-beta.4** — Windows 10/11 · 约 24 MB · 公开测试版
 
-- [下载 BotCabin-1.0.0-beta.3.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
-- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
-- [版本说明](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.3) · [官方网站](https://botcabin.si/zh/)
+- [下载 BotCabin-1.0.0-beta.4.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/BotCabin-1.0.0-beta.4.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/SHA256SUMS.txt)
+- [版本说明](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.4) · [官方网站](https://botcabin.si/zh/)
 
 当前构建未做代码签名，运行前请核对 SHA-256。官网提供主下载与自动更新；GitHub Releases 保存同一文件的镜像。
 
 ## BotCabin 是什么
 
-BotCabin 是一个**本地优先的开源 AI Agent 调度台**。它把设备上已经安装并登录的
-WorkBuddy、CodeBuddy、Trae CN、QwenWork、豆包、豆包工作、DeepSeek Harness、
-OpenCode 等 AI 应用与 CLI 工具接成一个团队，用语音、网页控制台、MCP 或定时任务统一指挥。
+BotCabin 是一个**本地优先的开源 AI Agent 舰队调度台**。它把设备上已经安装并登录的
+WorkBuddy、WorkBuddy AI、CodeBuddy、Trae CN、QwenWork、豆包、豆包工作、DeepSeek Harness、
+OpenCode 等 AI 应用与 CLI 工具接成一支执行体舰队，用语音、网页控制台、MCP 或定时任务统一指挥。
 
 它不是另一个聊天软件，也不是托管 SaaS 或硬件产品。任务内容、文件和账号
 都留在本机：BotCabin 不代登录，也不把聊天内容上传到自己的服务器。
@@ -60,7 +60,9 @@ OpenCode 等 AI 应用与 CLI 工具接成一个团队，用语音、网页控�
 
 ## 执行体
 
-WorkBuddy、CodeBuddy、Trae CN、QwenWork、豆包、豆包工作、DeepSeek Harness、OpenCode；插件与 OpenAI 兼容端点为扩展选项。
+桌面应用：WorkBuddy、WorkBuddy AI、CodeBuddy、Trae CN、QwenWork、豆包、豆包工作。  
+命令行代理：DeepSeek Harness、OpenCode。  
+插件与 OpenAI 兼容端点为扩展选项。
 
 具体可用项以安装后控制台显示为准。BotCabin 不捆绑、不转售第三方应用；
 这些应用由用户自己安装并登录。

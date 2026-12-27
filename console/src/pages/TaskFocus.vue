@@ -137,14 +137,51 @@
               </div>
             </div>
             <div v-if="task.error_code && !isUncertain(task)" class="tf-error">
-              <b>{{ task.error_label || task.error_code }}</b>
+              <b>{{ task.error_code }}<template v-if="task.error_label"> · {{ task.error_label }}</template></b>
               <span>{{ maskPaths(task.error_hint || task.reply || '') }}</span>
-              <div v-if="task.error_action && task.error_action.label"
-                   class="tf-error-ops">
-                <button type="button" class="tf-op"
-                        @click="doErrorAction(task)">{{ task.error_action.label }}</button>
+              <div v-if="errorActions(task).length" class="tf-error-ops">
+                <button v-for="(act, ai) in errorActions(task)"
+                        :key="act.action + ai" type="button" class="tf-op"
+                        :class="{ primary: act.primary }"
+                        @click="doErrorAction(task, act)">{{ act.label }}</button>
               </div>
             </div>
+            <div v-if="task.route_reason" class="tf-route" :title="maskPaths(task.route_reason)">
+              {{ maskPaths(task.route_reason) }}
+            </div>
+            <!-- P1-D: Git Worktree 隔离改动审阅卡片（仅当本任务启用 worktree 隔离时出现） -->
+            <details v-if="task.worktree && task.worktree.worktree_path"
+                     class="tf-wt" @toggle="onWtToggle">
+              <summary class="tf-wt-sum">
+                <span>Git Worktree 隔离 · {{ task.worktree.branch || 'detached' }}</span>
+                <span v-if="wtInfo && wtInfo.dirty" class="tf-wt-tag">
+                  {{ (wtInfo.changed_files || []).length }} 个文件改动
+                  <template v-if="wtInfo.added_lines || wtInfo.deleted_lines">
+                    (+{{ wtInfo.added_lines }} / -{{ wtInfo.deleted_lines }})
+                  </template>
+                </span>
+                <span v-else-if="wtInfo" class="tf-wt-tag clean">无未应用改动</span>
+              </summary>
+              <div class="tf-wt-body">
+                <div v-if="wtLoading" class="tf-wt-muted">读取工作树变更中…</div>
+                <div v-else-if="wtErr" class="tf-wt-err">{{ wtErr }}</div>
+                <template v-else-if="wtInfo">
+                  <div v-if="(wtInfo.changed_files || []).length || (wtInfo.untracked_files || []).length" class="tf-wt-files">
+                    <span v-for="f in (wtInfo.changed_files || [])" :key="'c-' + f" class="tf-wt-file">{{ f }}</span>
+                    <span v-for="f in (wtInfo.untracked_files || [])" :key="'u-' + f" class="tf-wt-file untracked">? {{ f }}</span>
+                  </div>
+                  <pre v-if="wtInfo.diff_preview" class="tf-wt-diff">{{ maskPaths(wtInfo.diff_preview) }}</pre>
+                  <div class="tf-wt-ops">
+                    <button type="button" class="tf-op" :disabled="!!wtBusy"
+                            @click="doWtApply(true)">校验补丁（Dry-Run）</button>
+                    <button type="button" class="tf-op primary" :disabled="!!wtBusy || !wtInfo.dirty"
+                            @click="doWtApply(false)">应用到主仓库</button>
+                    <button type="button" class="tf-op bad" :disabled="!!wtBusy"
+                            @click="doWtRemove">清理工作树</button>
+                  </div>
+                </template>
+              </div>
+            </details>
             <div v-if="task.compare && task.compare.status === 'running'"
                  class="tf-compare-run">
               <b>对比轮进行中</b>
@@ -336,6 +373,7 @@
             </div>
             <textarea ref="fuTa" v-model="fuText" rows="1" class="tf-input"
                       aria-label="任务跟进输入"
+                      aria-describedby="tf-composer-hint"
                       :placeholder="followPlaceholder(task)"
                       :disabled="fuBusy"
                       @keydown="onFuKeydown"
@@ -344,7 +382,7 @@
                       @keydown.enter.shift.stop></textarea>
             <button type="button" class="tf-send" :disabled="!fuText.trim() || fuBusy"
                     @click="doFollowUp">{{ fuBusy ? '发送中…' : '发送 →' }}</button>
-            <div class="tf-composer-hint">
+            <div id="tf-composer-hint" class="tf-composer-hint">
               继续：同执行体、同会话；执行中提交会排队，本轮结束后发送。
               输入 @ 或点「＋ 接力 / 对比」切换执行体。
               <router-link class="tf-keys-link" :to="{ path: '/help', query: { section: 'keys' } }"
@@ -370,6 +408,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import { toast, showError, confirmAction } from '../feedback.js'
+import { track, errorCode } from '../analytics.js'
 import AgentMentionPanel from '../components/AgentMentionPanel.vue'
 import {
   mentionQuery, removeMention, filterAgentChoices,
@@ -623,21 +662,84 @@ function scrollToBottom(smooth = false) {
     showJump.value = false
   })
 }
+function needsTopLanding(t) {
+  return !!(t && (t.error_code || isUncertain(t) || needsAction(t)))
+}
+function scrollToAlertTop() {
+  nextTick(() => {
+    const el = scrollRef.value
+    if (!el) return
+    el.scrollTo({ top: 0, behavior: 'auto' })
+    atBottom.value = false
+    showJump.value = true
+  })
+}
 
-async function load(silent = false) {
+let wasAlert = false
+let loadBusy = false
+let loadPending = null
+let loadWaiters = []
+let lastStateRev = -1
+async function load(silent = false, onlyTask = '') {
+  // 单飞 + 排队：动作后的刷新不再被在飞轮询吞掉；并发调用共享下一次刷新
+  if (loadBusy) {
+    if (silent) { if (!loadPending) loadPending = 'silent' }
+    else loadPending = 'full'
+    return new Promise(resolve => loadWaiters.push(resolve))
+  }
+  loadBusy = true
   if (!silent) { loading.value = true; error.value = '' }
   const wasAtBottom = atBottom.value
   try {
-    const r = await api.tasks()
-    tasks.value = (r.tasks || []).slice().sort((a, b) =>
-      (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
+    // B4-43: 3s 静默轮询只拉当前任务，每 5 次（15s）再做一次全量刷新侧栏。
+    let r = onlyTask ? await api.tasks({ task_id: onlyTask }) : await api.tasks()
+    let rows = (r && Array.isArray(r.tasks)) ? r.tasks.slice() : []
+    if (onlyTask && !rows.length) {
+      r = await api.tasks()
+      rows = (r && Array.isArray(r.tasks)) ? r.tasks.slice() : []
+      onlyTask = ''
+    }
+    if (r && r.ok === false) throw new Error(r.message || '无法加载任务')
+    // beta.4 M7: 同快照/单调版本保护 —— 旧响应不覆盖新状态，避免复核/对比结论回退
+    const rev = Number(r.state_rev)
+    if (Number.isFinite(rev) && rev > 0) {
+      if (rev < lastStateRev) return
+      lastStateRev = rev
+    }
+    if (onlyTask) {
+      const byId = new Map(tasks.value.map(t => [t.task_id, t]))
+      for (const t of rows) if (t && t.task_id) byId.set(t.task_id, t)
+      tasks.value = Array.from(byId.values())
+    } else {
+      tasks.value = rows.sort((a, b) =>
+        (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
+    }
     error.value = ''
-    if (silent && wasAtBottom) scrollToBottom()
-    if (!silent) scrollToBottom()
+    const cur = task.value
+    const alert = needsTopLanding(cur)
+    if (!silent) {
+      if (alert) scrollToAlertTop()
+      else scrollToBottom()
+    } else if (alert && !wasAlert) {
+      // 轮询期间刚变成失败/待处理：把新出现的错误块带回首屏
+      scrollToAlertTop()
+    } else if (wasAtBottom && !alert) {
+      scrollToBottom()
+    }
+    wasAlert = alert
   } catch (e) {
     if (!silent) error.value = explainError(e, '无法加载任务').message
   } finally {
+    loadBusy = false
     if (!silent) loading.value = false
+    const next = loadPending
+    loadPending = null
+    const waiters = loadWaiters
+    loadWaiters = []
+    if (next) {
+      try { await load(next === 'silent') } catch { /* 已由 load 内处理 */ }
+    }
+    for (const r of waiters) r()
   }
 }
 
@@ -650,6 +752,77 @@ const partOpen = ref(false)
 const compareIncludeContext = ref(true)
 const compareBusy = ref(false)
 const reviewBusy = ref(false)
+const wtInfo = ref(null)
+const wtLoading = ref(false)
+const wtErr = ref('')
+const wtBusy = ref('')
+async function loadWorktreeInfo() {
+  const cur = task.value
+  if (!cur || !cur.worktree || !cur.worktree.worktree_path) {
+    wtInfo.value = null
+    wtErr.value = ''
+    return
+  }
+  wtLoading.value = true
+  wtErr.value = ''
+  try {
+    const r = await api.worktreeInspect(cur.task_id)
+    if (r && r.ok) wtInfo.value = r
+    else wtErr.value = (r && r.message) || '无法读取工作树状态'
+  } catch {
+    wtErr.value = '当前本机服务暂不支持 Worktree 审阅（重启本地桥后生效）'
+  } finally {
+    wtLoading.value = false
+  }
+}
+function onWtToggle(e) {
+  if (e && e.target && e.target.open) loadWorktreeInfo()
+}
+async function doWtApply(dryRun) {
+  const cur = task.value
+  if (!cur || wtBusy.value) return
+  if (!dryRun && !window.confirm('确认将通过冲突校验的补丁应用到主仓库？（不会自动 git commit）')) return
+  wtBusy.value = dryRun ? 'dry' : 'apply'
+  try {
+    const r = await api.worktreeApply(cur.task_id, dryRun)
+    if (!r || r.ok === false) {
+      showError({
+        ...serverError(dryRun ? '补丁校验未通过' : '补丁应用失败', (r && r.message) || '操作失败', JSON.stringify(r, null, 2)),
+        retry: () => doWtApply(dryRun),
+      })
+      return
+    }
+    toast(r.message || (dryRun ? '校验通过' : '已应用到主仓库'), 'success')
+    await loadWorktreeInfo()
+  } catch (e) {
+    showError({ ...explainError(e, 'Worktree 操作失败'), retry: () => doWtApply(dryRun) })
+  } finally {
+    wtBusy.value = ''
+  }
+}
+async function doWtRemove() {
+  const cur = task.value
+  if (!cur || wtBusy.value) return
+  if (!window.confirm('确认移除该任务的隔离 Worktree 目录及临时分支？')) return
+  wtBusy.value = 'remove'
+  try {
+    const r = await api.worktreeRemove(cur.task_id, true)
+    if (!r || r.ok === false) {
+      showError({
+        ...serverError('清理工作树失败', (r && r.message) || '清理失败', JSON.stringify(r, null, 2)),
+        retry: doWtRemove,
+      })
+      return
+    }
+    toast('已清理隔离工作树', 'success')
+    wtInfo.value = null
+    await load(true)
+  } catch (e) {
+    showError({ ...explainError(e, '清理失败'), retry: doWtRemove })
+  } finally {
+    wtBusy.value = ''
+  }
+}
 const atClosed = ref(false)
 const atSel = ref(0)
 const recentAgents = ref(loadRecentAgents())
@@ -694,12 +867,36 @@ function onFuInput(e) {
 function syncFuCaret(e) {
   fuCaret.value = (e && e.target && e.target.selectionStart) || 0
 }
-function pickRelay(a) {
-  if (!a || !a.name) return
-  mentionTarget.value = a.name
-  partOpen.value = false
-  nextTick(() => { if (fuTa.value) fuTa.value.focus() })
-  toast(`已选 ${a.label || a.name}，发送前确认接力`, 'info')
+async function pickRelay(a) {
+  if (!a || !a.name || opsBusy.value) return
+  const t = task.value
+  if (!t) return
+  const text = fuText.value.trim() || '继续完成剩余部分。'
+  const yes = await confirmAction({
+    title: '换执行体接力',
+    message: `将把任务上下文发送给 ${a.label || agentLabel(a.name)}，由它接着做。`,
+    details: '上下文包含原任务、上一轮回复和当时在等的问题；发送后这些内容会进入该执行体的模型服务。',
+    confirmLabel: '确认接力',
+  })
+  if (!yes) return
+  opsBusy.value = 'handoff'
+  try {
+    const r = await api.handoffTask(taskId.value, a.name, text, true)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('接力失败', r.message || '接力没有生效', JSON.stringify(r, null, 2)),
+        retry: () => pickRelay(a),
+      })
+      return
+    }
+    partOpen.value = false
+    fuText.value = ''
+    toast('已接力给 ' + (a.label || agentLabel(a.name)), 'success')
+    await load(true)
+    scrollToBottom()
+  } catch (e) {
+    showError({ ...explainError(e, '接力失败'), retry: () => pickRelay(a) })
+  } finally { opsBusy.value = '' }
 }
 
 async function pickCompare(a) {
@@ -999,43 +1196,128 @@ function onSendKey(e) {
   if (fuText.value.trim()) doFollowUp()
 }
 
-async function doErrorAction(t) {
-  const a = (t && t.error_action && t.error_action.action) || 'retry'
+function errorActions(t) {
+  if (!t || !t.error_code) return []
+  if ((t.lifecycle || 'open') === 'closed') return []
+  if (Array.isArray(t.error_actions) && t.error_actions.length) return t.error_actions
+  if (t.error_action && t.error_action.label) {
+    return [{ action: t.error_action.action || 'retry',
+              label: t.error_action.label, primary: true }]
+  }
+  return [{ action: 'copy_diag', label: '复制诊断', primary: true }]
+}
+async function doCopyDiagnostic(t) {
+  try {
+    const r = await api.taskDiagnostic(t.task_id)
+    const text = (r && r.text) || ''
+    if (!text) throw new Error('诊断摘要为空')
+    const ok = await copyText(text)
+    if (!ok) { toast('复制失败，请手动选择诊断文本', 'error'); return false }
+    toast('诊断摘要已复制（不含提示词/路径/令牌）', 'success')
+    return true
+  } catch (e) {
+    showError({ ...explainError(e, '复制诊断失败'),
+                retry: () => doCopyDiagnostic(t) })
+    return false
+  }
+}
+async function doErrorHandoff(t, agent) {
+  const yes = await confirmAction({
+    title: '换执行体接力',
+    message: `将把任务上下文发送给 ${agentLabel(agent)}，由它接着做。`,
+    details: '上下文包含原任务、上一轮回复和当时在等的问题；发送后这些内容会进入该执行体的模型服务。',
+    confirmLabel: '确认接力',
+  })
+  if (!yes) return null
+  opsBusy.value = 'handoff'
+  try {
+    const r = await api.handoffTask(t.task_id, agent, '继续完成剩余部分。', true)
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('接力失败', r.message || '接力没有生效', JSON.stringify(r, null, 2)),
+        retry: () => doErrorHandoff(t, agent),
+      })
+      return false
+    }
+    toast('已接力给 ' + agentLabel(agent), 'success')
+    await load(true)
+    return true
+  } catch (e) {
+    showError({ ...explainError(e, '接力失败'),
+                retry: () => doErrorHandoff(t, agent) })
+    return false
+  } finally { opsBusy.value = '' }
+}
+async function doErrorAction(t, act) {
+  const a = (act && act.action) || (t && t.error_action && t.error_action.action) || 'retry'
+  const ec = errorCode(t && t.error_code)
+  if (a === 'copy_diag') {
+    const ok = await doCopyDiagnostic(t)
+    track('error_action_click', { error_code: ec, action: a, result: ok ? 'ok' : 'failed' })
+    return
+  }
+  if (a === 'wait_retry') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
+    const sec = Number(t.error_wait_s || 0)
+    toast(sec > 0 ? `请求被限流，请约 ${sec} 秒后再试` : '请稍后重试', 'info')
+    return
+  }
   if (a === 'login' || a === 'check_app' || a === 'check_quota') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
     router.push('/agents')
     return
   }
   if (a === 'answer') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
     nextTick(() => { if (fuTa.value) fuTa.value.focus() })
     return
   }
   if (a === 'handoff') {
-    router.push('/tasks')
+    const cur = t.active_agent || t.agent || ''
+    const cands = (roster.value || []).filter(x => x && x.name && x.name !== cur
+      && x.enabled !== false && x.installed !== false
+      && !['missing', 'disabled'].includes(x.phase || ''))
+    const cand = cands.find(x => x.phase === 'ready' || x.running) || cands[0]
+    if (!cand) {
+      track('error_action_click', { error_code: ec, action: a, result: 'cancelled' })
+      toast('暂无可换执行体', 'info')
+      return
+    }
+    const ok = await doErrorHandoff(t, cand.name)
+    track('error_action_click', { error_code: ec, action: a, result: ok ? 'ok' : 'failed' })
     return
   }
-  // retry / wait_retry: 重派为新任务（确认后执行）
+  if (a === 'none') return
+  // retry: 重派为新任务（确认后执行）
   const yes = await confirmAction({
-    title: (t.error_action && t.error_action.label) || '重试',
+    title: (act && act.label) || (t.error_action && t.error_action.label) || '重试',
     message: '按原任务文本和执行体创建一个新任务重试。',
     details: '原任务记录会保留；可能再次消耗执行体额度。',
     confirmLabel: '重试',
   })
-  if (!yes) return
+  if (!yes) {
+    track('error_action_click', { error_code: ec, action: a, result: 'cancelled' })
+    return
+  }
   opsBusy.value = 'retry'
   try {
-    const r = await api.redeliver(t.task_id, t.active_agent || t.agent || undefined)
+    const r = await api.redeliver(t.task_id, t.active_agent || t.agent || undefined,
+      { drop_tiers: !!(act && act.drop_tiers) })
     if (r && r.ok === false) {
+      track('error_action_click', { error_code: ec, action: a, result: 'failed' })
       showError({
         ...serverError('重试失败', r.message || '没有创建新任务',
                        JSON.stringify(r, null, 2)),
-        retry: () => doErrorAction(t),
+        retry: () => doErrorAction(t, act),
       })
       return
     }
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
     toast('已重试: ' + (r.new_task_id || ''), 'success')
     await load(true)
   } catch (e) {
-    showError({ ...explainError(e, '重试失败'), retry: () => doErrorAction(t) })
+    track('error_action_click', { error_code: ec, action: a, result: 'failed' })
+    showError({ ...explainError(e, '重试失败'), retry: () => doErrorAction(t, act) })
   } finally {
     opsBusy.value = ''
   }
@@ -1159,12 +1441,17 @@ async function copyReply() {
 
 let tickTimer = null
 let pollTimer = null
+let pollTick = 0
 onMounted(() => {
   load()
   loadRoster()
-  scrollToBottom()
   tickTimer = setInterval(() => { nowTs.value = Date.now() / 1000 }, 1000)
-  pollTimer = setInterval(() => { if (!document.hidden) load(true) }, 3000)
+  pollTimer = setInterval(() => {
+    if (document.hidden) return
+    pollTick += 1
+    const only = taskId.value && (pollTick % 5 !== 0) ? taskId.value : ''
+    load(true, only)
+  }, 3000)
 })
 onUnmounted(() => {
   if (tickTimer) clearInterval(tickTimer)
@@ -1184,7 +1471,9 @@ watch(taskId, async () => {
   showJump.value = false
   processOpen.value = false
   if (!tasks.value.length) await load()
-  scrollToBottom()
+  wasAlert = needsTopLanding(task.value)
+  if (wasAlert) scrollToAlertTop()
+  else scrollToBottom()
 })
 </script>
 
@@ -1316,18 +1605,19 @@ watch(taskId, async () => {
 .tf-op:disabled { opacity: .45; cursor: default; }
 .tf-op.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .tf-op.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+.tf-op.primary { border-color: var(--accent); color: var(--accent); }
 
 .tf-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 18px; }
 .tf-body { max-width: 880px; margin: 0 auto; display: flex; flex-direction: column; gap: 13px; }
 .tf-need {
   border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  background: var(--warn-soft);
   border-radius: 11px; padding: 10px 12px;
 }
 .tf-need-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tf-need-badge {
   font-size: 10px; padding: 1px 7px; border-radius: 999px;
-  background: var(--warn); color: #1b1206; font-weight: 650;
+  background: var(--warn); color: var(--on-accent); font-weight: 650;
 }
 .tf-need-head b { font-size: 12px; color: var(--fg); font-weight: 600; }
 .tf-need-guide { margin: 5px 0 0; font-size: 11px; color: var(--fg-dim); line-height: 1.6; }
@@ -1349,17 +1639,18 @@ watch(taskId, async () => {
 .tf-fork-opt b { color: var(--accent); }
 .tf-error {
   display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap;
-  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
-  background: color-mix(in srgb, var(--bad) 7%, transparent);
+  border: 1px solid var(--bad-line);
+  background: var(--bad-soft);
   border-radius: 10px; padding: 8px 11px; font-size: 11.5px; color: var(--fg-dim);
 }
 .tf-error b { color: var(--bad); font-weight: 600; }
-.tf-error-ops { margin-top: 6px; }
+.tf-error-ops { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.tf-route { margin-top: 6px; font-size: 12px; color: var(--fg-muted, var(--fg)); opacity: .78; }
 .tf-compare-run {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin: 8px 0; padding: 8px 10px; border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
   font-size: 12px; color: var(--fg-dim);
 }
 .tf-compare-run b { color: var(--accent); font-size: 12px; }
@@ -1369,41 +1660,41 @@ watch(taskId, async () => {
   border: 1px solid var(--line); background: var(--bg-elev);
   font-size: 12px; color: var(--fg-dim);
 }
-.tf-review.st-pass { border-color: color-mix(in srgb, var(--ok, #68d391) 40%, transparent); }
-.tf-review.st-fail { border-color: color-mix(in srgb, var(--bad, #f87171) 45%, transparent); }
-.tf-review.st-unclear { border-color: color-mix(in srgb, var(--warn, #fbbf24) 45%, transparent); }
+.tf-review.st-pass { border-color: var(--ok-line); }
+.tf-review.st-fail { border-color: var(--bad-line); }
+.tf-review.st-unclear { border-color: var(--warn-line); }
 .tf-review-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .tf-review-badge {
   display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px;
-  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent); border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
 }
 .tf-review-head b { color: var(--fg); font-size: 12px; }
 .tf-review-sub, .tf-review-time { color: var(--fg-faint); font-size: 11px; }
 .tf-review-verdict { font-weight: 600; color: var(--fg); }
-.tf-review.st-pass .tf-review-verdict { color: var(--ok, #68d391); }
-.tf-review.st-fail .tf-review-verdict { color: var(--bad, #f87171); }
-.tf-review.st-unclear .tf-review-verdict { color: var(--warn, #fbbf24); }
+.tf-review.st-pass .tf-review-verdict { color: var(--ok); }
+.tf-review.st-fail .tf-review-verdict { color: var(--bad); }
+.tf-review.st-unclear .tf-review-verdict { color: var(--warn); }
 .tf-review-findings { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-dim); line-height: 1.6; }
 .tf-review-ops { display: flex; gap: 6px; margin-top: 2px; }
 .tf-compare-badge {
   display: inline-block; margin-right: 6px; padding: 1px 6px;
   border-radius: 999px; font-size: 10px; vertical-align: 1px;
-  color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent); border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
 }
-.tf-bubble.compare { border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.tf-bubble.compare { border-color: var(--accent-line); }
 .tf-compare-ops { margin-top: 7px; display: flex; gap: 6px; align-items: center; }
 .tf-compare-adopted {
   display: inline-block; padding: 2px 8px; border-radius: 999px;
-  font-size: 11px; color: var(--ok, #68d391);
-  border: 1px solid color-mix(in srgb, var(--ok, #68d391) 40%, transparent);
-  background: color-mix(in srgb, var(--ok, #68d391) 12%, transparent);
+  font-size: 11px; color: var(--ok);
+  border: 1px solid var(--ok-line);
+  background: var(--ok-soft);
 }
 .tf-part-bar { margin-bottom: 7px; position: relative; }
 .tf-part-panel {
   margin-top: 7px; padding: 10px; border-radius: 10px;
-  border: 1px solid var(--line); background: var(--panel, rgba(0,0,0,.25));
+  border: 1px solid var(--border); background: var(--bg-elev);
   display: flex; flex-direction: column; gap: 8px;
 }
 .tf-part-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
@@ -1619,6 +1910,40 @@ watch(taskId, async () => {
 .tf-at-x:hover { color: var(--bad); }
 .tf-composer-off { width: 100%; font-size: 11.5px; color: var(--fg-dim); padding: 5px 0; }
 .tf-composer-off a { color: var(--accent); }
+
+/* P1-D: Git Worktree 隔离改动审阅卡片 */
+.tf-wt {
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: 10px; padding: 8px 11px; background: var(--bg-elev);
+  font-size: 11.5px; color: var(--fg-dim);
+}
+.tf-wt-sum {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  cursor: pointer; color: var(--fg); font-weight: 600;
+}
+.tf-wt-tag {
+  font-size: 10.5px; font-family: var(--mono); padding: 1px 7px;
+  border-radius: 999px; background: var(--accent-fill, rgb(var(--ink) / .06));
+  color: var(--accent);
+}
+.tf-wt-tag.clean { color: var(--fg-faint); }
+.tf-wt-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.tf-wt-files { display: flex; gap: 6px; flex-wrap: wrap; }
+.tf-wt-file {
+  font-family: var(--mono); font-size: 10.5px; padding: 2px 7px;
+  border-radius: 6px; border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--fg);
+}
+.tf-wt-file.untracked { color: var(--warn); }
+.tf-wt-diff {
+  margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto;
+  font-family: var(--mono); font-size: 11px; line-height: 1.5;
+  background: var(--bg-card); border: 1px solid var(--border-faint);
+  border-radius: 8px; color: var(--fg-muted); white-space: pre-wrap;
+}
+.tf-wt-ops { display: flex; gap: 7px; flex-wrap: wrap; }
+.tf-wt-muted { color: var(--fg-faint); }
+.tf-wt-err { color: var(--warn); }
 
 @media (max-width: 900px) {
   .tf-page { height: auto; min-height: 0; display: block; }

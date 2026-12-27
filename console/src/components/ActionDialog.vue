@@ -195,7 +195,7 @@ onUnmounted(() => {
   border-radius: 10px;
   color: var(--bad);
   background: var(--bad-soft);
-  border: 1px solid oklch(63% 0.2 25 / 0.2);
+  border: 1px solid var(--bad-line);
 }
 
 .fb-title-wrap { min-width: 0; flex: 1; }
@@ -305,16 +305,16 @@ onUnmounted(() => {
   color: var(--fg);
 }
 .fb-btn.danger {
-  border-color: oklch(63% 0.19 25 / 0.5);
+  border-color: var(--bad-line);
   background: var(--bad-soft);
   color: var(--bad);
 }
-.fb-btn.danger:hover { background: oklch(63% 0.19 25 / 0.2); }
+.fb-btn.danger:hover { background: var(--bad-soft); border-color: var(--bad); }
 
 .fb-badge.warn {
   color: var(--warn);
-  background: oklch(76% 0.15 75 / 0.14);
-  border-color: oklch(76% 0.15 75 / 0.3);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
 }
 
 @media (max-width: 560px) {

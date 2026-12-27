@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "updated_at": "2026-12-18",
+  "version": 6,
+  "updated_at": "2026-12-27",
   "items": [
     {
       "id": "workbuddy",
@@ -17,10 +17,32 @@
         "WorkBuddy.exe"
       ],
       "install_dirs": [
-        "WorkBuddy",
+        "WorkBuddy"
+      ],
+      "notes": "WorkBuddy 国内版：日常办公与写作桌面 AI 助手。"
+    },
+    {
+      "id": "workbuddy-ai",
+      "name": "WorkBuddy AI",
+      "kind": "gui",
+      "status": "supported",
+      "mode": "builtin",
+      "driver": "cdp",
+      "aliases": [
+        "workbuddy-ai",
+        "workbuddy ai",
+        "workbuddyai"
+      ],
+      "process_names": [
+        "WorkBuddyAI-app.exe",
+        "WorkBuddyAI.exe",
+        "WorkBuddy AI.exe"
+      ],
+      "install_dirs": [
+        "WorkBuddyAI",
         "WorkBuddy AI"
       ],
-      "notes": "日常办公与写作桌面 AI 助手。"
+      "notes": "WorkBuddy 国际版：独立客户端/账号，CDP 9224。"
     },
     {
       "id": "codebuddy",
@@ -239,20 +261,6 @@
       ],
       "npm_packages": [
         "@google/gemini-cli"
-      ],
-      "notes": "已列入支持表，暂未适配；可被发现。"
-    },
-    {
-      "id": "cursor-agent",
-      "name": "Cursor Agent",
-      "kind": "cli",
-      "status": "watchlist",
-      "commands": [
-        "cursor-agent",
-        "cursor"
-      ],
-      "dirs_home": [
-        ".cursor"
       ],
       "notes": "已列入支持表，暂未适配；可被发现。"
     },

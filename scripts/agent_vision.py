@@ -34,10 +34,13 @@ except Exception:  # pragma: no cover - 取决于运行环境
 
 import win_ocr
 
-AGENTS = ("workbuddy", "codebuddy", "trae", "doubao", "doubaowork", "qwenwork")
+AGENTS = ("workbuddy", "workbuddy-ai", "codebuddy", "trae", "doubao",
+          "doubaowork", "qwenwork")
 # 纯 GUI 客户端：没有 CDP，只有窗口截图后端
 _GUI_ONLY = ("qwenwork",)
-_IMAGES = {"workbuddy": "workbuddy-app.exe", "codebuddy": "codebuddy cn.exe",
+_IMAGES = {"workbuddy": "workbuddy-app.exe",
+           "workbuddy-ai": "workbuddyai-app.exe",
+           "codebuddy": "codebuddy cn.exe",
            "trae": "trae cn.exe", "doubao": "doubao.exe",
            "doubaowork": "doubaowork.exe",
            "qwenwork": "qwenworkcn.exe"}
@@ -159,6 +162,9 @@ async def _cdp_url(agent: str):
         if agent == "workbuddy":
             import cdp_driver
             return await cdp_driver._page()
+        if agent == "workbuddy-ai":
+            import workbuddy_ai_driver
+            return await workbuddy_ai_driver._page()
         if agent == "trae":
             import trae_driver
             return await trae_driver._page_url()

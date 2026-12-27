@@ -1,6 +1,7 @@
 // Bundled 64x64 agent icons in console/public/agent-icons.
 const AGENT_ICONS = {
   workbuddy: '/console/agent-icons/workbuddy.png',
+  'workbuddy-ai': '/console/agent-icons/workbuddy.png',
   codebuddy: '/console/agent-icons/codebuddy.png',
   trae: '/console/agent-icons/trae.png',
   qwenwork: '/console/agent-icons/qwenwork.png',

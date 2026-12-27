@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -427,7 +428,8 @@ def clean_reply(reply: str, task_text: str = "") -> str:
         return s
     # 尾部噪声：消耗/免责声明/首页提示
     for marker in ("\n共消耗", "\n已消耗", "\n内容由 AI 生成",
-                   "\n今天帮你做些什么", "\n默认权限", "\n@ 添加上下文"):
+                   "\n今天帮你做些什么", "\n默认权限", "\n@ 添加上下文",
+                   "\nAI can make mistakes", "\nGive feedback"):
         idx = s.rfind(marker)
         if idx > 0:
             s = s[:idx]
@@ -457,10 +459,12 @@ def clean_reply(reply: str, task_text: str = "") -> str:
     while lines:
         x = lines[0].strip()
         if (not x
-                or x in ("WorkBuddy", "CodeBuddy", "TRAE", "豆包",
-                         "思考过程")
+                or x in ("WorkBuddy", "WorkBuddy AI", "CodeBuddy", "TRAE",
+                         "豆包", "思考过程", "Task interrupted")
                 or re.match(r"^\d{1,2}:\d{2}$", x)
                 or re.match(r"^(已完成|任务耗时|已读取|共消耗|已消耗|Tokens?:)", x)
+                or re.match(r"^(?:Processed|Completed)\s+\d+(?:\.\d+)?\s*(?:s|sec)?$",
+                            x, re.I)
                 or x.startswith("\ufeff")
                 or _is_prompt_line(x)):
             lines.pop(0)
@@ -483,10 +487,12 @@ def clean_reply(reply: str, task_text: str = "") -> str:
     while lines:
         x = lines[0].strip()
         if (not x
-                or x in ("WorkBuddy", "CodeBuddy", "TRAE", "豆包",
-                         "思考过程")
+                or x in ("WorkBuddy", "WorkBuddy AI", "CodeBuddy", "TRAE",
+                         "豆包", "思考过程", "Task interrupted")
                 or re.match(r"^\d{1,2}:\d{2}$", x)
                 or re.match(r"^(已完成|任务耗时|已读取|共消耗|Tokens?:)", x)
+                or re.match(r"^(?:Processed|Completed)\s+\d+(?:\.\d+)?\s*(?:s|sec)?$",
+                            x, re.I)
                 or x.startswith("\ufeff")):
             lines.pop(0)
             continue
@@ -496,7 +502,10 @@ def clean_reply(reply: str, task_text: str = "") -> str:
         x = lines[-1].strip()
         if (not x or re.match(r"^\d{1,2}:\d{2}$", x)
                 or re.match(r"^\d+(\.\d+)?%$", x)
-                or re.match(r"^(已完成|任务耗时|共消耗|已消耗)", x)):
+                or re.match(r"^(已完成|任务耗时|共消耗|已消耗)", x)
+                or re.match(r"^(?:Processed|Completed)\s+\d+(?:\.\d+)?\s*(?:s|sec)?$",
+                            x, re.I)
+                or x == "Task interrupted"):
             lines.pop()
             continue
         break
@@ -517,7 +526,18 @@ def clean_reply(reply: str, task_text: str = "") -> str:
     return "\n".join(lines).strip()
 
 
+_REGISTRY_FILE = Path(__file__).resolve().parent / "agent_registry.json"
 _REGISTRY_CACHE: dict | None = None
+_REGISTRY_CACHE_KEY: tuple | None = None
+_REGISTRY_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_registry_cache() -> None:
+    """清空注册表默认模型缓存（供配置写入/agent_router 联动调用）。"""
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_KEY
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE = None
+        _REGISTRY_CACHE_KEY = None
 
 
 def registry_default_model(agent: str) -> str | None:
@@ -527,17 +547,25 @@ def registry_default_model(agent: str) -> str | None:
     2026-12-12 实测, Trae 的芯片停在 MiniMax-M4 Max(最贵档), 回归/日常任务
     默认全用它, 当天就把账号积分跑光了。适配器在 model=None 时用它兜底;
     显式指定模型仍然优先。
+    E7/A3: 缓存按 (path, mtime_ns, size) 自动失效；设 _REGISTRY_CACHE=None 仍强制重读。
     """
-    global _REGISTRY_CACHE
+    global _REGISTRY_CACHE, _REGISTRY_CACHE_KEY
     if not agent:
         return None
-    if _REGISTRY_CACHE is None:
-        try:
-            p = Path(__file__).resolve().parent / "agent_registry.json"
-            _REGISTRY_CACHE = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            _REGISTRY_CACHE = {}
-    reg = _REGISTRY_CACHE.get(agent) or {}
+    p = Path(_REGISTRY_FILE)
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(p), 0, 0)
+    with _REGISTRY_CACHE_LOCK:
+        if _REGISTRY_CACHE is None or _REGISTRY_CACHE_KEY != key:
+            try:
+                _REGISTRY_CACHE = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                _REGISTRY_CACHE = {}
+            _REGISTRY_CACHE_KEY = key
+    reg = (_REGISTRY_CACHE or {}).get(agent) or {}
     tiers = (reg.get("models") or {}).get("tiers") or {}
     chain = tiers.get("simple") or []
     return chain[0] if chain else None
@@ -580,6 +608,11 @@ class AgentAdapter:
 
     def capabilities(self) -> dict:
         models = [m["id"] for m in model_catalog.catalog_for(self.name)]
+        details = self._model_details()
+        meta = model_catalog.catalog_meta(self.name)
+        # beta.4 M6: 执行体级来源摘要（group/label 稳定，多源合并为 mixed）
+        src = model_catalog.source_for_catalog(
+            self.name, details, str(meta.get("source") or ""))
         return {
             "agent": self.name,
             "label": self.label,
@@ -587,7 +620,7 @@ class AgentAdapter:
             "follow_up": True,
             "stop": True,
             "models": models,
-            "models_detail": self._model_details(),
+            "models_detail": details,
             "model_selection": bool(models),
             "reasoning": self._reasoning(),
             "attachments": self._attachments(),
@@ -606,7 +639,8 @@ class AgentAdapter:
                 "switch": dict(self.TIER_CONTROLS),
                 "note": self._tier_note(),
             },
-            "catalog_meta": model_catalog.catalog_meta(self.name),
+            "catalog_meta": meta,
+            **src,
         }
 
     def _tier_note(self) -> str:
@@ -642,9 +676,13 @@ class AgentAdapter:
                 mode = "none"
             blocked = model_catalog.model_blocked(self.name, m)
             p = model_catalog.model_params(m)
+            src_group, src_label = model_catalog.source_group_for(self.name, m)
             out.append({
                 "id": m["id"],
                 "display": m["display"],
+                # beta.4 M6: 每条模型带来源分组，控制台按来源分组展示
+                "source_group": src_group,
+                "source_label": src_label,
                 # 主数据是产品内实际提供的(上下文档位/默认档/Max/思考强度档, 在
                 # 客户端界面里读出); 厂商 API 文档的数字只是旁证。界面实际能发多长
                 # 还受 agent 级 limits.input_chars 约束。
@@ -1226,6 +1264,28 @@ class WorkBuddyAdapter(AgentAdapter):
 
     def stop(self):
         return bool(self.driver.stop_wb())
+
+
+class WorkBuddyAIAdapter(WorkBuddyAdapter):
+    """WorkBuddy AI 国际版：独立客户端/独立 profile/独立端口(9224)。
+
+    共用 UI 驱动代码但通过 workbuddy_ai_driver 加载隔离模块实例；
+    国际版账号/签到体系独立且未确认每日签到，不继承国内 billing 签到。
+    """
+    name = "workbuddy-ai"
+    label = "WorkBuddy AI"
+    image = "WorkBuddyAI-app.exe"
+
+    def __init__(self):
+        import workbuddy_ai_driver
+        self.driver = workbuddy_ai_driver
+
+    def _checkin_supported(self):
+        return False
+
+    def checkin(self):
+        raise CapabilityUnsupported(self.name, "checkin",
+                                    "国际版签到入口未确认，不自动执行")
 
 
 # ---------------------------------------------------------------- CodeBuddy
@@ -2402,7 +2462,7 @@ class DeepSeekHarnessAdapter(AgentAdapter):
              effort: str | None = None, attachments: list[str] | None = None,
              skill: str | None = None, mode: str | None = None,
              timeout: float = 180.0, follow_up: bool = False,
-             tiers: dict | None = None) -> str:
+             tiers: dict | None = None, cwd: str | Path | None = None) -> str:
         if attachments:
             raise CapabilityUnsupported(self.name, "attachments",
                                         "DSH headless CLI 无附件参数")
@@ -2421,9 +2481,9 @@ class DeepSeekHarnessAdapter(AgentAdapter):
         self.ensure()
         if follow_up:
             return clean_reply(self.driver.send_and_collect_follow_up(
-                text, timeout=timeout, model=model, effort=effort), text)
+                text, timeout=timeout, model=model, effort=effort, cwd=cwd), text)
         return clean_reply(self.driver.send_and_collect(
-            text, timeout=timeout, model=model, effort=effort), text)
+            text, timeout=timeout, model=model, effort=effort, cwd=cwd), text)
 
 
 # ---------------------------------------------------------------- OpenCode
@@ -2462,13 +2522,24 @@ class OpenCodeAdapter(AgentAdapter):
                 "note": "当前适配层尚未转发 --file 附件"}
 
     def _skills(self):
-        return {"supported": False, "count": 0, "method": "",
-                "examples": [], "invoke": False,
-                "note": "OpenCode CLI 无技能菜单"}
+        # OpenCode 原生技能（SKILL.md / skills 配置）；只读发现，执行由 OpenCode 宿主完成
+        try:
+            import opencode_compat
+            return opencode_compat.skills_for_capability()
+        except Exception:
+            return {"supported": True, "count": 0, "method": "prompt_mention",
+                    "examples": [], "invoke": True, "items": [],
+                    "note": "OpenCode 技能发现暂不可用；在提示词中使用 @skill-id 仍由 OpenCode 解析"}
 
     def _mcp(self):
-        return {"supported": False, "method": "", "servers": [],
-                "note": "OpenCode MCP 由自身配置管理，未接通自动调用"}
+        # MCP 由 OpenCode 原生配置加载（v1 mcp / v2 mcp.servers）；BotCabin 只读展示
+        try:
+            import opencode_compat
+            return opencode_compat.mcp_for_capability()
+        except Exception:
+            return {"supported": True, "method": "opencode_config", "servers": [],
+                    "invoke": True,
+                    "note": "MCP 服务器由 OpenCode 自身配置加载；BotCabin 只读展示名称与状态"}
 
     def _modes(self):
         return []
@@ -2488,16 +2559,19 @@ class OpenCodeAdapter(AgentAdapter):
              effort: str | None = None, attachments: list[str] | None = None,
              skill: str | None = None, mode: str | None = None,
              timeout: float = 180.0, follow_up: bool = False,
-             tiers: dict | None = None) -> str:
+             tiers: dict | None = None, cwd: str | Path | None = None) -> str:
         if attachments:
             raise CapabilityUnsupported(self.name, "attachments",
                                         "当前适配层尚未转发 --file 附件")
-        if skill:
-            raise CapabilityUnsupported(self.name, "skills",
-                                        "OpenCode CLI 无技能菜单")
         if mode:
             raise CapabilityUnsupported(self.name, "mode",
                                         "OpenCode CLI 无模式切换")
+        if skill:
+            # OpenCode 原生技能通过提示词 @skill-id 显式加载（模型也会按描述自动调用）
+            sk = str(skill).strip().lstrip("@")
+            if sk:
+                text = "@%s %s" % (sk, text or "")
+                text = text.strip()
         if tiers:
             try:
                 self.apply_task_tiers(model, tiers)
@@ -2553,9 +2627,9 @@ class OpenCodeAdapter(AgentAdapter):
                 pass
         if follow_up:
             return clean_reply(self.driver.send_and_collect_follow_up(
-                text, timeout=timeout, model=send_model), text)
+                text, timeout=timeout, model=send_model, cwd=cwd), text)
         return clean_reply(self.driver.send_and_collect(
-            text, timeout=timeout, model=send_model), text)
+            text, timeout=timeout, model=send_model, cwd=cwd), text)
 
 
 # ---------------------------------------------------------------- QwenWork
@@ -2632,6 +2706,9 @@ class QwenWorkAdapter(AgentAdapter):
         c["models_detail"] = []
         for mid, disp, credits in self._GUI_MODELS:
             d = dict(by_id.get(mid) or {"id": mid})
+            if not d.get("source_group"):
+                d["source_group"], d["source_label"] = \
+                    model_catalog.source_group_for(self.name, {"id": mid})
             levels = list(d.get("thinking_levels") or [])
             rmode = "independent" if levels else "none"
             d.update({
@@ -2787,6 +2864,8 @@ class QwenWorkCliAdapter(AgentAdapter):
                     # 上下文/模态: 目录里有同名模型就取厂商口径, 没有就保持未知
                     dict({"id": m["id"], "display": m["id"], "credits": "",
                           "free": False, "note": m.get("note", ""),
+                          "source_group": "product_catalog",
+                          "source_label": model_catalog.SOURCE_GROUPS["product_catalog"],
                           "reasoning": {"mode": "unknown", "levels": [],
                                         "labels": [], "tiers": [],
                                         "source": "cli --list-models (档位待枚举)"},
@@ -2798,6 +2877,8 @@ class QwenWorkCliAdapter(AgentAdapter):
                              "qwenwork", m["id"])))
                     for m in ms
                 ]
+                c.update(model_catalog.source_for_catalog(
+                    self.name, c["models_detail"], "product_catalog"))
             except Exception as e:
                 c["models"] = []
                 c["models_detail"] = []
@@ -2857,6 +2938,7 @@ class QwenWorkCliAdapter(AgentAdapter):
 # ---------------------------------------------------------------- registry
 _ADAPTERS = {
     "workbuddy": WorkBuddyAdapter,
+    "workbuddy-ai": WorkBuddyAIAdapter,
     "codebuddy": CodeBuddyAdapter,
     "trae": TraeAdapter,
     "doubao": DoubaoAdapter,
@@ -2881,8 +2963,8 @@ def get_adapter(agent: str) -> AgentAdapter:
 
 def all_capabilities() -> dict:
     out = {}
-    for name in ("workbuddy", "codebuddy", "trae", "doubao", "doubaowork",
-                 "qwenwork", "deepseek-harness", "opencode"):
+    for name in ("workbuddy", "workbuddy-ai", "codebuddy", "trae", "doubao",
+                 "doubaowork", "qwenwork", "deepseek-harness", "opencode"):
         try:
             out[name] = get_adapter(name).capabilities()
         except Exception as e:

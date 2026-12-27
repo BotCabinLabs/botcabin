@@ -19,39 +19,64 @@
         </button>
       </div>
 
-      <!-- 状态收成一行, 不抢主操作 -->
+      <!-- 状态收成一行, 不抢主操作; 就绪执行体做成可点选胶囊，点一下直接指定它干活 -->
       <div class="statusline">
         <span class="dot" :class="online ? 'g' : 'r'"></span>
-        <span>{{ agents.length || '—' }} 个执行体 · {{ usableCount }} 可用</span>
+        <template v-if="readyAgents.length">
+          <span class="st-nowrap">待命</span>
+          <button v-for="a in readyAgents.slice(0, 4)" :key="a.name" type="button"
+                  class="fleet-chip"
+                  :title="'点一下直接指定由 ' + agentLabel(a.name) + ' 执行本单'"
+                  @click="pickReadyAgent(a.name)">
+            <i class="fc-dot" aria-hidden="true"></i>{{ agentLabel(a.name) }}
+          </button>
+          <span v-if="readyAgents.length > 4" class="st-nowrap">+{{ readyAgents.length - 4 }}</span>
+        </template>
+        <span v-else class="st-nowrap">{{ agents.length || '—' }} 个执行体 · {{ usableCount }} 可用</span>
+        <span v-if="agents.length && dispatchableCount === 0" class="warn st-nowrap">还没有可用执行体</span>
         <span class="sep">·</span>
-        <span>今日签到 {{ checkinOk }}/{{ checkinTotal }}</span>
+        <span class="st-nowrap">今日签到 {{ checkinOk }}/{{ checkinTotal }}</span>
         <template v-if="attention.length">
           <span class="sep">·</span>
-          <span class="warn">{{ attention.length }} 项需处理</span>
+          <span class="warn st-nowrap">{{ attention.length }} 项需留意</span>
         </template>
-        <router-link to="/agents" class="status-link">查看 →</router-link>
+        <router-link to="/usage" class="status-link st-nowrap">统计与导出 →</router-link>
       </div>
 
-      <!-- 需处理(2026-12-14): 自动决策不了/客户端权限拦截时, 首页第一屏就提醒 -->
-      <section v-if="needs.length" class="need-home" role="button" tabindex="0"
-               @click="goNeeds" @keydown.enter="goNeeds">
+      <!-- beta.4 M7: 三数字最小统计（成功率 / 平均耗时 / 失败 Top1）；异常才带动作 -->
+      <div v-if="stats && (stats.finished || stats.total)" class="statsline" aria-live="polite">
+        <template v-if="stats.finished">
+          <span>近 24 小时成功率 <b>{{ stats.success_rate }}%</b></span>
+          <span class="sep">·</span>
+          <span>平均耗时 <b>{{ stats.avg_wait_s }}s</b></span>
+          <template v-if="stats.failure_top">
+            <span class="sep">·</span>
+            <button type="button" class="stats-fail" @click="goFailures">
+              主要失败：{{ stats.failure_top.label }} ×{{ stats.failure_top.count }}
+            </button>
+          </template>
+        </template>
+        <span v-else class="stats-muted">近 24 小时暂无已完成任务</span>
+      </div>
+
+      <!-- 需处理/离开异常合并为唯一提醒卡；详情与导出统一在「会话与用量」页 -->
+      <section v-if="needs.length || away" class="need-home" role="button" tabindex="0"
+               @click="needs.length ? goNeeds() : openAway()"
+               @keydown.enter="needs.length ? goNeeds() : openAway()">
         <span class="nh-icon" aria-hidden="true">!</span>
         <span class="nh-main">
-          <b>{{ needs.length }} 个任务需要你处理</b>
-          <small>{{ needSummary }}</small>
+          <template v-if="needs.length">
+            <b>{{ needs.length }} 个任务需要你处理</b>
+            <small>{{ needSummary }}
+              <template v-if="away && away.other"> · 另有 {{ away.other }} 个离开期间异常</template>
+            </small>
+          </template>
+          <template v-else>
+            <b>离开期间有 {{ away.other }} 个任务需要查看</b>
+            <small>正常完成的任务不再打扰；点击查看异常/待处理</small>
+          </template>
         </span>
-        <span class="nh-go">去处理 →</span>
-      </section>
-
-      <!-- 离开期间摘要(2026-12-15): 重新打开控制台时告诉你完成了多少任务 -->
-      <section v-if="away" class="need-home away-home" role="button" tabindex="0"
-               @click="openAway" @keydown.enter="openAway">
-        <span class="nh-icon" aria-hidden="true">✓</span>
-        <span class="nh-main">
-          <b>你不在时完成了 {{ away.done }} 个任务<span v-if="away.other">，另有 {{ away.other }} 个需查看</span></b>
-          <small>点击查看最近结果</small>
-        </span>
-        <span class="nh-go">查看 →</span>
+        <span class="nh-go">{{ needs.length ? '去处理 →' : '查看 →' }}</span>
       </section>
 
       <!-- 首次准备清单(beta.2): 不打扰的轻提示, 完成后/忽略后消失 -->
@@ -73,64 +98,48 @@
           <button type="button" class="sh-btn" @click="dismissChecklist">不再提示</button>
         </span>
       </section>
-
-      <!-- 运行态(2026-12-14): 派发后不只给一个 toast, 直接看到走到哪一步 -->
-      <section v-if="active.length" class="runtime" aria-label="运行中的任务">
-        <div class="runtime-head">
-          <span>运行中 <b>{{ active.length }}</b></span>
-          <router-link :to="{ path: '/tasks', query: { tab: 'running' } }">全部 →</router-link>
-        </div>
-        <button v-for="t in active" :key="t.task_id" type="button"
-                class="runtime-row" @click="openRuntime(t)">
-          <span class="rt-dot" :class="dotCls(t.status)"></span>
-          <span class="rt-main">
-            <span class="rt-title">{{ shortTitle(t) }}</span>
-            <span class="rt-sub">
-              <b>{{ phaseLabel(t) }}</b>
-              <template v-if="lastEvent(t) && lastEvent(t) !== phaseLabel(t)">
-                <span class="sep">·</span>{{ lastEvent(t) }}
-              </template>
-            </span>
-          </span>
-          <span class="rt-agent">{{ agentLabel(t.agent) }}</span>
-          <span class="rt-time" :title="'开始于 ' + fmtClock(t.created_ts || t.ts)">
-            {{ elapsed(t) }}
-          </span>
-        </button>
-      </section>
     </div>
 
-    <section v-if="recentTasks.length" class="recent">
-      <div class="recent-head">
-        <span>最近任务</span>
-        <router-link to="/tasks">全部 →</router-link>
-      </div>
-      <button v-for="t in recentTasks" :key="t.task_id" type="button"
-              class="recent-row" @click="openTask(t)">
-        <span class="r-dot" :class="dotCls(t.status)"></span>
-        <span class="r-title">{{ shortTitle(t) }}</span>
-        <span class="r-agent">{{ agentLabel(t.active_agent || t.agent) }}</span>
-        <span class="r-time">{{ relTime(t.ts || t.updated_ts) }}</span>
-      </button>
-    </section>
-
-    <!-- 最近结果(2026-12-14): 完成/失败/停止都在这里, 点击直达任务详情 -->
-    <section v-if="recentDone.length" class="recent done-list">
-      <div class="recent-head">
-        <span>最近结果</span>
-        <router-link :to="{ path: '/tasks', query: { tab: 'done' } }">全部 →</router-link>
-      </div>
-      <button v-for="t in recentDone" :key="t.task_id" type="button"
-              class="recent-row done-row" @click="openTask(t)">
-        <span class="r-dot" :class="dotCls(t.status)"></span>
-        <span class="r-main">
-          <span class="r-title">{{ shortTitle(t) }}</span>
-          <span v-if="t.reply" class="r-reply">{{ shortReply(t) }}</span>
-        </span>
-        <span class="r-agent">{{ agentLabel(t.active_agent || t.agent) }}</span>
-        <span class="r-time">{{ relTime(t.ts || t.updated_ts) }}</span>
-      </button>
-    </section>
+      <!-- 单一任务流：进行中置顶 + 最近任务合并 -->
+      <section v-if="recentAll.length" class="recent" aria-label="最近任务">
+        <div class="recent-head">
+          <span>最近任务</span>
+          <router-link to="/tasks">全部 →</router-link>
+        </div>
+        <template v-if="active.length">
+          <div class="recent-subhead" aria-label="运行中的任务">进行中</div>
+          <button v-for="t in active" :key="'a-' + t.task_id" type="button"
+                  class="recent-row runtime-row" @click="openTask(t)">
+            <span class="rt-dot" :class="dotCls(t.status)"></span>
+            <span class="rt-main">
+              <span class="rt-title">{{ shortTitle(t) }}</span>
+              <span class="rt-sub">
+                <b>{{ phaseLabel(t) }}</b>
+                <template v-if="lastEvent(t) && lastEvent(t) !== phaseLabel(t)">
+                  <span class="sep">·</span>{{ lastEvent(t) }}
+                </template>
+              </span>
+            </span>
+            <span class="r-agent">{{ agentLabel(t.active_agent || t.agent) }}</span>
+            <span class="r-time" :title="'开始于 ' + fmtClock(t.created_ts || t.ts)">
+              {{ elapsed(t) }}
+            </span>
+          </button>
+        </template>
+        <button v-for="t in recentRest" :key="t.task_id" type="button"
+                class="recent-row done-row" @click="openTask(t)">
+          <span class="r-dot" :class="dotCls(t.status)"></span>
+          <span class="r-main">
+            <span class="r-title">{{ shortTitle(t) }}</span>
+            <span v-if="t.reply" class="r-reply">{{ shortReply(t) }}</span>
+            <span v-else-if="t.error_hint" class="r-reply is-err">{{ cleanErrHint(t.error_hint) }}</span>
+          </span>
+          <span class="r-st" :class="'st-' + dotCls(t.status)">{{ statusText(t.status) }}</span>
+          <span class="r-agent">{{ agentLabel(t.active_agent || t.agent) }}</span>
+          <span class="r-time">{{ relTime(t.ts || t.updated_ts) }}</span>
+          <span class="r-go" aria-hidden="true">→</span>
+        </button>
+      </section>
 
     <WidgetDock :agents="agents" :attention="attention" :usage="usage"
                 :decisions="decisions" />
@@ -138,7 +147,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import DispatchComposer from '../components/DispatchComposer.vue'
@@ -146,31 +155,38 @@ import WidgetDock from '../components/WidgetDock.vue'
 import { agentLabel } from '../utils/agents.js'
 import { agentPhase } from '../utils/agentStatus.js'
 import { relTime, dur, fmtClock } from '../utils/fmt.js'
-import { phaseLabel as taskPhaseLabel } from '../utils/taskStatus.js'
+import { phaseLabel as taskPhaseLabel, statusLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
+import { overview, requestOverviewRefresh } from '../utils/overviewStore.js'
+import { track, errorCode } from '../analytics.js'
 
 const route = useRoute()
 const router = useRouter()
 const markSrc = '/console/mark-128.png'
 const composer = ref(null)
-const agents = ref([])
-const tasks = ref([])
-const needs = ref([])
-const attention = ref([])
-const usage = ref({})
-const decisions = ref({})
-const online = ref(false)
+// beta.4 M5: 首页不再自己轮询，全部读取 App 的唯一 overview 数据源（去重）。
+const agents = computed(() => overview.agents)
+const tasks = computed(() => overview.tasks)
+const needs = computed(() => overview.needs)
+const attention = computed(() => overview.attention)
+const usage = computed(() => overview.usage)
+const stats = computed(() => overview.stats || {})
+const decisions = computed(() => overview.decisions)
+const online = computed(() => overview.online)
+const onboarding = computed(() => overview.onboarding)
 const nowTs = ref(Date.now() / 1000)
 const away = ref(null)
-const onboarding = ref(null)
 const showChecklist = computed(() =>
-  !!(onboarding.value && onboarding.value.show_checklist))
+  !!(onboarding.value && onboarding.value.show_checklist
+     && !['done', 'skipped'].includes(onboarding.value.state?.status)))
 async function goWelcome() { router.push('/welcome') }
 async function dismissChecklist() {
   try {
     await api.onboardingUpdate({ action: 'dismiss_checklist' })
   } catch { /* 本地先隐藏, 失败下次再提示 */ }
-  if (onboarding.value) onboarding.value = { ...onboarding.value, show_checklist: false }
+  if (overview.onboarding) {
+    overview.onboarding = { ...overview.onboarding, show_checklist: false }
+  }
 }
 let awayChecked = false
 const AWAY_KEY = 'bc.lastSeenTs'
@@ -184,14 +200,15 @@ function checkAway(list) {
   try { last = Number(localStorage.getItem(AWAY_KEY) || 0) } catch (e) {}
   if (!last) { markSeen(); return }
   const visible = list.filter(t => (t.lifecycle || 'open') !== 'closed')
-  const done = visible.filter(t => t.status === 'done' && Number(t.ts || 0) > last)
-  const other = visible.filter(t => ['failed', 'cancelled'].includes(t.status)
+  // beta.4 M5: 正常完成不通知；只提示失败/取消/待处理
+  const other = visible.filter(t =>
+    (['failed', 'cancelled'].includes(t.status) || t.needs_action)
     && Number(t.ts || 0) > last)
-  if (done.length || other.length) {
+  if (other.length) {
     away.value = {
-      done: done.length,
+      done: 0,
       other: other.length,
-      ids: done.concat(other).map(t => t.task_id),
+      ids: other.map(t => t.task_id),
     }
   }
   markSeen()
@@ -216,46 +233,77 @@ const examples = [
 
 const usableCount = computed(() =>
   agents.value.filter(a => agentPhase(a) === 'ready').length)
+const readyAgents = computed(() =>
+  agents.value.filter(a => a && agentPhase(a) === 'ready'))
+const dispatchableCount = computed(() => agents.value.filter(
+  a => a && a.enabled !== false
+    && !['missing', 'disabled'].includes(agentPhase(a))).length)
 const checkinTotal = computed(() =>
   agents.value.filter(a => a.checkin).length || 4)
 const checkinOk = computed(() =>
   agents.value.filter(a => a.checkin && a.checkin.ok).length)
-// 首页列表改成真实任务(2026-12-14): 原先「最近任务」取的是执行体会话, 完成
-// 的任务不保证出现, 点击也不带任务 id。现在按 updated_ts 取最近任务,
-// done/failed 单独一块「最近完成」, 两处都能点进对应任务。
-const recentTasks = computed(() =>
-  tasks.value
-    .filter(t => (t.lifecycle || 'open') !== 'closed')
-    .sort((a, b) => (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
-    .slice(0, 6))
-const recentDone = computed(() =>
-  tasks.value
-    .filter(t => (t.lifecycle || 'open') !== 'closed'
-      && ['done', 'failed', 'cancelled'].includes(t.status))
-    .sort((a, b) => (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
-    .slice(0, 5))
-const needSummary = computed(() => {
-  const first = needs.value[0]
-  if (!first) return ''
-  return (first.title || first.task_id || '') + ' — '
-    + (first.reason || '需要你确认或补充信息')
-})
-function goNeeds() {
-  const first = needs.value[0]
-  if (first && first.task_id) router.push(`/tasks/${first.task_id}`)
-  else router.push({ path: '/tasks', query: { tab: 'action' } })
-}
+// 首页只保留一条任务流：进行中置顶 + 最近任务（含完成/失败/停止），不再拆成三块重复展示。
 const active = computed(() =>
   tasks.value
     .filter(t => ['queued', 'dispatching', 'running'].includes(t.status))
     .sort((a, b) => (b.created_ts || b.ts || 0) - (a.created_ts || a.ts || 0))
     .slice(0, 3))
+const recentRest = computed(() => {
+  const activeIds = new Set(active.value.map(t => t.task_id))
+  return tasks.value
+    .filter(t => !activeIds.has(t.task_id) && (t.lifecycle || 'open') !== 'closed')
+    .sort((a, b) => (b.ts || b.updated_ts || 0) - (a.ts || a.updated_ts || 0))
+    .slice(0, 5)
+})
+const recentAll = computed(() => [...active.value, ...recentRest.value])
+const needSummary = computed(() => {
+  const first = needs.value[0]
+  if (!first) return ''
+  const title = first.title && first.title !== first.task_id ? first.title + '：' : ''
+  return title + cleanErrHint(first.reason || '需要你确认或补充信息')
+})
+function pickReadyAgent(name) {
+  if (composer.value && composer.value.selectAgent) {
+    composer.value.selectAgent(name)
+  }
+}
+function statusText(s) {
+  return statusLabel(s)
+}
+function cleanErrHint(raw) {
+  let s = maskPaths(String(raw || '')).replace(/\s+/g, ' ').trim()
+  // 去掉底层 Python dict 片段（如 {'path': '...'}）让首页保持人话可读
+  s = s.replace(/\{['"][a-zA-Z0-9_]+['"]\s*:\s*[^}]{1,120}\}/g, '（本机路径）')
+  return s.slice(0, 80)
+}
+function goNeeds() {
+  const first = needs.value[0]
+  if (first && first.error_code) {
+    track('error_action_click', {
+      error_code: errorCode(first.error_code),
+      action: 'view_needs',
+      result: 'ok',
+    })
+  }
+  if (first && first.task_id) router.push(`/tasks/${first.task_id}`)
+  else router.push({ path: '/tasks', query: { tab: 'action' } })
+}
+function goFailures() {
+  const top = stats.value && stats.value.failure_top
+  track('error_action_click', {
+    error_code: errorCode(top && top.code),
+    action: 'view_failures',
+    result: 'ok',
+  })
+  router.push({ path: '/tasks', query: { tab: 'done' } })
+}
 
 function phaseLabel(t) {
   return taskPhaseLabel(t, '处理中')
 }
 function lastEvent(t) {
-  const ev = (t.events || []).slice(-1)[0]
+  // summary 列表清空 events，但保留轻量 last_event（beta.4 M4 review）
+  const ev = t.last_event || (t.events || []).slice(-1)[0]
   if (!ev) return ''
   const label = ev.label || ''
   return label.length > 38 ? label.slice(0, 38) + '…' : label
@@ -265,11 +313,8 @@ function elapsed(t) {
   if (!start) return '—'
   return dur(Math.max(0, nowTs.value - start))
 }
-function openRuntime(t) {
-  router.push(`/tasks/${t.task_id}`)
-}
-
 function fillExample(e) {
+  track('task_action', { action: 'example_fill', result: 'ok' })
   if (composer.value) composer.value.fill(e.text)
 }
 
@@ -284,9 +329,9 @@ function onDispatched(taskId) {
     router.push(`/tasks/${taskId}`)
     return
   }
-  loadTasks()
-  setTimeout(loadTasks, 1200)
-  setTimeout(loadRecent, 4000)
+  requestOverviewRefresh()
+  setTimeout(requestOverviewRefresh, 1200)
+  setTimeout(requestOverviewRefresh, 4000)
 }
 
 function openTask(t) {
@@ -308,46 +353,12 @@ function shortReply(s) {
   return maskPaths(String(s.reply || '')).replace(/\s+/g, ' ').trim().slice(0, 70)
 }
 
-async function loadTasks() {
-  const [tk, na] = await Promise.allSettled([api.tasks(), api.attention()])
-  if (tk.status === 'fulfilled') tasks.value = tk.value.tasks || []
-  if (na.status === 'fulfilled') needs.value = na.value.tasks || []
-}
-
-async function loadRecent() {
-  const [a, w, u, tk, na, dc, ob] = await Promise.allSettled([
-    api.agentsOverview(), api.watchdog(), api.usage(1), api.tasks(),
-    api.attention(), api.decisions(20, 7), api.onboardingSummary()
-  ])
-  if (a.status === 'fulfilled') {
-    agents.value = a.value.agents || []
-    online.value = true
-  }
-  if (w.status === 'fulfilled') {
-    attention.value = (w.value.attention || [])
-  }
-  if (u.status === 'fulfilled') usage.value = u.value || {}
-  if (tk.status === 'fulfilled') {
-    tasks.value = tk.value.tasks || []
-    checkAway(tasks.value)
-  }
-  if (na.status === 'fulfilled') needs.value = na.value.tasks || []
-  if (dc.status === 'fulfilled') {
-    const by = (dc.value.stats || {}).by_decision || {}
-    decisions.value = {
-      auto: by.auto || 0, learned: by.learned || 0,
-      user: by.user || 0, deferred: by.deferred || 0,
-      prefs: (dc.value.prefs || []).length
-    }
-  }
-  if (ob.status === 'fulfilled') onboarding.value = ob.value || null
-}
+watch([() => overview.tasksReady, () => overview.tasks], ([ready, list]) => {
+  if (ready && Array.isArray(list) && list.length) checkAway(list)
+}, { immediate: true })
 
 let tickTimer = null
-let taskTimer = null
-let slowTimer = null
 onMounted(() => {
-  loadRecent()
   const draft = typeof route.query.draft === 'string' ? route.query.draft : ''
   if (draft) {
     setTimeout(() => {
@@ -356,20 +367,12 @@ onMounted(() => {
     }, 160)
   }
   tickTimer = setInterval(() => { nowTs.value = Date.now() / 1000 }, 1000)
-  taskTimer = setInterval(() => {
-    if (!document.hidden) loadTasks()
-  }, 4000)
-  slowTimer = setInterval(() => {
-    if (!document.hidden) loadRecent()
-  }, 45000)
   window.addEventListener('bc-focus-composer', focusComposer)
   window.addEventListener('beforeunload', markSeen)
   setTimeout(focusComposer, 80)
 })
 onBeforeUnmount(() => {
   if (tickTimer) clearInterval(tickTimer)
-  if (taskTimer) clearInterval(taskTimer)
-  if (slowTimer) clearInterval(slowTimer)
   markSeen()
   window.removeEventListener('bc-focus-composer', focusComposer)
   window.removeEventListener('beforeunload', markSeen)
@@ -412,20 +415,21 @@ h1 {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 14px;
+  gap: 4px 6px;
+  margin-top: 12px;
   justify-content: center;
 }
-.suggest-label { font-size: 10.5px; letter-spacing: .08em; color: var(--fg-faint); }
+.suggest-label { font-size: 10.5px; letter-spacing: .06em; color: var(--fg-faint); margin-right: 2px; }
 .suggest button {
-  padding: 5px 11px;
-  border: 1px solid var(--border-faint);
+  padding: 4px 9px;
+  border: 1px solid transparent;
   border-radius: 99px;
   background: transparent;
   color: var(--fg-dim);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
+  transition: color var(--t), border-color var(--t), background var(--t);
 }
 .suggest button:hover {
   color: var(--accent);
@@ -434,20 +438,141 @@ h1 {
 }
 .statusline {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-items: center;
-  gap: 6px;
-  margin-top: 18px;
+  gap: 6px 8px;
+  margin-top: 14px;
   font-size: 11px;
   color: var(--fg-faint);
 }
-.statusline .dot { width: 6px; height: 6px; border-radius: 50%; }
+.st-nowrap { white-space: nowrap; }
+.fleet-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .16s ease, color .16s ease, background .16s ease, transform .12s ease;
+}
+.fleet-chip:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--fg);
+  transform: translateY(-1px);
+}
+.fleet-chip:active { transform: translateY(0); }
+.fc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+.statusline .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
 .statusline .dot.g { background: var(--ok); }
 .statusline .dot.r { background: var(--bad); }
 .statusline .sep { opacity: .5; }
 .statusline .warn { color: var(--warn); }
-.status-link { color: var(--fg-dim); text-decoration: none; margin-left: 4px; }
+.status-link { color: var(--fg-faint); text-decoration: none; margin-left: 6px; }
 .status-link:hover { color: var(--accent); }
+.statsline {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 10.5px;
+  color: var(--fg-faint);
+}
+.statsline b { color: var(--fg-dim); font-weight: 600; }
+.statsline .sep { opacity: .5; }
+.statsline .stats-muted { opacity: .75; }
+.stats-fail {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--warn);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.stats-fail:hover { color: var(--fg); }
+.insights {
+  max-width: 680px;
+  margin: 8px auto 0;
+  font-size: 11px;
+  color: var(--fg-faint);
+  text-align: left;
+}
+.insights summary {
+  cursor: pointer;
+  list-style: none;
+  text-align: center;
+  color: var(--fg-faint);
+  font-size: 10.5px;
+  user-select: none;
+}
+.insights summary::-webkit-details-marker { display: none; }
+.insights summary::before { content: '▸ '; }
+.insights[open] summary::before { content: '▾ '; }
+.insights summary:hover { color: var(--fg-dim); }
+.ins-body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ins-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.ins-grid > div { display: flex; flex-direction: column; gap: 1px; }
+.ins-grid span { font-size: 10px; color: var(--fg-faint); }
+.ins-grid b { font-size: 12.5px; color: var(--fg-dim); font-weight: 600; }
+.ins-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.ins-k { font-size: 10px; color: var(--fg-faint); margin-right: 2px; }
+.ins-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-card);
+  color: var(--fg-dim);
+}
+.ins-export {
+  align-self: flex-start;
+  margin-top: 2px;
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 10.5px;
+}
+.ins-export:hover { text-decoration: underline; }
+.ins-err { margin-top: 8px; color: var(--warn); text-align: center; }
+.ins-retry {
+  margin-left: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ins-muted { margin-top: 8px; text-align: center; color: var(--fg-faint); }
 /* 需处理: 首页第一屏的琥珀色提醒, 直接点进任务 */
 .need-home {
   display: flex;
@@ -456,15 +581,15 @@ h1 {
   width: 100%;
   margin-top: 16px;
   padding: 10px 12px;
-  border: 1px solid oklch(76% 0.15 75 / 0.45);
+  border: 1px solid var(--warn-line);
   border-left: 3px solid var(--warn);
   border-radius: 10px;
-  background: oklch(76% 0.15 75 / 0.10);
+  background: var(--warn-soft);
   cursor: pointer;
   transition: background var(--t), border-color var(--t);
 }
 .need-home:hover {
-  background: oklch(76% 0.15 75 / 0.16);
+  background: var(--warn-soft);
   border-color: var(--warn);
 }
 .nh-icon {
@@ -655,8 +780,33 @@ h1 {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.r-agent { font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint); }
-.r-time { font-size: 10.5px; color: var(--fg-faint); }
+.r-agent { font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint); flex: none; }
+.r-time { font-size: 10.5px; color: var(--fg-faint); flex: none; min-width: 44px; text-align: right; }
+.r-st {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  border: 1px solid var(--border-faint);
+  color: var(--fg-dim);
+  background: var(--bg-elev);
+}
+.r-st.st-g { color: var(--ok); border-color: var(--ok-line); background: var(--ok-soft); }
+.r-st.st-r { color: var(--bad); border-color: var(--bad-line); background: var(--bad-soft); }
+.r-st.st-y { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft); }
+.r-go {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-faint);
+  opacity: 0;
+  transform: translateX(-3px);
+  transition: opacity .15s ease, transform .15s ease, color .15s ease;
+}
+.recent-row:hover .r-go {
+  opacity: 1;
+  transform: translateX(0);
+  color: var(--accent);
+}
 .r-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .r-main .r-title { flex: none; }
 .done-list { margin-top: 20px; }
@@ -666,5 +816,10 @@ h1 {
   white-space: nowrap;
   font-size: 11px;
   color: var(--fg-faint);
+}
+.done-row .r-reply.is-err { color: var(--bad); opacity: .82; }
+@media (max-width: 640px) {
+  .r-st { display: none; }
+  .r-go { display: none; }
 }
 </style>

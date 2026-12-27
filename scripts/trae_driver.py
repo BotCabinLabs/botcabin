@@ -737,69 +737,76 @@ async def _trae_send_async(text: str, timeout: float,
         judge = result_judge.TurnJudge(waiting_threshold=2, stable_threshold=3,
                                        check_candidate_markers=False)
         finished_ok = False
-        while time.time() < deadline:
-            await asyncio.sleep(5)
-            try:
-                await call("Runtime.evaluate",
-                           {"expression": _CONFIRM_JS, "returnByValue": True})
-            except Exception:
-                pass
-            raw = str(await call("Runtime.evaluate", {
-                "expression": _TURN_STATE_JS, "returnByValue": True}) or "")
-            try:
-                sd = json.loads(raw) if raw else {}
-            except (ValueError, TypeError):
-                sd = {}
-            tail = str(sd.get("tail") or "")
-            streaming = bool(sd.get("streaming"))
-            # 锚定用本轮全文(长回复时 900 字尾部里已经没有任务回显)
-            turn = str(sd.get("turn") or "") or tail
-            final = str(sd.get("final") or "").strip()
-            if final:
-                # 完成卡正文: 已是最终答案, 不需要再按任务回显锚定/去噪
-                cand = final
-            else:
-                # 锚定本次任务的回显位置(见 _anchor_segment); 对该段正文判稳定。
-                seg = _anchor_segment(turn, marker)
-                # 候选必须是去噪后的**正文**(避免把回显/思考过程当结论)。
-                cand = _clean_segment(seg, marker)
-            # beta.3 B3-01: 统一经由 result_judge 判定(等待提问/错误/手动终止/
-            # 完成卡/稳定正文/超时) — 不再在驱动内散落多套字符串判断。
-            res = judge.observe(_trae_turn_snapshot(sd, cand))
-            status = res.get("status")
-            if status == "waiting_user":
-                err = RuntimeError(
-                    "Trae 正在等你回答它的提问(ask-user), 本轮无法自动完成; "
-                    "请到 Trae 面板回答或结束后重试")
-                err.waiting_user = True
-                err.error_code = "ASK_USER"
-                raise err
-            if status == "failed":
-                if sd.get("error") and not streaming:
-                    raise RuntimeError("Trae 本轮报错, 任务未执行: %s"
-                                       % str(sd.get("error"))[:140])
-                # 候选正文内的异常标记: 交由下方统一的异常标记检查抛错,
-                # 保持既有错误文案与错误码分类。
-                best = res.get("text") or cand
-                finished_ok = True
-                break
-            if status == "stopped":
-                if res.get("text"):
-                    best = res.get("text")
+        try:
+            import desk_lock as _dl_w
+            _wait_cm = _dl_w.wait_scope()
+        except Exception:
+            import contextlib as _cl_w
+            _wait_cm = _cl_w.nullcontext()
+        with _wait_cm:
+            while time.time() < deadline:
+                await asyncio.sleep(5)
+                try:
+                    await call("Runtime.evaluate",
+                               {"expression": _CONFIRM_JS, "returnByValue": True})
+                except Exception:
+                    pass
+                raw = str(await call("Runtime.evaluate", {
+                    "expression": _TURN_STATE_JS, "returnByValue": True}) or "")
+                try:
+                    sd = json.loads(raw) if raw else {}
+                except (ValueError, TypeError):
+                    sd = {}
+                tail = str(sd.get("tail") or "")
+                streaming = bool(sd.get("streaming"))
+                # 锚定用本轮全文(长回复时 900 字尾部里已经没有任务回显)
+                turn = str(sd.get("turn") or "") or tail
+                final = str(sd.get("final") or "").strip()
+                if final:
+                    # 完成卡正文: 已是最终答案, 不需要再按任务回显锚定/去噪
+                    cand = final
+                else:
+                    # 锚定本次任务的回显位置(见 _anchor_segment); 对该段正文判稳定。
+                    seg = _anchor_segment(turn, marker)
+                    # 候选必须是去噪后的**正文**(避免把回显/思考过程当结论)。
+                    cand = _clean_segment(seg, marker)
+                # beta.3 B3-01: 统一经由 result_judge 判定(等待提问/错误/手动终止/
+                # 完成卡/稳定正文/超时) — 不再在驱动内散落多套字符串判断。
+                res = judge.observe(_trae_turn_snapshot(sd, cand))
+                status = res.get("status")
+                if status == "waiting_user":
+                    err = RuntimeError(
+                        "Trae 正在等你回答它的提问(ask-user), 本轮无法自动完成; "
+                        "请到 Trae 面板回答或结束后重试")
+                    err.waiting_user = True
+                    err.error_code = "ASK_USER"
+                    raise err
+                if status == "failed":
+                    if sd.get("error") and not streaming:
+                        raise RuntimeError("Trae 本轮报错, 任务未执行: %s"
+                                           % str(sd.get("error"))[:140])
+                    # 候选正文内的异常标记: 交由下方统一的异常标记检查抛错,
+                    # 保持既有错误文案与错误码分类。
+                    best = res.get("text") or cand
                     finished_ok = True
                     break
-                raise RuntimeError("Trae 本轮已被手动终止输出, 没有生成正文")
-            if status == "done":
-                best = res.get("text") or cand
-                finished_ok = True
-                break
-            if cand:
-                last_cand = cand
-            # 保留旧流式兜底: 正文 8 次(40s)不变也接受(防止流式标记迟迟不消失)。
-            if (streaming and cand and judge.stable_count >= 8):
-                best = cand
-                finished_ok = True
-                break
+                if status == "stopped":
+                    if res.get("text"):
+                        best = res.get("text")
+                        finished_ok = True
+                        break
+                    raise RuntimeError("Trae 本轮已被手动终止输出, 没有生成正文")
+                if status == "done":
+                    best = res.get("text") or cand
+                    finished_ok = True
+                    break
+                if cand:
+                    last_cand = cand
+                # 保留旧流式兜底: 正文 8 次(40s)不变也接受(防止流式标记迟迟不消失)。
+                if (streaming and cand and judge.stable_count >= 8):
+                    best = cand
+                    finished_ok = True
+                    break
         if not finished_ok:
             cand_last = best or last_cand or judge.last_candidate
             jr = result_judge.timeout_result(cand_last)

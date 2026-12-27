@@ -10,7 +10,7 @@
         </span>
         <span class="brand-text">
           <span class="brand-name">{{ brand.name }}</span>
-          <span class="brand-sub">{{ brand.name_zh || 'CONSOLE' }}</span>
+          <span class="brand-sub">{{ brandSub }}</span>
         </span>
       </router-link>
 
@@ -143,10 +143,12 @@ import { brand, loadBrand } from './brand.js'
 import { toast, showError } from './feedback.js'
 import { explainError } from './utils/errors.js'
 import { api } from './api.js'
+import { trackPage, track } from './analytics.js'
 import { agentLabel } from './utils/agents.js'
 import { dur } from './utils/fmt.js'
 import { phaseLabel, sortTasksCreated } from './utils/taskStatus.js'
 import { maskPaths } from './utils/text.js'
+import { overview } from './utils/overviewStore.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -155,6 +157,10 @@ const isClient = new URLSearchParams(location.search).has('client')
 const markSrc = '/console/mark-128.png'
 const active = computed(() => route.path)
 const isWelcome = computed(() => route.path === '/welcome')
+const brandSub = computed(() => {
+  const zh = String(brand.name_zh || '').trim()
+  return zh && zh !== brand.name ? zh : 'LOCAL AI FLEET'
+})
 const pageTitle = computed(() => route.meta.title || '概览')
 // 需要用户处理(2026-12-14): 全局轮询, 侧栏角标 + 顶栏显眼入口 + 新事项 toast
 const needCount = ref(0)
@@ -191,6 +197,7 @@ async function closeWhatsNew() {
 async function checkOnboarding() {
   try {
     const r = await api.onboardingSummary()
+    if (r && r.ok !== false) overview.onboarding = r
     if (r && r.auto_start && route.path !== '/welcome') {
       router.replace('/welcome')
       return
@@ -217,6 +224,12 @@ let needTimer = null
 let needSeenInit = false
 let taskTimer = null
 let taskSeenInit = false
+let slowTimer = null
+let coreTimer = null
+let coreStopped = false
+let slowBusy = false
+let needsBusy = false
+let tasksBusy = false
 const NEED_SEEN_KEY = 'bc.seenNeeds.v1'
 const TASK_SEEN_KEY = 'bc.seenTasks.v1'
 const pad = n => String(n).padStart(2, '0')
@@ -233,13 +246,21 @@ onMounted(() => {
   checkOnboarding()
   loadNeeds()
   loadTaskStates()
+  // 慢数据稍后拉取：首屏只等核心状态（tasks/attention），避免首屏请求堆积
+  setTimeout(loadOverviewSlow, 1200)
   window.addEventListener('bc-open-feedback', openFeedback)
-  needTimer = setInterval(() => {
-    if (!document.hidden) loadNeeds()
-  }, 5000)
-  taskTimer = setInterval(() => {
-    if (!document.hidden) loadTaskStates()
-  }, 5000)
+  window.addEventListener('bc-overview-refresh', refreshOverview)
+  // beta.4 M4/M5: 壳层作为唯一轮询源。空闲 10s/轮（2 请求 = 12/min），
+  // 有活跃任务时 4s/轮；慢数据 60s/轮（4 请求 ≈ 4/min）→ 空闲合计 ~16/min。
+  const coreLoop = () => {
+    if (coreStopped) return
+    if (!document.hidden) { loadNeeds(); loadTaskStates() }
+    coreTimer = setTimeout(coreLoop, activeTasks.value > 0 ? 4000 : 10000)
+  }
+  coreTimer = setTimeout(coreLoop, 10000)
+  slowTimer = setInterval(() => {
+    if (!document.hidden) loadOverviewSlow()
+  }, 60000)
   window.addEventListener('keydown', onShortcut)
   // 客户端更新: 启动后稍后检查一次, 之后每 30 分钟后台检查;
   // 清单 "force": true 时强制更新弹窗不可关闭, 普通更新只亮顶栏入口。
@@ -249,14 +270,54 @@ onMounted(() => {
   }
 })
 onUnmounted(() => {
+  coreStopped = true
   if (timer) clearInterval(timer)
   if (updateTimer) clearInterval(updateTimer)
   if (updateBootTimer) clearTimeout(updateBootTimer)
   if (needTimer) clearInterval(needTimer)
   if (taskTimer) clearInterval(taskTimer)
+  if (slowTimer) clearInterval(slowTimer)
+  if (coreTimer) clearTimeout(coreTimer)
   window.removeEventListener('keydown', onShortcut)
   window.removeEventListener('bc-open-feedback', openFeedback)
+  window.removeEventListener('bc-overview-refresh', refreshOverview)
 })
+
+function refreshOverview() {
+  loadNeeds()
+  loadTaskStates()
+  loadOverviewSlow()
+}
+
+// 慢数据（执行体/巡检/用量/决策）由壳层统一拉一次，Home 等页面只读 overview。
+async function loadOverviewSlow() {
+  if (slowBusy) return
+  slowBusy = true
+  try {
+    const [a, w, u, dc, st] = await Promise.allSettled([
+      api.agentsOverview(), api.watchdog(), api.usage(1), api.decisions(20, 7),
+      api.statsBrief(1)
+    ])
+    const val = (res) => (res.status === 'fulfilled' && res.value
+      && res.value.ok !== false ? res.value : null)
+    const av = val(a), wv = val(w), uv = val(u), dcv = val(dc), stv = val(st)
+    if (av) {
+      overview.agents = av.agents || []
+      overview.online = true
+    }
+    if (wv) overview.attention = (wv.attention || [])
+    if (uv) overview.usage = uv || {}
+    if (stv) overview.stats = stv || {}
+    if (dcv) {
+      const by = (dcv.stats || {}).by_decision || {}
+      overview.decisions = {
+        auto: by.auto || 0, learned: by.learned || 0,
+        user: by.user || 0, deferred: by.deferred || 0,
+        prefs: (dcv.prefs || []).length
+      }
+    }
+  } finally { slowBusy = false }
+}
 
 async function fetchUpdateCheck() {
   const r = await fetch('/api/update/check')
@@ -287,6 +348,7 @@ async function checkUpdate() {
   try {
     const j = await fetchUpdateCheck()
     applyUpdateInfo(j)
+    track('update_check', { phase: 'check', result: j && j.ok === false ? 'failed' : 'ok' })
     if (j.has_update && j.force) return
     if (j.has_update) {
       toast(j.message || '发现新版本，正在打开更新面板', 'info', 4000)
@@ -295,6 +357,7 @@ async function checkUpdate() {
       toast(j.message || '已是最新版本')
     }
   } catch {
+    track('update_check', { phase: 'check', result: 'failed' })
     toast('更新检查没有完成，请稍后在「设置 → 软件更新」里重试', 'info', 4000)
   }
 }
@@ -308,10 +371,14 @@ function writeSeenNeeds(ids) {
 
 // 需要用户处理: 5s 轮询 /api/attention; 新事项 toast, 侧栏角标 + 顶栏入口常显
 async function loadNeeds() {
+  if (needsBusy) return
+  needsBusy = true
   try {
     const r = await api.attention()
+    if (r && r.ok === false) throw new Error(r.message || '加载待处理事项失败')
     needItems.value = r.tasks || []
     needCount.value = (r.tasks || []).length
+    overview.needs = r.tasks || []
     const seen = readSeenNeeds()
     const fresh = (r.tasks || []).filter(t => t.task_id && !seen.includes(t.task_id))
     if (needSeenInit && fresh.length) {
@@ -323,6 +390,7 @@ async function loadNeeds() {
     writeSeenNeeds(ids)
     needSeenInit = true
   } catch { /* 保留上一次计数 */ }
+  finally { needsBusy = false }
 }
 
 function goNeeds() {
@@ -360,9 +428,14 @@ function barTaskElapsed(t) {
 // 任务完成/失败提醒(2026-12-14): 首页派发后不管在哪个页面都能收到; 首次加载
 // 只记基线不弹, 避免刷新页面把历史完成全弹一遍。需处理仍走 loadNeeds。
 async function loadTaskStates() {
+  if (tasksBusy) return
+  tasksBusy = true
   try {
-    const r = await api.tasks()
+    const r = await api.tasks({ summary: 1 })
+    if (r && r.ok === false) throw new Error(r.message || '加载任务失败')
     const list = r.tasks || []
+    overview.tasks = list
+    overview.tasksReady = true
     activeTasks.value = list.filter(t => t && ['queued', 'dispatching', 'running']
       .includes(t.status)).length
     activeTaskList.value = sortTasksCreated(
@@ -389,15 +462,16 @@ async function loadTaskStates() {
       writeTaskSeen(next)
     }
     if (taskSeenInit) {
-      for (const t of fresh.slice(0, 3)) {
-        const ok = t.status === 'done'
-        toast(`${agentLabel(t.active_agent || t.agent)} ${ok ? '完成任务' : '任务失败'}：${taskTitle(t)}`,
-              ok ? 'success' : 'error', ok ? 8000 : 12000,
-              { label: '查看', onClick: () => openTaskById(t.task_id) })
+      // beta.4 M5: 成功默认静默；只提醒失败任务（需处理/复核/阻塞走 loadNeeds）。
+      for (const t of fresh.filter(x => x.status === 'failed').slice(0, 3)) {
+        toast(`${agentLabel(t.active_agent || t.agent)} 任务失败：${taskTitle(t)}`,
+              'error', 12000,
+              { label: '查看处理', onClick: () => openTaskById(t.task_id) })
       }
     }
     taskSeenInit = true
   } catch { /* 保留上一次状态 */ }
+  finally { tasksBusy = false }
 }
 
 // 新建 = 回首页并聚焦唯一主输入框(2026-12-14)
@@ -439,10 +513,11 @@ function onShortcut(e) {
 
 // 路由切换回到顶部,避免沿用上一页的滚动位置
 watch(() => route.fullPath, async () => {
+  trackPage(route.path)
   await nextTick()
   const main = document.querySelector('.main')
   if (main) main.scrollTop = 0
-})
+}, { immediate: true })
 
 // 主题: localStorage 持久化, 默认跟随系统; html[data-theme] 驱动令牌翻转
 const isDark = ref(document.documentElement.dataset.theme !== 'light')
@@ -519,8 +594,8 @@ const groups = [
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background-image: linear-gradient(90deg, rgb(var(--ink) / 0.011) 1px, transparent 1px),
-    linear-gradient(rgb(var(--ink) / 0.011) 1px, transparent 1px);
+  background-image: linear-gradient(90deg, rgb(var(--ink) / 0.007) 1px, transparent 1px),
+    linear-gradient(rgb(var(--ink) / 0.007) 1px, transparent 1px);
   background-size: 44px 44px;
   -webkit-mask-image: radial-gradient(62% 38% at 62% 0%, #000 0%, transparent 100%);
   mask-image: radial-gradient(62% 38% at 62% 0%, #000 0%, transparent 100%);
@@ -602,7 +677,7 @@ const groups = [
   transition: background var(--t), border-color var(--t), color var(--t);
 }
 .cta svg {
-  color: var(--accent);
+  color: var(--fg-muted);
 }
 .cta:hover {
   background: var(--bg-hover);
@@ -688,7 +763,7 @@ const groups = [
 
 /* 活跃态:淡底 + 2px 发光条 */
 .nav-item.is-on {
-  background: rgb(var(--ink) / 0.055);
+  background: var(--bg-active);
   color: var(--fg);
   font-weight: 500;
 }
@@ -704,7 +779,6 @@ const groups = [
   width: 2px;
   border-radius: 0 2px 2px 0;
   background: var(--accent);
-  box-shadow: 0 0 12px var(--accent), 0 0 3px var(--accent);
 }
 
 /* 底部状态 */
@@ -744,7 +818,7 @@ const groups = [
 }
 .tt-ic {
   font-size: 12px;
-  color: var(--accent);
+  color: var(--fg-muted);
 }
 .foot-row {
   display: flex;
@@ -799,8 +873,7 @@ const groups = [
 }
 .crumb .crumb-ic {
   display: inline-flex;
-  color: var(--accent);
-  opacity: 0.9;
+  color: var(--fg-faint);
 }
 .crumb-root {
   color: var(--fg-faint);
@@ -905,6 +978,20 @@ const groups = [
     display: none;
   }
 }
+@media (max-width: 640px) {
+  .topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .crumb {
+    display: none;
+  }
+  .top-meta {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+}
 
 /* ---------------- 客户端模式(2026-12-13) ----------------
    壳用 ?client=1 打开: 品牌标放大、侧栏收窄、页面留白收紧,
@@ -917,10 +1004,10 @@ const groups = [
 }
 .app.client .mark img {
   border-radius: 12px;
-  box-shadow: 0 0 0 4px var(--accent-fill);
+  box-shadow: 0 0 0 3px rgb(var(--ink) / 0.06);
 }
 .app.client .brand-name { font-size: 15px; }
-.app.client .brand-sub { color: var(--accent); }
+.app.client .brand-sub { color: var(--fg-faint); }
 .app.client .side-cta { padding: 8px 10px 4px; }
 .app.client .main-inner { padding: 12px 16px 28px; }
 .top-update {
@@ -945,7 +1032,7 @@ const groups = [
   gap: 5px;
   height: 24px;
   padding: 0 10px;
-  border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+  border: 1px solid var(--bad-line);
   border-radius: 99px;
   background: var(--bad-soft);
   color: var(--bad);
@@ -956,7 +1043,7 @@ const groups = [
 }
 .top-stop:hover:not(:disabled) {
   border-color: var(--bad);
-  background: color-mix(in srgb, var(--bad) 16%, transparent);
+  background: var(--bad-soft);
 }
 .top-stop:disabled { opacity: .55; cursor: default; }
 /* 需要用户处理: 顶栏常显入口(琥珀色), 不依赖用户主动点任务中心 */
@@ -966,23 +1053,18 @@ const groups = [
   gap: 5px;
   height: 24px;
   padding: 0 10px;
-  border: 1px solid oklch(76% 0.15 75 / 0.45);
+  border: 1px solid var(--warn-line);
   border-radius: 99px;
-  background: oklch(76% 0.15 75 / 0.12);
+  background: var(--warn-soft);
   color: var(--warn);
   font: inherit;
   font-size: 10.5px;
   font-weight: 550;
   cursor: pointer;
-  animation: needPulse 2.4s ease-in-out infinite;
 }
 .top-need:hover {
   border-color: var(--warn);
-  background: oklch(76% 0.15 75 / 0.2);
-}
-@keyframes needPulse {
-  0%, 100% { box-shadow: 0 0 0 0 transparent; }
-  50% { box-shadow: 0 0 0 3px oklch(76% 0.15 75 / 0.12); }
+  background: var(--warn-soft);
 }
 .ni-tag.ni-need {
   min-width: 16px;

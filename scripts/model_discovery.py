@@ -22,6 +22,10 @@ from pathlib import Path
 _CACHE: dict = {}
 _CACHE_LOCK = __import__("threading").Lock()
 _TTL_OPENCODE = 60.0
+# E7/A2: 动态发现失败结果负缓存（默认 60s），避免 3s 轮询反复触发最长 30s 的 CLI；
+# 成功/非失败结果不进 _NEG_CACHE。invalidate() 同时清理正缓存与负缓存。
+_TTL_NEGATIVE = 60.0
+_NEG_CACHE: dict = {}
 
 _PROVIDER_LABELS = {
     "opencode": "OpenCode",
@@ -35,8 +39,24 @@ def invalidate(agent: str | None = None) -> None:
     with _CACHE_LOCK:
         if agent is None:
             _CACHE.clear()
+            _NEG_CACHE.clear()
         else:
-            _CACHE.pop((agent or "").lower(), None)
+            key = (agent or "").lower()
+            _CACHE.pop(key, None)
+            _NEG_CACHE.pop(key, None)
+            if key == "qwenwork":
+                _CACHE.pop("qwenwork_discover", None)
+
+
+def _copy_payload(payload: dict) -> dict:
+    """缓存返回副本（列表浅拷贝+行浅拷贝），避免调用方修改污染缓存。"""
+    out = dict(payload)
+    if isinstance(out.get("models"), list):
+        out["models"] = [dict(r) if isinstance(r, dict) else r
+                         for r in out["models"]]
+    if isinstance(out.get("warnings"), list):
+        out["warnings"] = list(out["warnings"])
+    return out
 
 
 def _strip_jsonc(text: str) -> str:
@@ -110,9 +130,10 @@ def _strip_jsonc(text: str) -> str:
 
 
 def _opencode_config_paths() -> list[Path]:
+    """OpenCode 配置路径：OpenCode 原生全局/项目/祖先/.opencode + BotCabin 工作区。"""
     paths: list[Path] = []
 
-    def add(p: str | Path | None):
+    def add_file(p: str | Path | None):
         if not p:
             return
         try:
@@ -120,27 +141,43 @@ def _opencode_config_paths() -> list[Path]:
         except Exception:
             return
         if pp.is_file() and pp.suffix.lower() in (".json", ".jsonc"):
-            if pp not in paths:
+            try:
+                key = str(pp.resolve())
+            except OSError:
+                key = str(pp)
+            if key not in {str(x.resolve()) for x in paths if x.exists()}:
                 paths.append(pp)
 
-    for env_key in ("OPENCODE_CONFIG",):
-        add(os.environ.get(env_key, ""))
-    dirs = []
-    if os.environ.get("OPENCODE_CONFIG_DIR"):
-        dirs.append(Path(os.environ["OPENCODE_CONFIG_DIR"]))
-    dirs.append(Path.home() / ".config" / "opencode")
     try:
         import task_queue
-        dirs.append(Path(task_queue.DATA_DIR) / "opencode_workspace")
+        workspace = Path(task_queue.DATA_DIR) / "opencode_workspace"
     except Exception:
-        pass
+        workspace = None
+
+    # 1) OpenCode 原生发现（全局 + 项目祖先 opencode.json(c) + .opencode/opencode.json(c)）
     try:
-        dirs.append(Path.cwd())
+        import opencode_compat
+        for _scope, p in opencode_compat.config_paths(cwd=Path.cwd()):
+            add_file(p)
     except Exception:
-        pass
-    for d in dirs:
-        for name in ("opencode.json", "opencode.jsonc"):
-            add(d / name)
+        for env_key in ("OPENCODE_CONFIG",):
+            add_file(os.environ.get(env_key, ""))
+        dirs = []
+        if os.environ.get("OPENCODE_CONFIG_DIR"):
+            dirs.append(Path(os.environ["OPENCODE_CONFIG_DIR"]))
+        dirs.append(Path.home() / ".config" / "opencode")
+        try:
+            dirs.append(Path.cwd())
+        except Exception:
+            pass
+        for d in dirs:
+            for name in ("opencode.json", "opencode.jsonc"):
+                add_file(d / name)
+    # 2) BotCabin 自己的 OpenCode 工作区配置（若有）
+    if workspace is not None:
+        for base in (workspace, workspace / ".opencode"):
+            for name in ("opencode.json", "opencode.jsonc"):
+                add_file(base / name)
     return paths
 
 
@@ -412,10 +449,9 @@ def _merge_opencode_rows(ids: list[str], cfg_models: dict[str, dict],
         if mid not in seen:
             seen.add(mid)
             rows.append(dict(r))
-    for mid, r in extra_meta.items():
-        if mid not in seen:
-            seen.add(mid)
-            rows.append(dict(r))
+    # extra_meta（models.dev 本地缓存）只作 ids/cfg_models 的元数据补充（见上方 mid in extra_meta
+    # 分支），不得把 models.dev 全量上万第三方模型无差别倒进用户目录：否则 model.list 超时
+    # 回退时列表会从 ~400 个暴涨到上万模型（>10MB 响应），且违背 M6“只展示本机配置/CLI 结果”。
     # 友好显示：非 opencode provider 附 provider 名称，避免同名混淆
     for r in rows:
         prov = r.get("provider") or ""
@@ -468,16 +504,26 @@ def _merge_rich_rows(rich: list[dict], cfg_models: dict[str, dict]) -> list[dict
     return rows
 
 
-def discover_opencode(force: bool = False) -> dict:
-    """自动发现 OpenCode 本机模型（model.list 富元数据 + 配置 + models.dev 缓存）。"""
+def discover_opencode(force: bool = False, now: float | None = None) -> dict:
+    """自动发现 OpenCode 本机模型（model.list 富元数据 + 配置 + models.dev 缓存）。
+
+    失败结果（无任何模型且有 warnings）进模块级负缓存 _NEG_CACHE（默认 60s），
+    避免 3s 轮询反复触发最长 30s 的 CLI；成功/非失败结果走正缓存，不进负缓存。
+    now 可注入便于测试 TTL 边界；force=True 跳过缓存立即重试。
+    """
     paths = _opencode_config_paths()
     sig = ("opencode", _config_signature(paths), _exe_signature())
-    now = time.time()
+    now_ts = float(now if now is not None else time.time())
     with _CACHE_LOCK:
-        ent = _CACHE.get("opencode")
-        if not force and ent and ent.get("sig") == sig \
-                and now - float(ent.get("ts") or 0) < _TTL_OPENCODE:
-            return dict(ent["payload"])
+        if not force:
+            neg = _NEG_CACHE.get("opencode")
+            if neg and neg.get("sig") == sig \
+                    and 0 <= now_ts - float(neg.get("ts") or 0) < _TTL_NEGATIVE:
+                return _copy_payload(neg["payload"])
+            ent = _CACHE.get("opencode")
+            if ent and ent.get("sig") == sig \
+                    and 0 <= now_ts - float(ent.get("ts") or 0) < _TTL_OPENCODE:
+                return _copy_payload(ent["payload"])
     cfg_models: dict[str, dict] = {}
     warnings: list[str] = []
     for p in paths:
@@ -542,12 +588,19 @@ def discover_opencode(force: bool = False) -> dict:
         "dynamic": True,
         "config_files": [str(p) for p in paths],
         "warnings": warnings,
-        "refreshed_ts": now,
+        "refreshed_ts": now_ts,
         "signature": str(sig)[:200],
     }
     with _CACHE_LOCK:
-        _CACHE["opencode"] = {"sig": sig, "ts": now, "payload": payload}
-    return dict(payload)
+        if not rows and warnings:
+            _CACHE.pop("opencode", None)
+            _NEG_CACHE["opencode"] = {"sig": sig, "ts": now_ts,
+                                      "payload": payload}
+        else:
+            _NEG_CACHE.pop("opencode", None)
+            _CACHE["opencode"] = {"sig": sig, "ts": now_ts,
+                                  "payload": payload}
+    return _copy_payload(payload)
 
 
 def _magpie_plugin_providers_path() -> Path:
@@ -633,25 +686,120 @@ def magpie_model_index(force: bool = False) -> dict[str, dict]:
     return rows
 
 
-def discover_models(agent: str, force: bool = False) -> dict:
+_QWENWORK_TTL = 600.0
+_QWENWORK_NEG_TTL = 900.0
+
+
+_QWENWORK_BG = {"in_flight": False, "last_try": 0.0}
+
+
+def _qwenwork_refresh_sync(now_ts: float) -> dict:
+    try:
+        import qwenwork_driver
+        rows = qwenwork_driver.list_models()
+        out = []
+        for r in rows or []:
+            mid = str((r or {}).get("id") or "").strip()
+            if not mid:
+                continue
+            out.append({"id": mid, "display": mid,
+                        "note": str((r or {}).get("note") or "")[:120],
+                        "source": "qwenwork_cli"})
+        payload = {"agent": "qwenwork", "models": out, "source": "qwenwork_cli",
+                   "dynamic": True, "warnings": [], "refreshed_ts": now_ts}
+        ttl = _QWENWORK_TTL
+    except Exception as e:
+        payload = {"agent": "qwenwork", "models": [],
+                   "source": "qwenwork_cli_unavailable", "dynamic": True,
+                   "warnings": [str(e)[:120] or "Qoder CLI 不可用"],
+                   "refreshed_ts": now_ts}
+        ttl = _QWENWORK_NEG_TTL
+    with _CACHE_LOCK:
+        _CACHE["qwenwork_discover"] = {"ts": now_ts, "ttl": ttl,
+                                       "payload": payload}
+    return _copy_payload(payload)
+
+
+def discover_qwenwork(force: bool = False, now: float | None = None) -> dict:
+    """QwenWork 自带 CLI（qoderclicn --list-models）原生模型清单。
+
+    仅当 CLI 已登录时返回模型；未安装/未登录时返回空列表 + warning，
+    调用方自动回退静态产品目录（不阻塞、不自动登录、不保存任何凭据）。
+    非 force 调用不阻塞请求线程：缓存过期时后台刷新，本次先用旧缓存/静态目录。
+    """
+    now_ts = float(now if now is not None else time.time())
+    with _CACHE_LOCK:
+        ent = _CACHE.get("qwenwork_discover")
+        if not force and ent and 0 <= now_ts - float(ent.get("ts") or 0) < float(ent.get("ttl") or _QWENWORK_TTL):
+            return _copy_payload(ent["payload"])
+    if force:
+        return _qwenwork_refresh_sync(now_ts)
+    with _CACHE_LOCK:
+        if not _QWENWORK_BG["in_flight"] and now_ts - float(_QWENWORK_BG["last_try"]) > 5.0:
+            _QWENWORK_BG["in_flight"] = True
+            _QWENWORK_BG["last_try"] = now_ts
+
+            def _bg():
+                try:
+                    _qwenwork_refresh_sync(time.time())
+                finally:
+                    with _CACHE_LOCK:
+                        _QWENWORK_BG["in_flight"] = False
+
+            __import__("threading").Thread(target=_bg, daemon=True).start()
+        ent = _CACHE.get("qwenwork_discover")
+        if ent:
+            return _copy_payload(ent["payload"])
+    return {"agent": "qwenwork", "models": [], "source": "qwenwork_cli_pending",
+            "dynamic": False, "warnings": [], "refreshed_ts": now_ts}
+
+
+def discover_models(agent: str, force: bool = False,
+                    now: float | None = None) -> dict:
     a = (agent or "").lower()
+    now_ts = float(now if now is not None else time.time())
     if a == "opencode":
-        return discover_opencode(force=force)
+        return discover_opencode(force=force, now=now_ts)
+    if a == "qwenwork":
+        return discover_qwenwork(force=force, now=now_ts)
     if a == "deepseek-harness":
-        # DSH 的解析/缓存由 dsh_driver 负责（profile mtime 自动刷新）
+        # DSH 的解析/缓存由 dsh_driver 负责（profile mtime 自动刷新）；
+        # 此处对失败（异常/warnings）结果加模块级负缓存（默认 60s），成功不进负缓存。
+        p = None
+        try:
+            import dsh_driver
+            p = dsh_driver._desktop_profile_patch()
+            st = p.stat() if p and p.is_file() else None
+            sig = (str(p) if p else "", st.st_mtime_ns if st else 0,
+                   st.st_size if st else 0)
+        except Exception:
+            sig = ("", 0, 0)
+        with _CACHE_LOCK:
+            if not force:
+                neg = _NEG_CACHE.get(a)
+                if neg and neg.get("sig") == sig \
+                        and 0 <= now_ts - float(neg.get("ts") or 0) < _TTL_NEGATIVE:
+                    return _copy_payload(neg["payload"])
         try:
             import dsh_driver
             rows = dsh_driver.list_models(force=force)
         except Exception as e:
-            rows = []
-            return {"agent": a, "models": [], "source": "dsh_profile",
-                    "dynamic": True, "warnings": [str(e)[:100]],
-                    "refreshed_ts": time.time()}
-        p = dsh_driver._desktop_profile_patch()
-        return {
-            "agent": a, "models": rows, "source": "dsh_profile",
-            "dynamic": True, "config_files": [str(p)] if p.is_file() else [],
-            "warnings": [], "refreshed_ts": time.time(),
+            payload = {"agent": a, "models": [], "source": "dsh_profile",
+                       "dynamic": True, "config_files": [],
+                       "warnings": [str(e)[:100] or "DSH 模型发现失败"],
+                       "refreshed_ts": now_ts}
+            with _CACHE_LOCK:
+                _NEG_CACHE[a] = {"sig": sig, "ts": now_ts,
+                                 "payload": payload}
+            return _copy_payload(payload)
+        p_ok = p is not None and p.is_file()
+        payload = {
+            "agent": a, "models": rows or [], "source": "dsh_profile",
+            "dynamic": True, "config_files": [str(p)] if p_ok else [],
+            "warnings": [], "refreshed_ts": now_ts,
         }
+        with _CACHE_LOCK:
+            _NEG_CACHE.pop(a, None)
+        return _copy_payload(payload)
     return {"agent": a, "models": [], "source": "static", "dynamic": False,
-            "warnings": [], "refreshed_ts": time.time()}
+            "warnings": [], "refreshed_ts": now_ts}

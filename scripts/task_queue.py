@@ -150,6 +150,36 @@ def confirm_task(task_id: str, ok: bool = True) -> dict:
         return {"ok": False, "message": "任务不存在或不在待确认状态"}
 
 
+def expire_stale_confirm(hours: float = 24.0, now: float | None = None) -> int:
+    """过期治理：旧版 confirm 待确认任务超过 N 小时无人响应 → 自动关闭，避免永久占「需处理」。
+
+    只处理 confirm（pending 可能是用户离线时正常排队的任务）；写入历史结论并从确认区移除。
+    """
+    now_ts = float(now if now is not None else time.time())
+    cutoff = now_ts - float(hours) * 3600
+    with _lock:
+        data = _load()
+        n = 0
+        for t in data.get("tasks") or []:
+            if not isinstance(t, dict) or t.get("status") != "confirm":
+                continue
+            try:
+                ts = float(t.get("ts") or t.get("created_ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts and ts >= cutoff:
+                continue
+            t["status"] = "done"
+            t["result"] = ("[过期治理] 等待确认超过 %g 小时无人响应, 自动关闭"
+                           % hours)
+            t["claimed_by"] = "expired"
+            t["done_ts"] = now_ts
+            n += 1
+        if n:
+            _save(data)
+    return n
+
+
 def add_completed_task(text: str, result: str, source: str = "xiaozhi") -> dict:
     """直接写入一条已完成任务(桥即时执行用):不进 pending,不产生可被领取的窗口。
 

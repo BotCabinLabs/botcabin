@@ -228,14 +228,17 @@ def _verdict(server_code, server_msg, has_already, btn_gone):
     return {"ok": False, "err": "ui_click_no_effect"}
 
 
-async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
+async def run_async(chat_url: str, process_image: str = "Doubao.exe",
+                    allow_foreground: bool = True) -> dict:
     import websockets
     hwnd = _find_hwnd(process_image)
     if not hwnd:
         return {"ok": False, "err": "no_window"}
     ctypes.windll.user32.SetProcessDPIAware()
-    if not _to_front(hwnd):
-        return {"ok": False, "err": "fg_failed", "via": "ui_click"}
+    # 2026-12-27: 置前失败不再直接放弃——继续用 CDP 可信鼠标事件在后台点击
+    # （不抢前台/不移动系统光标；窗口被遮挡或被前台锁拒绝时仍能完成签到）。
+    # allow_foreground=False（定时/后台签到）：不调 SetForegroundWindow，纯 CDP 点击。
+    fg_ok = bool(_to_front(hwnd)) if allow_foreground else False
 
     async with websockets.connect(chat_url, open_timeout=10,
                                   max_size=20 * 1024 * 1024) as ws:
@@ -270,6 +273,23 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
                            {"expression": js, "returnByValue": True})
             return json.loads(r.get("value") or "{}")
 
+        async def cdp_click(vx, vy):
+            """CDP 可信鼠标事件（坐标用视口 CSS 像素，不依赖 OS 前台）。"""
+            await call("Input.dispatchMouseEvent",
+                       {"type": "mouseMoved", "x": vx, "y": vy})
+            await call("Input.dispatchMouseEvent",
+                       {"type": "mousePressed", "x": vx, "y": vy,
+                        "button": "left", "clickCount": 1})
+            await call("Input.dispatchMouseEvent",
+                       {"type": "mouseReleased", "x": vx, "y": vy,
+                        "button": "left", "clickCount": 1})
+
+        if not fg_ok:
+            try:
+                await call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except Exception:
+                pass
+
         async def metrics():
             r = await call("Runtime.evaluate",
                            {"expression":
@@ -300,10 +320,12 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
         if not btn.get("found"):
             m = await metrics()
             prof = await ev(_JS_PROFILE)
-            if prof.get("found"):
-                _win_click(*_phys(m, prof["x"], prof["y"]))
+            px_css, py_css = ((prof["x"], prof["y"]) if prof.get("found")
+                              else (124, 843))
+            if fg_ok:
+                _win_click(*_phys(m, px_css, py_css))
             else:
-                _win_click(*_phys(m, 124, 843))
+                await cdp_click(px_css, py_css)
             await asyncio.sleep(2)
             btn = await ev(_JS_BTN)
         if not btn.get("found"):
@@ -348,7 +370,7 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
         #    手动点击可以成功。只有真点击没发出 checkin 请求时, 才退回合成点击。
         #    2026-12-13: 每次点击前校验前台与遮挡; 没发出请求且按钮还在, 就
         #    重新量坐标再点, 最多 3 次(首次点击偶尔被窗口激活吞掉)。
-        click_via = "win32_click"
+        click_via = "win32_click" if fg_ok else "cdp_click"
         attempts = 0
         for attempts in range(1, 4):
             btn = await ev(_JS_BTN)
@@ -357,11 +379,14 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
             m = await metrics()
             px, py = _phys(m, btn["x"], btn["y"])
             ok, why = _fg_ready(hwnd, px, py)
-            if not ok:
-                await esc_close()
-                return {"ok": False, "err": why, "via": "ui_click",
-                        "attempts": attempts}
-            _win_click(*_phys(m, btn["x"], btn["y"]))
+            if ok:
+                _win_click(*_phys(m, btn["x"], btn["y"]))
+                click_via = "win32_click"
+            else:
+                # 不抢前台/被遮挡：CDP 可信点击（App 自己的事件链会生成新签名）
+                await cdp_click(btn["x"], btn["y"])
+                click_via = ("cdp_click_fg_failed" if why == "fg_failed"
+                             else "cdp_click_occluded")
             await drain()
             if checkin_sent or checkin_reqs:
                 break
@@ -407,6 +432,8 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe") -> dict:
         return verdict
 
 
-def run(chat_url: str, process_image: str = "Doubao.exe") -> dict:
+def run(chat_url: str, process_image: str = "Doubao.exe",
+        allow_foreground: bool = True) -> dict:
     import asyncio
-    return asyncio.run(run_async(chat_url, process_image))
+    return asyncio.run(run_async(chat_url, process_image,
+                                 allow_foreground=allow_foreground))

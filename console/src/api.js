@@ -1,18 +1,62 @@
+import { track, errorCode, inferErrorMeta } from './analytics.js'
+
+// beta.4 E4: 任务操作本地埋点（只记录动作名/结果/错误码/阶段，不含任务正文/路径）
+function trackedAction(action, fn, actionFor = null) {
+  return async (...args) => {
+    const act = actionFor ? actionFor(...args) : action
+    try {
+      const r = await fn(...args)
+      const ok = !(r && r.ok === false)
+      const codeRaw = (!ok && r && (r.code || r.error_code)) ? (r.code || r.error_code) : ''
+      track('task_action', {
+        action: act,
+        result: ok ? 'ok' : 'failed',
+        error_code: codeRaw ? errorCode(codeRaw) : undefined,
+        stage: 'send',
+      })
+      return r
+    } catch (e) {
+      const meta = inferErrorMeta(e)
+      track('task_action', {
+        action: act,
+        result: 'failed',
+        error_code: meta.error_code !== 'UNKNOWN' ? meta.error_code : undefined,
+        stage: 'send',
+      })
+      throw e
+    }
+  }
+}
+
 // 统一 API 层:管理台全部数据来源(数据契约见 CONSOLE-UI-PRODUCT-PLAN §五)
-async function get(path) {
-  const r = await fetch(path)
-  if (!r.ok) throw new Error(`HTTP ${r.status}: ${path}`)
-  return r.json()
+// beta.4 M4 review: 所有请求带超时，避免挂起请求让页面 in-flight 守卫永久卡死。
+async function request(path, opts = {}, timeoutMs = 30000) {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), timeoutMs)
+  try {
+    const r = await fetch(path, { ...opts, signal: ctl.signal })
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${path}`)
+    return await r.json()
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || e.code === 20)) {
+      throw new Error('请求超时，请稍后重试')
+    }
+    throw e
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function get(path, opts = {}, timeoutMs = 30000) {
+  return request(path, opts, timeoutMs)
 }
 
 async function post(path, body) {
-  const r = await fetch(path, {
+  return request(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'xiaozhi-local' },
     body: JSON.stringify(body || {})
   })
-  if (!r.ok) throw new Error(`HTTP ${r.status}: ${path}`)
-  return r.json()
 }
 
 export const api = {
@@ -21,32 +65,44 @@ export const api = {
   selfcheck: () => get('/api/selfcheck'),
   repair: (item) => post('/api/repair', { item }),
   // 任务
-  tasks: (params = {}) => {
+  tasks: (params = {}, opts = {}) => {
     const q = new URLSearchParams(params).toString()
-    return get('/api/tasks' + (q ? '?' + q : ''))
+    return get('/api/tasks' + (q ? '?' + q : ''), opts)
   },
   taskStatus: (task_id) => post('/api/tasks/status', { task_id }),
-  followUp: (task_id, text) => post('/api/follow_up', { task_id, text }),
-  handoffTask: (task_id, agent, text, confirm_context) =>
-    post('/api/tasks/handoff', { task_id, agent, text, confirm_context: !!confirm_context }),
-  compareTask: (task_id, agent, text, include_context = true, confirm_context = true) =>
+  statsBrief: (days = 1) => get('/api/stats/brief?days=' + days),
+  localInsights: (days = 7) => get('/api/local_insights?days=' + days),
+  modelFirstStatus: () => get('/api/model_first/status'),
+  modelRegistry: () => get('/api/model_registry', {}, 60000),
+  // beta.4 E5: 常用任务模板（本地）
+  templates: () => get('/api/templates'),
+  saveTemplate: trackedAction('template_save', (payload) => post('/api/templates/save', payload || {})),
+  deleteTemplate: trackedAction('template_delete', (id) => post('/api/templates/delete', { id })),
+  taskDiagnostic: (task_id) => get('/api/tasks/diagnostic?task_id=' + encodeURIComponent(task_id || '')),
+  followUp: trackedAction('answer', (task_id, text) => post('/api/follow_up', { task_id, text })),
+  handoffTask: trackedAction('handoff', (task_id, agent, text, confirm_context) =>
+    post('/api/tasks/handoff', { task_id, agent, text, confirm_context: !!confirm_context })),
+  compareTask: trackedAction('compare', (task_id, agent, text, include_context = true, confirm_context = true) =>
     post('/api/tasks/compare', { task_id, agent, text,
                                  include_context: !!include_context,
-                                 confirm_context: !!confirm_context }),
-  chooseCompare: (task_id, agent, turn) =>
-    post('/api/tasks/compare/choose', { task_id, agent, turn }),
-  reviewTask: (task_id, agent, confirm_context = true) =>
+                                 confirm_context: !!confirm_context })),
+  chooseCompare: trackedAction('adopt', (task_id, agent, turn) =>
+    post('/api/tasks/compare/choose', { task_id, agent, turn })),
+  reviewTask: trackedAction('review', (task_id, agent, confirm_context = true) =>
     post('/api/tasks/review', { task_id, agent,
-                                confirm_context: !!confirm_context }),
-  closeTask: (task_id) => post('/api/tasks/close', { task_id }),
-  forkTask: (task_id, turn) => post('/api/tasks/fork', { task_id, turn }),
-  setTaskBudget: (task_id, max_turns, max_credits) =>
-    post('/api/tasks/budget', { task_id, max_turns, max_credits }),
-  setTaskSchedule: (task_id, payload) =>
-    post('/api/tasks/schedule', { task_id, ...(payload || {}) }),
-  redeliver: (task_id, agent) => post('/api/tasks/redeliver', { task_id, agent }),
-  taskUncertain: (task_id, action) => post('/api/tasks/uncertain', { task_id, action }),
-  confirmTask: (id, ok) => post('/api/tasks/confirm', { id, ok }),
+                                confirm_context: !!confirm_context })),
+  closeTask: trackedAction('archive', (task_id) => post('/api/tasks/close', { task_id })),
+  forkTask: trackedAction('fork', (task_id, turn) => post('/api/tasks/fork', { task_id, turn })),
+  setTaskBudget: trackedAction('budget', (task_id, max_turns, max_credits) =>
+    post('/api/tasks/budget', { task_id, max_turns, max_credits })),
+  setTaskSchedule: trackedAction('schedule', (task_id, payload) =>
+    post('/api/tasks/schedule', { task_id, ...(payload || {}) })),
+  redeliver: trackedAction('retry', (task_id, agent, extra) =>
+    post('/api/tasks/redeliver', { task_id, agent, ...(extra || {}) })),
+  taskUncertain: trackedAction('retry', (task_id, action) =>
+    post('/api/tasks/uncertain', { task_id, action }), (task_id, action) => action),
+  confirmTask: trackedAction('confirm', (id, ok) => post('/api/tasks/confirm', { id, ok }),
+    (id, ok) => (ok ? 'confirm' : 'reject')),
   dispatch: (text, agent, effort, model, attachments, skill, mode, tiers) =>
     post('/api/tasks/dispatch', { text, agent, effort, model,
                                   attachments: attachments || [],
@@ -78,6 +134,12 @@ export const api = {
   failureLedgerPrefs: (anonymous_upload) =>
     post('/api/failure-ledger/prefs', { anonymous_upload: !!anonymous_upload }),
   failureLedgerFlush: () => post('/api/failure-ledger/flush', {}),
+  // beta.5 B5-P1/P2/P7: 本地隐私防火墙（默认关闭，仅本机加密仓库）
+  privacyStatus: () => get('/api/privacy/status'),
+  privacyAudit: (limit = 50) => get('/api/privacy/audit?limit=' + limit),
+  privacyPrefsSet: (payload) => post('/api/privacy/prefs', payload || {}),
+  privacyPreview: (payload) => post('/api/privacy/preview', payload || {}),
+  privacyVaultTerms: (payload) => post('/api/privacy/vault/terms', payload || {}),
   // 更新后「本版更新了什么」轻提示
   whatsNew: () => get('/api/whats-new'),
   whatsNewSeen: () => post('/api/whats-new/seen', {}),
@@ -87,10 +149,10 @@ export const api = {
   // 产品档位(2026-12-13): 读当前档位 / 切上下文档位 / 切思考强度 / 开 Max
   agentTiers: (agent, payload) => post(`/api/agent-tiers/${agent}`, payload),
   // 控制面 (2026-11-30)
-  stopTask: (task_id) => post('/api/tasks/control', { op: 'stop', task_id }),
-  stopAllTasks: () => post('/api/tasks/control', { op: 'stop_all' }),
-  pauseTask: (task_id) => post('/api/tasks/control', { op: 'pause', task_id }),
-  resumeTask: (task_id) => post('/api/tasks/control', { op: 'resume', task_id }),
+  stopTask: trackedAction('stop', (task_id) => post('/api/tasks/control', { op: 'stop', task_id })),
+  stopAllTasks: trackedAction('stop', (payload) => post('/api/tasks/control', { op: 'stop_all', ...(payload || {}) })),
+  pauseTask: trackedAction('pause', (task_id) => post('/api/tasks/control', { op: 'pause', task_id })),
+  resumeTask: trackedAction('resume', (task_id) => post('/api/tasks/control', { op: 'resume', task_id })),
   // 执行体
   agentsOverview: () => get('/api/agents-overview'),
   agentRoster: () => get('/api/agent-roster'),
@@ -144,6 +206,25 @@ export const api = {
   remoteStatus: () => get('/api/remote/status'),
   remoteRotate: (name, scopes) => post('/api/remote/rotate', { name, scopes }),
   remoteRevoke: (name) => post('/api/remote/revoke', { name }),
+  // P0-2 / P0-4 / P1-A / P1-B: 动态调度、推荐规划、Git Worktree 对比与有界异构编排流水线
+  schedulerRank: (params = {}) => {
+    const q = new URLSearchParams(params).toString()
+    return get('/api/scheduler/rank' + (q ? '?' + q : ''))
+  },
+  schedulerPlan: (payload = {}) => post('/api/scheduler/plan', payload),
+  schedulerPrefs: () => get('/api/scheduler/prefs'),
+  schedulerSetPrefs: (prefs) => post('/api/scheduler/prefs', prefs || {}),
+  worktrees: () => get('/api/worktrees'),
+  worktreeInspect: (taskId) => get('/api/worktrees/inspect?task_id=' + encodeURIComponent(taskId)),
+  worktreeCompare: (taskA, taskB, blind = false) => post('/api/worktrees/compare', { task_a: taskA, task_b: taskB, blind: !!blind }),
+  worktreeArenaVote: (taskA, taskB, winner) => post('/api/worktrees/arena-vote', { task_a: taskA, task_b: taskB, winner }),
+  worktreeApply: (taskId, dryRun = false) => post('/api/worktrees/apply', { task_id: taskId, dry_run: !!dryRun }),
+  worktreeRemove: (taskId, deleteBranch = true) => post('/api/worktrees/remove', { task_id: taskId, delete_branch: !!deleteBranch }),
+  pipelines: (limit = 20) => get('/api/pipelines?limit=' + limit),
+  pipelineStatus: (runId) => get('/api/pipelines/status?run_id=' + encodeURIComponent(runId)),
+  pipelineRun: (payload) => post('/api/pipelines/run', payload || {}),
+  pipelineSave: (payload) => post('/api/pipelines/save', payload || {}),
+  pipelineDelete: (id) => post('/api/pipelines/delete', { id }),
   // 诊断
   netdiag: () => get('/api/netdiag'),
   installVerify: () => get('/api/install_verify'),

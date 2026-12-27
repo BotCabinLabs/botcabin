@@ -146,7 +146,7 @@ def main() -> None:
             import time as _bt
             _bt.sleep(90)
             try:
-                sent = _rc.dispatch_due()
+                sent = _rc.dispatch_due(allow_wake=True)
                 checkin_sent = [s for s in sent if "checkin" in s]
                 if checkin_sent:
                     import telemetry

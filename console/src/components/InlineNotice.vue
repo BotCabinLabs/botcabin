@@ -15,13 +15,15 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { track, pageKind, inferErrorMeta } from '../analytics.js'
 
 const props = defineProps({
   type: { type: String, default: 'error' },
   title: { type: String, default: '' },
   message: { type: String, default: '' },
+  code: { type: String, default: '' },
   actionText: { type: String, default: '' },
   dismissible: { type: Boolean, default: false },
 })
@@ -33,6 +35,34 @@ const icon = computed(() => {
   if (props.type === 'info') return 'info'
   return 'alert'
 })
+
+let lastSig = ''
+watch(
+  [() => props.type, () => props.title, () => props.message, () => props.code, () => props.actionText],
+  ([type, title, message, code, actionText]) => {
+    if (type !== 'error' || (!message && !title)) {
+      lastSig = ''
+      return
+    }
+    const sig = `${code || ''}|${title || ''}|${message || ''}|${actionText || ''}`
+    if (sig === lastSig) return
+    lastSig = sig
+    try {
+      const meta = inferErrorMeta(message || title, code)
+      track('ui_error', {
+        error_code: meta.error_code,
+        category: meta.category,
+        ui_state: 'inline',
+        screen: typeof location !== 'undefined'
+          ? pageKind(location.hash ? location.hash.replace(/^#/, '') : location.pathname)
+          : 'other',
+        retryable: !!actionText,
+        action: actionText ? 'retry' : undefined,
+      })
+    } catch { /* 统计失败不影响错误提示 */ }
+  },
+  { immediate: true }
+)
 </script>
 
 <style scoped>
@@ -46,11 +76,11 @@ const icon = computed(() => {
   background: rgb(var(--ink) / 0.025);
 }
 .notice.is-error {
-  border-color: oklch(63% 0.2 25 / 0.28);
+  border-color: var(--bad-line);
   background: var(--bad-soft);
 }
 .notice.is-warn {
-  border-color: oklch(76% 0.15 75 / 0.28);
+  border-color: var(--warn-line);
   background: var(--warn-soft);
 }
 .notice.is-info {

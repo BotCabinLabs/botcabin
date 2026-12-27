@@ -79,6 +79,86 @@
       }
     }
   },
+  "workbuddy-ai": {
+    "driver": "cdp",
+    "enabled": true,
+    "default": false,
+    "timeout": 600,
+    "model_prefix": "Hy4",
+    "description": "WorkBuddy AI 国际版通用任务(独立客户端/CDP 9224; 国际版独立账号，英文界面)",
+    "models": {
+      "named": {
+        "hy4flash": "Hy4 flash",
+        "hy4 flash": "Hy4 flash",
+        "免费": "Hy4 flash",
+        "kimi": "Kimi-K3.1-Pro",
+        "deepseek": "DeepSeek-V4-Pro",
+        "ds flash": "DeepSeek-V4.1-Flash",
+        "glm": "GLM-5.3",
+        "glm pro": "GLM-5.4",
+        "glm flash": "GLM-5.3-Flash",
+        "mimo": "Xiaomi MiMo-V2.6-Pro",
+        "step": "Step-5",
+        "minimax": "MiniMax-M4"
+      },
+      "tiers": {
+        "simple": [
+          "Hy4 flash",
+          "GLM-5.3-Flash",
+          "Space-Bunny"
+        ],
+        "medium": [
+          "DeepSeek-V4.1-Flash",
+          "Step-5",
+          "GLM-5.3"
+        ],
+        "complex": [
+          "DeepSeek-V4-Pro",
+          "Kimi-K3.1-Pro",
+          "Kimi-K2.8-Preview",
+          "GLM-5.2"
+        ]
+      },
+      "by_task": {
+        "code": [
+          "DeepSeek-V4-Pro",
+          "GLM-5.4"
+        ],
+        "writing": [
+          "Kimi-K3.1-Pro",
+          "GLM-5.4"
+        ],
+        "reasoning": [
+          "GLM-5.4",
+          "DeepSeek-V4-Pro"
+        ],
+        "extraction": [
+          "GLM-5.4",
+          "DeepSeek-V4.1-Flash"
+        ],
+        "long_context": [
+          "Kimi-K3.1-Pro",
+          "GLM-5.4"
+        ]
+      }
+    },
+    "limits": {
+      "input_chars": 100000,
+      "input_chars_kind": "hard_cap",
+      "measured": "",
+      "note": "输入框最多 100,000 字, 超出部分被静默截断(界面无提示); 路由按此拦截, 不截断发送",
+      "context_control": "两条路: 输入框「上下文用量圆环」→ 面板底部「上下文长度」单选; 或模型选择器悬浮模型行的信息卡 →「上下文窗口 ›」子菜单(300K / 600K / 960K 或 1M)。逐模型档位见 models_detail.context_tiers; 默认档 300K, 档位越高越费积分; 档位只对当前任务生效, 换模型/新建任务恢复默认档。BotCabin 已支持读取与切换。",
+      "thinking_control": "模型选择器悬浮模型行 → 信息卡「思考强度 ›」子菜单。逐模型: Hy4 / Hy4 flash 固定「高」; Xiaomi MiMo-V2.6-Pro 没有; 其余 2~5 档(低/中/高/超高/极致)。快速/均衡/极致 是自动档位, 卡上无此入口。BotCabin 已支持读取与切换。",
+      "context_verified": {
+        "model": "Hy4 flash",
+        "ok_chars": 99000,
+        "ok_tokens": 88612,
+        "tested_at": "",
+        "method": "needle",
+        "note": "受输入框上限所限只验证到 99,000 字"
+      }
+    }
+  },
   "codebuddy": {
     "driver": "cb",
     "enabled": true,

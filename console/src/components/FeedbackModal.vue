@@ -61,6 +61,7 @@ import { nextTick, ref, watch, onUnmounted } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api.js'
 import { toast } from '../feedback.js'
+import { track } from '../analytics.js'
 
 const props = defineProps({ open: { type: Boolean, default: false } })
 const emit = defineEmits(['close'])
@@ -97,6 +98,22 @@ function fullText() {
   return `【${kind.value}】\n${desc}\n\n--- 诊断信息（已脱敏）---\n${d}`
 }
 
+const KIND_CAT = {
+  '问题反馈': 'bug',
+  '功能建议': 'feature',
+  '使用体验': 'ux',
+  '其他': 'other',
+}
+let submittedThisOpen = false
+function trackFeedbackOnce() {
+  if (submittedThisOpen) return
+  submittedThisOpen = true
+  track('feedback_submit', {
+    category: KIND_CAT[kind.value] || 'other',
+    has_diagnostic: !!(diag.value && diag.value.text),
+  })
+}
+
 async function copyAll() {
   const s = fullText()
   let ok = false
@@ -120,6 +137,7 @@ async function copyAll() {
   }
   copied.value = ok
   if (ok) {
+    trackFeedbackOnce()
     toast('反馈内容已复制，可到 GitHub 提交时粘贴', 'success')
     clearTimeout(copyTimer)
     copyTimer = setTimeout(() => { copied.value = false }, 4000)
@@ -129,6 +147,7 @@ async function copyAll() {
 }
 
 function openGithub() {
+  trackFeedbackOnce()
   const url = (diag.value && diag.value.issues_url)
     || 'https://github.com/haruki3rd/botcabin/issues/new/choose'
   window.open(url, '_blank', 'noopener,noreferrer')
@@ -159,6 +178,7 @@ function onKey(e) {
 
 watch(() => props.open, async (v) => {
   if (v) {
+    submittedThisOpen = false
     lastActive = document.activeElement
     document.body.style.overflow = 'hidden'
     document.addEventListener('keydown', onKey)

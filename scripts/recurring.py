@@ -31,6 +31,14 @@ FIRED = ROOT / "data" / "recurring_fired.json"
 # 风控信号, 立即冻结该 agent 的周期派发(默认 24h), 避免升级为账号风险
 FREEZE_FILE = ROOT / "data" / "recurring_freeze.json"
 GLOBAL_THROTTLE_S = 1.0  # 全局派发最小间隔(上游限速安全)
+# 2026-12-26: 「客户端已在运行但无调试口」(running_not_ready/already_running) 不会
+# 自愈, 最多重试 3 次后当天停止探测(旧逻辑按最长 15min 退避整天重试; 12-25 实测
+# 豆包 24h 失败 15 次)。用户重新打开应用/手动签到仍会走 clear_checkin_retry 解除。
+CHECKIN_RUNNING_NOT_READY_MAX_RETRIES = 3
+# 2026-12-27: 豆包/豆包工作上游返回 710010702「系统错误」(not_checked_all_queries)
+# 属临时性上游/账号侧拒绝：30 分钟后有界重试 2 次，避免当天无限空转，也不放弃偶发恢复。
+CHECKIN_UPSTREAM_ERR_MAX_RETRIES = 2
+CHECKIN_UPSTREAM_RETRY_DELAY_S = 1800.0
 
 _lock = threading.RLock()
 _tmp_seq = itertools.count(1)
@@ -108,6 +116,40 @@ def _unmark_fired(key: str) -> None:
         if key in f:
             f.discard(key)
             _atomic_write_json(FIRED, sorted(f)[-500:], indent=0)
+
+
+def _claim_window(key: str) -> bool:
+    """跨进程原子认领窗口：返回 True 表示本进程抢到；已认领/被占用返回 False。"""
+    if not key:
+        return False
+    h = None
+    try:
+        import desk_lock
+        h = desk_lock.try_file_lock(FIRED.with_name(FIRED.name + ".claim.lock"))
+        if h is None:
+            return False
+        with _lock:
+            f = _fired()
+            if key in f:
+                return False
+            f.add(key)
+            _atomic_write_json(FIRED, sorted(f)[-500:], indent=0)
+        return True
+    except Exception:
+        with _lock:
+            f = _fired()
+            if key in f:
+                return False
+            f.add(key)
+            _atomic_write_json(FIRED, sorted(f)[-500:], indent=0)
+            return True
+    finally:
+        if h not in (None, True):
+            try:
+                import desk_lock
+                desk_lock.release_file_lock(h)
+            except Exception:
+                pass
 
 
 def _frozen(agent: str | None) -> str | None:
@@ -188,35 +230,64 @@ CHECKIN_SPECS = [
     ("trae", "Trae CN",
      "每日签到 +100 积分；客户端原生 IPC 通道"),
     ("doubao", "豆包",
-     "每日签到领额度奖励；后台静默执行，客户端未开时打开后自动补签"),
+     "每日签到领额度奖励；后台静默执行，未打开时最小化唤醒自动补签"),
     ("doubaowork", "豆包工作",
-     "每日签到领 200 额度；后台静默执行，客户端未开时打开后自动补签"),
+     "每日签到领 200 额度；后台静默执行，未打开时最小化唤醒自动补签"),
 ]
 
 
 def _log_checkin(agent: str, result: dict) -> None:
-    """签到结果台账(控制台/排障读取口), 只留最近 60 条。"""
-    log = _read_json(CHECKIN_LOG, [])
-    if not isinstance(log, list):
-        log = []
-    log.append({"agent": agent, "ts": time.time(),
-                "ok": bool(result.get("ok")),
-                "already": bool(result.get("already")),
-                "via": result.get("via") or result.get("clicked") or "ui",
-                "detail": {k: result[k] for k in
-                           ("date", "streak", "reward", "credit", "credits",
-                            "after", "note", "error")
-                           if k in result}})
-    CHECKIN_LOG.write_text(json.dumps(log[-60:], ensure_ascii=False, indent=1),
-                           encoding="utf-8")
+    """签到结果台账(控制台/排障读取口), 只留最近 60 条；原子写并保护今日最新记录。"""
+    now_ts = time.time()
+    entry = {"agent": agent, "ts": now_ts,
+             "ok": bool(result.get("ok")),
+             "already": bool(result.get("already")),
+             "via": result.get("via") or result.get("clicked") or "ui",
+             "detail": {k: result[k] for k in
+                        ("date", "streak", "reward", "credit", "credits",
+                         "after", "note", "error", "err", "code", "msg",
+                         "woke", "launched",
+                         "wake_seconds", "skip_reason", "launch_left_running")
+                        if k in result}}
+    with _lock:
+        log = _read_json(CHECKIN_LOG, [])
+        if not isinstance(log, list):
+            log = []
+        log.append(entry)
+        keep = log[-60:]
+        today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+        latest_today = {}
+        for e in log:
+            if not isinstance(e, dict):
+                continue
+            try:
+                day = time.strftime("%Y-%m-%d", time.localtime(
+                    float(e.get("ts") or 0)))
+            except (TypeError, ValueError):
+                continue
+            if day == today and e.get("agent"):
+                latest_today[str(e.get("agent"))] = e
+        keep_ids = {id(x) for x in keep}
+        extras = [e for e in latest_today.values() if id(e) not in keep_ids]
+        if extras:
+            keep = keep + extras
+        _atomic_write_json(CHECKIN_LOG, keep, indent=1)
 
 
-def dispatch_due(now: float | None = None) -> list:
+def auto_wake_allowed() -> bool:
+    """自动唤醒签到总开关（默认开；可用环境变量关闭，便于离线/排障）。"""
+    v = str(os.environ.get("BOTCABIN_AUTO_WAKE_CHECKIN", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no", "disable")
+
+
+def dispatch_due(now: float | None = None, allow_wake: bool = False) -> list:
     """到期即派发(worker 线程调用);返回派发 task_id 列表。
 
     签到直连通道(2026-12-01): id 以 checkin- 开头的任务不走聊天派发
     (零额度零思考时间), 直接 ui_checkin(接口型优先, UI 点击兜底),
     结果记 checkin_log + health 台账。聊天派发保留给普通任务。
+    beta.4 新增 allow_wake(worker=True): 客户端未运行且已安装+登录确认时
+    最小化拉起后再签（checkin_wake），不在默认调用里启用以免离线/排障误拉起。
     风控三件套(自 workbuddy-tasks 吸收): ①全局 ≥1s 节流 ②风控冻结期
     全部跳过 ③派发后记 fired/last_run 防重。
     """
@@ -230,10 +301,12 @@ def dispatch_due(now: float | None = None) -> list:
             if it.get("windows"):
                 _mark_fired(_wkey(it, now) or "")
             continue
-        # 窗口模式: 先记 fired(触发即去重,失败走重试由错误分类决定)
-        wkey = _wkey(it, now or time.time()) if it.get("windows") else None
-        if wkey:
-            _mark_fired(wkey)
+        # 窗口模式: 跨进程原子认领窗口后再派发；已被另一进程认领则跳过。
+        wkey = None
+        if it.get("windows"):
+            wkey = _wkey(it, now or time.time())
+            if not wkey or not _claim_window(wkey):
+                continue
         elif now is None:
             now = time.time()
         gap = time.time() - _last_dispatch_ts
@@ -247,9 +320,25 @@ def dispatch_due(now: float | None = None) -> list:
             try:
                 import desk_lock
                 import ui_checkin as uc
-                # 定时签到用安静模式(不抢用户焦点)并占用桌面锁, 不与任务并发
-                with desk_lock.hold(agent):
+                # 定时签到用安静模式(不抢用户焦点)并占用桌面锁, 不与任务并发；
+                # 短等待避免长任务占桌时 worker 被阻塞 30s；超时按可重试处理。
+                with desk_lock.hold(agent, timeout=5.0):
                     r = uc.ui_checkin(agent, quiet=True)
+                    _err0 = str(r.get("error") or r.get("err")
+                                or r.get("reason") or "").lower()
+                    _wake_ok = (allow_wake and auto_wake_allowed()
+                                and bool(it.get("auto_wake", True))
+                                and not r.get("ok")
+                                and ("not_running" in _err0
+                                     or "quiet_unsupported" in _err0))
+                    if _wake_ok:
+                        try:
+                            import checkin_wake as _cw
+                            r = _cw.wake_and_checkin(agent)
+                        except Exception as _we:
+                            r = {"ok": False, "woke": False, "launched": False,
+                                 "error": "wake_exc:%s" % str(_we)[:120],
+                                 "detail": r}
             except Exception as e:
                 r = {"ok": False, "error": str(e)[:120]}
             if not r.get("ok"):
@@ -258,12 +347,25 @@ def dispatch_due(now: float | None = None) -> list:
                 # 签到只认专用通道(API/IPC)的服务端终态; 失败如实落账,
                 # 不再自动烧一轮 LLM。用户可从控制台看到原因并手动处理。
                 dedicated = r
+                _flat = {}
+                if isinstance(dedicated, dict):
+                    for _k in ("woke", "launched", "wake_seconds",
+                               "skip_reason", "launch_left_running",
+                               "code", "err"):
+                        if _k in dedicated:
+                            _flat[_k] = dedicated[_k]
+                    _det = dedicated.get("detail")
+                    if isinstance(_det, dict):
+                        for _k in ("woke", "launched", "wake_seconds",
+                                   "skip_reason", "launch_left_running"):
+                            if _k not in _flat and _k in _det:
+                                _flat[_k] = _det[_k]
                 r = {"ok": False, "via": "dedicated_failed",
                      "error": str(dedicated.get("error")
                                   or dedicated.get("err")
                                   or dedicated.get("reason")
                                   or "checkin failed")[:160],
-                     "detail": dedicated}
+                     "detail": dedicated, **_flat}
             _log_checkin(agent, r)
             try:
                 import agent_errors as ae
@@ -278,9 +380,24 @@ def dispatch_due(now: float | None = None) -> list:
             # 永久记为已触发; 撤回 fired 并 60s 后重试，等用户打开应用后
             # 自动补签(否则 Trae/豆包 打开后也不会再签)。
             err_txt = str(r.get("error") or "").lower()
-            retryable = (not r.get("ok")
-                         and ("not_running" in err_txt
-                              or "quiet_unsupported" in err_txt))
+            upstream_err = any(k in err_txt for k in (
+                "not_checked_all_queries", "get_fail_all_queries", "710010702"))
+            retryable = (not r.get("ok") and any(
+                k in err_txt for k in (
+                    "not_running", "quiet_unsupported", "login_required",
+                    "login_unknown", "launch_failed", "launch_not_ready",
+                    "running_not_ready", "desk_busy", "desk_lock",
+                    "等待桌面锁", "桌面锁")))
+            # 2026-12-26: running_not_ready(已在运行无调试口) 不会自愈, 有界重试;
+            # 超限后不撤回 fired, 当天不再每 15 分钟空转。
+            if retryable and "running_not_ready" in err_txt:
+                if int(it.get("retry_count") or 0) >= CHECKIN_RUNNING_NOT_READY_MAX_RETRIES:
+                    retryable = False
+            # 2026-12-27: 上游 710010702 系统错误有界重试 2 次（30min 间隔）
+            upstream_retry = (not r.get("ok")) and upstream_err
+            if upstream_retry and int(it.get("retry_count") or 0) >= CHECKIN_UPSTREAM_ERR_MAX_RETRIES:
+                upstream_retry = False
+            retryable = retryable or upstream_retry
             if retryable and wkey:
                 _unmark_fired(wkey)
             attempt_ts = time.time()
@@ -291,12 +408,16 @@ def dispatch_due(now: float | None = None) -> list:
                     if retryable:
                         # 退避: 60s → 120s → 240s → 480s → 最长 15min, 避免
                         # 客户端整天没开时每 60s 反复探测/刷失败日志;
+                        # 上游系统错误使用 30min 固定起步退避;
                         # 用户点「打开应用」会 clear_checkin_retry 立即触发。
                         prev_n = int(x.get("retry_count") or 0)
                         delay = min(900, 60 * (2 ** min(prev_n, 4)))
+                        if upstream_err:
+                            delay = max(delay, CHECKIN_UPSTREAM_RETRY_DELAY_S)
                         x["retry_after_ts"] = attempt_ts + delay
                         x["retry_count"] = prev_n + 1
-                        x["last_retry_reason"] = r.get("error") or "not_running"
+                        x["last_retry_reason"] = (r.get("error") or r.get("err")
+                                                  or ("upstream_system_error" if upstream_err else "not_running"))
                     else:
                         x.pop("retry_after_ts", None)
                         x.pop("retry_count", None)
@@ -487,7 +608,11 @@ def dispatch_task_schedules(now: float | None = None) -> list:
             continue
         sched["runs"] = int(sched.get("runs") or 0) + 1
         sched["last_run_ts"] = now
-        sched["next_run_ts"] = now + float(sched.get("interval_min") or 1) * 60
+        try:
+            import schedule_text as _st
+            sched["next_run_ts"] = _st.next_run_ts(sched, now)
+        except Exception:
+            sched["next_run_ts"] = now + float(sched.get("interval_min") or 1) * 60
         sched["state"] = "active"
         if sched.get("max_runs") is not None and \
                 sched["runs"] >= int(sched["max_runs"]):
@@ -525,10 +650,18 @@ class RecurringWorker(threading.Thread):
                 _n = _ts.expire_stale_awaiting(24.0)
                 if _n:
                     _dbg("expire_stale_awaiting: %d cancelled" % _n)
+                try:
+                    import task_queue as _tq
+                    _nq = _tq.expire_stale_confirm(24.0)
+                    if _nq:
+                        _dbg("expire_stale_confirm: %d closed" % _nq)
+                except Exception:
+                    pass
             except Exception:
                 pass
             try:
-                for tid in dispatch_due():
+                # beta.4: 生产 worker 允许在已安装+已登录时最小化唤醒客户端签到
+                for tid in dispatch_due(allow_wake=True):
                     _dbg("recurring dispatched: %s" % tid)
             except Exception as e:
                 _dbg("recurring worker error: %s" % str(e)[:120])
@@ -603,20 +736,36 @@ def reconcile_checkin_retries(now: float | None = None) -> dict:
 
 
 def clear_checkin_retry(agent: str) -> bool:
-    """应用刚被用户打开: 清掉该执行体签到的 60s 退避, 让 worker 下轮重试。"""
+    """应用刚被用户打开: 清掉该执行体签到的退避, 并重开当日窗口让 worker 下轮重试。
+
+    2026-12-26 L6: 有界重试耗尽后当天窗口仍是 fired(不撤回), 之前这里只清
+    retry 字段不清 FIRED, 用户重新打开应用也无法自动补签; 现一并撤回今日 fired 键。
+    """
     rid = "checkin-%s" % str(agent or "")
+    ts_now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(ts_now))
     items = load()
     changed = False
+    fired_changed = False
+    fired = _fired()
     for x in items:
-        if x.get("id") == rid and (
-                "retry_after_ts" in x or "retry_count" in x):
+        if x.get("id") != rid:
+            continue
+        if "retry_after_ts" in x or "retry_count" in x:
             x.pop("retry_after_ts", None)
             x.pop("retry_count", None)
             x.pop("last_retry_reason", None)
             changed = True
+        for w in x.get("windows") or []:
+            key = "%s:%s:%s" % (rid, day, w)
+            if key in fired:
+                fired.discard(key)
+                fired_changed = True
+    if fired_changed:
+        FIRED.write_text(json.dumps(sorted(fired)[-500:], indent=0), encoding="utf-8")
     if changed:
         save(items)
-    return changed
+    return changed or fired_changed
 
 
 def mark_checkin_done(agent: str, now: float | None = None) -> bool:
@@ -692,6 +841,7 @@ def preset_checkin() -> int:
             continue
         items.append({"id": rid, "text": text, "agent": ag,
                       "interval_min": 1440, "enabled": True,
+                      "auto_wake": True,
                       "windows": ["10:31"], "jitter_min": 15,
                       "last_run_ts": 0, "runs": 0})
         added += 1
@@ -719,7 +869,8 @@ def checkin_overview() -> list:
         it = by_id.get("checkin-%s" % agent)
         enabled = bool(it.get("enabled", True)) if it else True
         out.append({"agent": agent, "label": label, "note": note,
-                    "enabled": enabled})
+                    "enabled": enabled,
+                    "auto_wake": bool((it or {}).get("auto_wake", True))})
     return out
 
 
@@ -784,7 +935,7 @@ def main() -> None:
                 import telemetry
                 telemetry.notify(
                     "BotCabin · 每日自动签到已开启",
-                    "WB/Trae/豆包 每日 10:31 后自动签到攒额度(直连通道);"
+                    "WB/Trae/豆包/豆包工作 每日 10:31 后自动签到攒额度(直连通道);"
                     "控制台可关闭(recurring list/remove)")
             except Exception:
                 pass
@@ -809,7 +960,7 @@ def main() -> None:
     elif cmd == "due":
         print(json.dumps(due_items(), ensure_ascii=False, indent=1))
     elif cmd == "run-once":
-        print("dispatched:", dispatch_due())
+        print("dispatched:", dispatch_due(allow_wake=True))
     else:
         print(__doc__)
 

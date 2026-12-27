@@ -176,16 +176,55 @@ def heartbeat_once(server: str, token: str) -> dict:
     return resp_json
 
 
+_NOTIFY_LOCK = threading.Lock()
+_NOTIFY_SEEN: dict = {}
+_NOTIFY_GAP = 600.0       # 同文案 10 分钟内只弹一次
+_NOTIFY_HOURLY_CAP = 20   # 进程内每小时最多 20 条气泡(防连续失败刷屏)
+_NOTIFY_WINDOW = [0.0, 0]  # [window_start, count]
+_NOTIFY_PATH_RE = re.compile(
+    r"[A-Za-z]:[\\/][^\s]*|\\\\[^\s]*|(?:[\w.\-]+/){2,}[\w.\-]+"
+)
+
+
+def _sanitize_notify_text(text: str, limit: int = 100) -> str:
+    """气泡文案脱敏: 抹掉本机路径、换掉引号(防 PowerShell 命令字符串被截断/注入)、
+    折叠空白并截断。"""
+    s = _NOTIFY_PATH_RE.sub("…", str(text or ""))
+    s = s.replace("'", "’").replace('"', "”")
+    s = " ".join(s.split())
+    if len(s) > limit:
+        s = s[:limit - 1] + "…"
+    return s
+
+
 def notify(title: str, message: str) -> None:
-    """Windows 气泡提醒,尽力而为,失败静默(非 Windows 直接跳过)。"""
+    """Windows 气泡提醒,尽力而为,失败静默(非 Windows 直接跳过)。
+
+    通知卫生(2026-12-26): 调用方直接拼文案, 之前无任何去重/限频/转义 ——
+    2026-12-20 跟进 worker 反复失败时曾连弹数十条 "积分不足"。
+    现在统一在这里做文案脱敏 + 同文案 10 分钟去重 + 每小时上限 20 条。
+    """
     if sys.platform != "win32":
         return
+    t = _sanitize_notify_text(title, 60) or "BotCabin"
+    m = _sanitize_notify_text(message, 100)
+    now = time.time()
+    with _NOTIFY_LOCK:
+        prev = _NOTIFY_SEEN.get((t, m))
+        if prev is not None and now - prev < _NOTIFY_GAP:
+            return
+        if now - _NOTIFY_WINDOW[0] >= 3600.0:
+            _NOTIFY_WINDOW[0], _NOTIFY_WINDOW[1] = now, 0
+        if _NOTIFY_WINDOW[1] >= _NOTIFY_HOURLY_CAP:
+            return
+        _NOTIFY_WINDOW[1] += 1
+        _NOTIFY_SEEN[(t, m)] = now
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms;"
         "Add-Type -AssemblyName System.Drawing;"
         "$n=New-Object System.Windows.Forms.NotifyIcon;"
         "$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;"
-        f"$n.ShowBalloonTip(10000,'{title}','{message}','Info');"
+        f"$n.ShowBalloonTip(10000,'{t}','{m}','Info');"
         "Start-Sleep -Seconds 12;$n.Dispose()"
     )
     try:
@@ -195,6 +234,13 @@ def notify(title: str, message: str) -> None:
         )
     except Exception:
         pass
+
+
+def _reset_notify_state_for_tests() -> None:
+    """测试专用: 清空进程内气泡去重/限流状态。"""
+    with _NOTIFY_LOCK:
+        _NOTIFY_SEEN.clear()
+        _NOTIFY_WINDOW[0], _NOTIFY_WINDOW[1] = 0.0, 0
 
 
 def _maybe_notify_reconnect(payload: dict) -> None:

@@ -757,90 +757,97 @@ async def _doubao_send_async(text: str, timeout: float,
         finished_ok = False
         judge = result_judge.TurnJudge(waiting_threshold=1, stable_threshold=3,
                                        check_candidate_markers=False)
-        while time.time() < deadline:
-            await asyncio.sleep(1.5)
-            if _stop_event().is_set():
-                jr = judge.observe({"aborted": True, "streaming": False,
-                                    "candidate_text": best})
-                if jr.get("status") == "stopped":
-                    err = RuntimeError("豆包本轮已被手动终止输出")
-                    err.stopped = True
-                    err.partial_text = jr.get("text") or ""
-                    raise err
-            # ① fiber 直读(magpie doubao-work 移植): 必须看到**本轮新助手消息**
-            #    (新 mid 或 receive_message 数量增加)才验 finished; 旧消息即使
-            #    finished=true 也不能当本轮回复, 否则会在豆包仍生成时提前返回,
-            #    下个任务 new_chat 就踩在仍在运行的任务上(S1/现场所见)。
-            import os as _os
-            try:
-                fv = await call("Runtime.evaluate", {"expression": FIBER_READ,
-                                                     "returnByValue": True})
-                fd = json.loads(fv or "{}")
-            except Exception:
-                fd = {}
-            if fd.get("text") is not None and not fd.get("noMsg"):
-                txt = fd["text"]
-                if "额度已用完" in txt:
-                    jr = judge.observe({
-                        "streaming": False,
-                        "error": "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)"})
-                    if jr.get("status") == "failed":
-                        raise RuntimeError(
-                            "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)")
-                mid_now = fd.get("mid") or ""
-                count_now = int(fd.get("count") or 0)
-                new_msg = bool((mid_now and mid_now != pre_mid)
-                               or (count_now > pre_count))
-                elapsed = time.time() - sent_at
-                if new_msg and txt.strip() and fd.get("finished") \
-                        and elapsed > 1.0:
-                    jr = judge.observe(_doubao_turn_snapshot(
-                        "", final=txt, streaming=False))
-                    if jr.get("status") == "done":
-                        best = jr.get("text") or txt
-                        finished_ok = True
-                        _dbg_doubao(
-                            "fiber collect: %d chars (finished, new-message)"
-                            % len(best))
-                        break
-                if new_msg and txt.strip():
-                    best = txt  # 流式中,持续刷新
-                    judge.observe(_doubao_turn_snapshot(txt, streaming=True))
+        try:
+            import desk_lock as _dl_w
+            _wait_cm = _dl_w.wait_scope()
+        except Exception:
+            import contextlib as _cl_w
+            _wait_cm = _cl_w.nullcontext()
+        with _wait_cm:
+            while time.time() < deadline:
+                await asyncio.sleep(1.5)
+                if _stop_event().is_set():
+                    jr = judge.observe({"aborted": True, "streaming": False,
+                                        "candidate_text": best})
+                    if jr.get("status") == "stopped":
+                        err = RuntimeError("豆包本轮已被手动终止输出")
+                        err.stopped = True
+                        err.partial_text = jr.get("text") or ""
+                        raise err
+                # ① fiber 直读(magpie doubao-work 移植): 必须看到**本轮新助手消息**
+                #    (新 mid 或 receive_message 数量增加)才验 finished; 旧消息即使
+                #    finished=true 也不能当本轮回复, 否则会在豆包仍生成时提前返回,
+                #    下个任务 new_chat 就踩在仍在运行的任务上(S1/现场所见)。
+                import os as _os
+                try:
+                    fv = await call("Runtime.evaluate", {"expression": FIBER_READ,
+                                                         "returnByValue": True})
+                    fd = json.loads(fv or "{}")
+                except Exception:
+                    fd = {}
+                if fd.get("text") is not None and not fd.get("noMsg"):
+                    txt = fd["text"]
+                    if "额度已用完" in txt:
+                        jr = judge.observe({
+                            "streaming": False,
+                            "error": "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)"})
+                        if jr.get("status") == "failed":
+                            raise RuntimeError(
+                                "豆包额度已用完(订阅配额耗尽, 429 语义, 按北京时间重置)")
+                    mid_now = fd.get("mid") or ""
+                    count_now = int(fd.get("count") or 0)
+                    new_msg = bool((mid_now and mid_now != pre_mid)
+                                   or (count_now > pre_count))
+                    elapsed = time.time() - sent_at
+                    if new_msg and txt.strip() and fd.get("finished") \
+                            and elapsed > 1.0:
+                        jr = judge.observe(_doubao_turn_snapshot(
+                            "", final=txt, streaming=False))
+                        if jr.get("status") == "done":
+                            best = jr.get("text") or txt
+                            finished_ok = True
+                            _dbg_doubao(
+                                "fiber collect: %d chars (finished, new-message)"
+                                % len(best))
+                            break
+                    if new_msg and txt.strip():
+                        best = txt  # 流式中,持续刷新
+                        judge.observe(_doubao_turn_snapshot(txt, streaming=True))
+                    if _os.environ.get("DB_POLL_DEBUG"):
+                        print("[poll] fiber len=%d fin=%s new=%s mid=%s count=%d elapsed=%.0f"
+                              % (len(txt), fd.get("finished"), new_msg,
+                                 mid_now[-8:], count_now, elapsed), flush=True)
+                    continue
+                # ② 兜底: innerText 尾部+稳定判停(旧版本)
+                try:
+                    await call("Runtime.evaluate", {"expression": _CONFIRM_JS,
+                                                    "returnByValue": True})
+                except Exception:
+                    pass
+                tail = str(await call("Runtime.evaluate", {
+                    "expression": "document.body.innerText.slice(-800)",
+                    "returnByValue": True}) or "")
                 if _os.environ.get("DB_POLL_DEBUG"):
-                    print("[poll] fiber len=%d fin=%s new=%s mid=%s count=%d elapsed=%.0f"
-                          % (len(txt), fd.get("finished"), new_msg,
-                             mid_now[-8:], count_now, elapsed), flush=True)
-                continue
-            # ② 兜底: innerText 尾部+稳定判停(旧版本)
-            try:
-                await call("Runtime.evaluate", {"expression": _CONFIRM_JS,
-                                                "returnByValue": True})
-            except Exception:
-                pass
-            tail = str(await call("Runtime.evaluate", {
-                "expression": "document.body.innerText.slice(-800)",
-                "returnByValue": True}) or "")
-            if _os.environ.get("DB_POLL_DEBUG"):
-                print("[poll] fallback tail=%d best=%d stable=%d"
-                      % (len(tail), len(best), stable), flush=True)
-            busy = any(b in tail for b in busy_marks)
-            cand_tail = tail if (tail and tail != pre_tail) else ""
-            if cand_tail and len(cand_tail) > len(best):
-                best = cand_tail
-            jr = judge.observe(_doubao_turn_snapshot(
-                cand_tail, streaming=busy))
-            if len(tail) == last_len and busy:
-                stable = 0  # 排队/思考期长度不变≠完成
-            elif len(tail) == last_len:
-                stable += 1
-            else:
-                stable = 0
-            last_len = len(tail)
-            if jr.get("status") == "done" and best and best != pre_tail \
-                    and time.time() - sent_at > 15:
-                best = jr.get("text") or best
-                finished_ok = True
-                break
+                    print("[poll] fallback tail=%d best=%d stable=%d"
+                          % (len(tail), len(best), stable), flush=True)
+                busy = any(b in tail for b in busy_marks)
+                cand_tail = tail if (tail and tail != pre_tail) else ""
+                if cand_tail and len(cand_tail) > len(best):
+                    best = cand_tail
+                jr = judge.observe(_doubao_turn_snapshot(
+                    cand_tail, streaming=busy))
+                if len(tail) == last_len and busy:
+                    stable = 0  # 排队/思考期长度不变≠完成
+                elif len(tail) == last_len:
+                    stable += 1
+                else:
+                    stable = 0
+                last_len = len(tail)
+                if jr.get("status") == "done" and best and best != pre_tail \
+                        and time.time() - sent_at > 15:
+                    best = jr.get("text") or best
+                    finished_ok = True
+                    break
         if not finished_ok:
             jr = result_judge.timeout_result(best)
             if jr.get("status") == "uncertain" and (jr.get("text") or best):
@@ -2192,6 +2199,27 @@ _CHECKIN_JS = r"""
 """
 
 
+def _annotate_server_code(res: dict) -> dict:
+    """签到接口全部尝试返回同一服务端 code 时，把 code 提到顶层便于 UI/台账识别。"""
+    if not isinstance(res, dict) or res.get("ok"):
+        return res
+    tries = res.get("tries")
+    if not isinstance(tries, list) or not tries:
+        return res
+    codes = []
+    for t in tries:
+        if isinstance(t, dict) and t.get("code") is not None:
+            try:
+                codes.append(int(t["code"]))
+            except (TypeError, ValueError):
+                pass
+    if codes and len(set(codes)) == 1 and res.get("code") is None:
+        res["code"] = codes[0]
+        if not res.get("msg"):
+            res["msg"] = "系统错误" if codes[0] == 710010702 else "server_error"
+    return res
+
+
 async def _checkin_async() -> dict:
     import websockets
     url = _chat_url()
@@ -2233,9 +2261,10 @@ async def _checkin_async() -> dict:
         res = (r.get("result") or {}).get("result", {})
         raw = res.get("value")
         try:
-            return json.loads(raw) if raw else {"ok": False, "err": "empty"}
+            res = json.loads(raw) if raw else {"ok": False, "err": "empty"}
         except (ValueError, TypeError):
             return {"ok": False, "err": "bad_json", "raw": str(raw)[:200]}
+        return _annotate_server_code(res)
 
 
 def _checkin_api_only() -> dict:
@@ -2271,6 +2300,28 @@ def checkin(quiet: bool = False) -> dict:
             ensure_doubao()
         if quiet:
             r = _checkin_api_only()
+            err_txt = str(r.get("err") or r.get("error") or "").lower()
+            # 2026-12-27: 安静接口复用页面旧 query/a_bogus 失败(710010702/未查到)时，
+            # 改用 CDP 后台可信点击走 App 自己的新签名请求（不置前/不抢焦点）。
+            # 页面对真请求给出明确服务端 code 时以页面结果为准。
+            if (not r.get("ok")) and any(m in err_txt for m in (
+                    "not_checked_all_queries", "get_fail_all_queries",
+                    "no_alice_entries", "710010702", "bad_json", "empty")):
+                try:
+                    import doubao_ui_checkin
+                    ui = asyncio.run(doubao_ui_checkin.run_async(
+                        _chat_url(), process_image=_pf().process_image,
+                        allow_foreground=False))
+                    if isinstance(ui, dict) and (
+                            ui.get("ok") or ui.get("code") not in (None, 0)):
+                        ui.setdefault("via", ui.get("via") or "cdp_click")
+                        ui["api_first"] = r
+                        _dbg_doubao("checkin(quiet) api_failed -> ui %s" % ui)
+                        return ui
+                    if isinstance(ui, dict):
+                        r["ui_fallback"] = ui
+                except Exception as exc:
+                    r["ui_fallback_err"] = str(exc)[:100]
             _dbg_doubao("checkin(quiet) -> %s" % r)
             return r
         ui = None

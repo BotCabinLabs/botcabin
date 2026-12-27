@@ -2,6 +2,6 @@
 // 非系统盘（D: 之后）的绝对路径也折叠目录，只保留文件名。
 export function maskPaths(value) {
   return String(value ?? '')
-    .replace(/[A-Z]:\\Users\\[^\\\s]+/gi, '~')
-    .replace(/\b[D-Z]:\\(?:[^\\\r\n]+\\)+/gi, '~\\')
+    .replace(/[A-Z]:\\(?:\\)?Users\\(?:\\)?[^\\\s'"]+/gi, '~')
+    .replace(/\b[D-Z]:\\(?:\\)?(?:[^\\\r\n'"]+\\(?:\\)?)+/gi, '~\\')
 }

@@ -18,7 +18,7 @@
         <i :style="{ width: (step / stepMeta.length * 100) + '%' }"></i>
       </div>
 
-      <div class="wl-content">
+      <div class="wl-content" :class="{ 'wl-content-setup': step === 2 }">
         <div v-if="loading && !summary" class="glass p-5">
           <SkeletonBlock :rows="6" />
         </div>
@@ -62,7 +62,7 @@
       </section>
 
       <!-- 2. 环境与执行体扫描 -->
-      <section v-else-if="step === 2" class="wl-card">
+      <section v-else-if="step === 2" class="wl-card wl-setup-card">
         <div class="wl-card-head">
           <div>
             <h2>环境与 AI 应用检查</h2>
@@ -77,250 +77,176 @@
                         action-text="重试" @action="rescan" />
         </div>
 
-        <div class="wl-section-label">本机基础检查</div>
-        <div class="wl-checks">
-          <div v-for="c in summary.checks || []" :key="c.key" class="wl-check"
-               :class="{ bad: !c.ok }">
-            <span class="wl-check-ic"><AppIcon :name="checkIcon(c.key)" :size="15" /></span>
-            <span class="wl-check-main">
-              <b>{{ c.label }}</b>
-              <small>{{ c.detail || '—' }}</small>
-            </span>
-            <span class="wl-dot" :class="c.ok ? 'g' : 'r'">{{ c.ok ? '✓' : '!' }}</span>
-          </div>
-        </div>
-
-        <div class="wl-section-label">
-          AI 应用
-          <span class="wl-count">{{ readyCount }} / {{ (summary.agents || []).length }} 可用</span>
-        </div>
-        <div class="wl-agents">
-          <article v-for="a in summary.agents || []" :key="a.name" class="wl-agent"
-                   :class="['st-' + a.state, 'lg-' + (a.login_state || 'unknown')]"
-                   :title="stateDesc(a)">
-            <div class="wl-agent-top">
-              <span class="wl-app-ic" aria-hidden="true">
-                <img v-if="agentIconSrc(a.name)" :src="agentIconSrc(a.name)" alt="" />
-                <AppIcon v-else name="bot" :size="16" />
-              </span>
-              <div class="wl-agent-name">
-                <b>{{ a.label }}</b>
-                <small v-if="a.version">v{{ a.version }}</small>
+        <div class="wl-setup-grid">
+          <div class="wl-setup-main">
+            <div class="wl-section-label">本机基础检查</div>
+            <div class="wl-checks">
+              <div v-for="c in summary.checks || []" :key="c.key" class="wl-check"
+                   :class="{ bad: !c.ok }">
+                <span class="wl-check-ic"><AppIcon :name="checkIcon(c.key)" :size="15" /></span>
+                <span class="wl-check-main">
+                  <b>{{ c.label }}</b>
+                  <small>{{ c.detail || '—' }}</small>
+                </span>
+                <span class="wl-dot" :class="c.ok ? 'g' : 'r'">{{ c.ok ? '✓' : '!' }}</span>
               </div>
-              <span class="wl-state-pill"
-                    :class="['st-' + a.state, 'lg-' + (a.login_state || 'unknown')]">
-                {{ stateLabel(a) }}</span>
-              <span v-if="a.default && a.state === 'ready'" class="wl-default-tag">默认</span>
             </div>
-            <div v-if="(!a.running && a.can_start) || a.state === 'disabled' || (a.kind !== 'cli' && a.installed && a.login_state !== 'confirmed' && a.login_state !== 'not_required')" class="wl-agent-ops">
-              <button v-if="!a.running && a.can_start" type="button"
-                      class="wl-btn small primary" :disabled="!!busy"
-                      @click="startAgent(a)">
-                {{ busy === ('start:' + a.name) ? '正在打开…' : '打开应用' }}</button>
-              <button v-if="a.state === 'disabled'" type="button"
-                      class="wl-btn small primary" :disabled="!!busy"
-                      @click="toggleEnabled(a)">启用路由</button>
-              <button v-if="a.kind !== 'cli' && a.installed && a.login_state !== 'confirmed' && a.login_state !== 'not_required'" type="button"
-                      class="wl-btn small" :class="{ primary: a.running && a.login_state === 'required' }"
-                      :disabled="!!busy" @click="openLoginGuide(a)">
-                {{ a.login_state === 'required' ? '去登录' : '登录指引' }}</button>
-            </div>
-          </article>
-        </div>
 
-        <!-- 登录指引: 不代填账号密码、不代点第三方登录页, 只告诉用户在哪里登录并确认 -->
-        <section v-if="guideAgentObj" class="wl-login-box" aria-live="polite">
-          <div class="wl-login-head">
-            <div>
-              <b>{{ guideAgentObj.label }} 登录指引</b>
-              <span>按应用内提示登录；不代填密码、不保存登录信息。</span>
+            <!-- beta.4 M5: 默认执行体自动选第一个可用项；签到/入口收进 details，首单 ≤3 动作 -->
+            <div class="wl-prep-block">
+              <div class="wl-prep-title">
+                <span class="wl-step-no">1</span>
+                <b>默认执行体</b>
+                <small>未点名时优先交给它，之后可在「执行体」页更换</small>
+              </div>
+              <div v-if="readyCount === 0" class="wl-empty wl-empty-compact">
+                <b>还没有可用的执行体</b>
+                <p>请先安装并打开至少一个 AI 应用并完成登录（右侧可点「登录指引」），再点「重新扫描」。</p>
+                <div class="wl-empty-ops">
+                  <button type="button" class="wl-btn small" @click="rescan">重新扫描</button>
+                  <router-link to="/help" class="wl-link">安装与登录说明 →</router-link>
+                </div>
+              </div>
+              <div v-else class="wl-pick-grid wl-pick-grid-3">
+                <button v-for="a in readyAgents" :key="a.name" type="button"
+                        class="wl-pick wl-pick-compact"
+                        :class="{ on: chosen === a.name }" @click="chosen = a.name">
+                  <span class="wl-radio" aria-hidden="true"></span>
+                  <span class="wl-app-ic" aria-hidden="true">
+                    <img v-if="agentIconSrc(a.name)" :src="agentIconSrc(a.name)" alt="" />
+                    <AppIcon v-else name="bot" :size="15" />
+                  </span>
+                  <span class="wl-pick-main">
+                    <b>{{ a.label }}</b>
+                    <small>{{ pickSub(a) }}</small>
+                  </span>
+                </button>
+              </div>
+              <p v-if="otherInstalledCount" class="wl-prep-note">
+                另有 {{ otherInstalledCount }} 个已安装但未就绪的执行体，引导完成后可在「执行体」页统一管理。
+              </p>
             </div>
-            <button type="button" class="wl-login-close"
-                    aria-label="收起登录指引" @click="loginGuideAgent = ''">×</button>
+
+            <div class="wl-section-label wl-example-label">
+              <span><span class="wl-step-no">2</span> 选一条示例，直接去首页发送</span>
+            </div>
+            <div class="wl-examples">
+              <button v-for="e in examples" :key="e.label" type="button"
+                      class="wl-example" :disabled="!!busy || readyCount === 0 || !chosenReady"
+                      :title="e.text" @click="quickStart(e.text)">
+                <span class="wl-example-ic"><AppIcon :name="e.icon" :size="18" /></span>
+                <span class="wl-example-main">
+                  <b>{{ e.label }}</b>
+                  <span>{{ e.desc }}</span>
+                </span>
+                <small>{{ e.hint }}</small>
+                <span class="wl-example-go" aria-hidden="true">→</span>
+              </button>
+            </div>
           </div>
-          <ol class="wl-login-steps">
-            <li v-for="(s, i) in guideFor(guideAgentObj).steps" :key="i">{{ s }}</li>
-          </ol>
-          <p class="wl-login-note">{{ guideFor(guideAgentObj).tip }}</p>
-          <div class="wl-login-ops">
-            <button v-if="!guideAgentObj.running && guideAgentObj.can_start"
-                    type="button" class="wl-btn small primary" :disabled="!!busy"
-                    @click="startAgent(guideAgentObj)">
-              {{ busy === ('start:' + guideAgentObj.name) ? '正在打开…' : '打开应用' }}</button>
-            <button v-if="guideAgentObj.state === 'disabled'" type="button"
-                    class="wl-btn small" :disabled="!!busy"
-                    @click="toggleEnabled(guideAgentObj)">启用路由</button>
-            <button type="button" class="wl-btn small primary"
-                    :disabled="!!busy || guideAgentObj.state !== 'ready'"
-                    title="重新检测登录状态"
-                    @click="recheckLogin(guideAgentObj)">
-              {{ busy === ('login:' + guideAgentObj.name) ? '检测中…' : '重新检测' }}</button>
-            <span v-if="guideAgentObj.state !== 'ready'" class="wl-login-wait">
-              先打开应用并保持运行，再重新检测</span>
-          </div>
-        </section>
+
+          <aside class="wl-setup-side">
+            <div class="wl-section-label wl-side-label">
+              AI 应用
+              <span class="wl-count">{{ readyCount }} / {{ (summary.agents || []).length }} 可用</span>
+            </div>
+            <div class="wl-agents">
+              <article v-for="a in summary.agents || []" :key="a.name" class="wl-agent"
+                       :class="['st-' + a.state, 'lg-' + (a.login_state || 'unknown')]"
+                       :title="stateDesc(a)">
+                <div class="wl-agent-top">
+                  <span class="wl-app-ic" aria-hidden="true">
+                    <img v-if="agentIconSrc(a.name)" :src="agentIconSrc(a.name)" alt="" />
+                    <AppIcon v-else name="bot" :size="16" />
+                  </span>
+                  <div class="wl-agent-name">
+                    <b>{{ a.label }}</b>
+                    <small v-if="a.version">v{{ a.version }}</small>
+                  </div>
+                  <span class="wl-state-pill"
+                        :class="['st-' + a.state, 'lg-' + (a.login_state || 'unknown')]">
+                    {{ stateLabel(a) }}</span>
+                  <span v-if="a.default && a.state === 'ready'" class="wl-default-tag">默认</span>
+                  <div v-if="(!a.running && a.can_start) || a.state === 'disabled' || (a.kind !== 'cli' && a.installed && a.login_state !== 'confirmed' && a.login_state !== 'not_required')" class="wl-agent-ops">
+                    <button v-if="!a.running && a.can_start" type="button"
+                            class="wl-btn small" :disabled="!!busy"
+                            @click="startAgent(a)">
+                      {{ busy === ('start:' + a.name) ? '正在打开…' : '打开应用' }}</button>
+                    <button v-if="a.state === 'disabled'" type="button"
+                            class="wl-btn small" :disabled="!!busy"
+                            @click="toggleEnabled(a)">启用路由</button>
+                    <button v-if="a.kind !== 'cli' && a.installed && a.login_state !== 'confirmed' && a.login_state !== 'not_required'" type="button"
+                            class="wl-btn small" :class="{ primary: a.running && a.login_state === 'required' }"
+                            :disabled="!!busy" @click="openLoginGuide(a)">
+                      {{ a.login_state === 'required' ? '去登录' : '登录指引' }}</button>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <!-- 登录指引: 不代填账号密码、不代点第三方登录页, 只告诉用户在哪里登录并确认 -->
+            <section v-if="guideAgentObj" class="wl-login-box" aria-live="polite">
+              <div class="wl-login-head">
+                <div>
+                  <b>{{ guideAgentObj.label }} 登录指引</b>
+                  <span>按应用内提示登录；不代填密码、不保存登录信息。</span>
+                </div>
+                <button type="button" class="wl-login-close"
+                        aria-label="收起登录指引" @click="loginGuideAgent = ''">×</button>
+              </div>
+              <ol class="wl-login-steps">
+                <li v-for="(s, i) in guideFor(guideAgentObj).steps" :key="i">{{ s }}</li>
+              </ol>
+              <p class="wl-login-note">{{ guideFor(guideAgentObj).tip }}</p>
+              <div class="wl-login-ops">
+                <button v-if="!guideAgentObj.running && guideAgentObj.can_start"
+                        type="button" class="wl-btn small primary" :disabled="!!busy"
+                        @click="startAgent(guideAgentObj)">
+                  {{ busy === ('start:' + guideAgentObj.name) ? '正在打开…' : '打开应用' }}</button>
+                <button v-if="guideAgentObj.state === 'disabled'" type="button"
+                        class="wl-btn small" :disabled="!!busy"
+                        @click="toggleEnabled(guideAgentObj)">启用路由</button>
+                <button type="button" class="wl-btn small primary"
+                        :disabled="!!busy || guideAgentObj.state !== 'ready'"
+                        title="重新检测登录状态"
+                        @click="recheckLogin(guideAgentObj)">
+                  {{ busy === ('login:' + guideAgentObj.name) ? '检测中…' : '重新检测' }}</button>
+                <span v-if="guideAgentObj.state !== 'ready'" class="wl-login-wait">
+                  先打开应用并保持运行，再重新检测</span>
+              </div>
+            </section>
+
+            <details class="wl-advanced">
+              <summary>自动签到与更多设置（可选）</summary>
+              <div v-if="checkinOptions.length" class="wl-checkin-list">
+                <label v-for="c in checkinOptions" :key="c.agent"
+                       class="wl-checkin-row" :class="{ off: !checkinChoice[c.agent] }">
+                  <input type="checkbox" v-model="checkinChoice[c.agent]" :disabled="!!busy" />
+                  <span class="wl-checkin-main">
+                    <b>{{ c.label }}</b>
+                    <small>{{ c.note }}</small>
+                  </span>
+                  <span class="wl-checkin-state" :class="'ci-' + checkinState(c.agent)">
+                    {{ checkinHint(c) }}
+                  </span>
+                </label>
+              </div>
+              <p class="wl-advanced-note">
+                执行体路由、登录态与签到统一在 <router-link to="/agents">执行体</router-link> 页管理；
+                其它入口在 <router-link to="/settings">设置 → 接入向导</router-link>。
+              </p>
+            </details>
+          </aside>
+        </div>
 
         <div class="wl-actions">
           <button type="button" class="wl-btn ghost" :disabled="!!busy"
                   @click="goStep(1)">上一步</button>
-          <button type="button" class="wl-btn primary" :disabled="!!busy"
-                  @click="goStep(3)">下一步：执行体 →</button>
-        </div>
-      </section>
-
-      <!-- 3. 准备默认执行体 + 自动签到 -->
-      <section v-else-if="step === 3" class="wl-card wl-prep">
-        <div class="wl-card-head">
-          <div>
-            <h2>准备一个默认执行体，并开启自动签到</h2>
-            <p>已登录的 AI 应用可按需勾选，之后由 BotCabin 每天代为签到领积分。</p>
-          </div>
-          <button type="button" class="wl-btn ghost small" :disabled="!!busy"
-                  @click="rescan">{{ busy === 'scan' ? '扫描中…' : '↻ 重新扫描' }}</button>
-        </div>
-
-        <div class="wl-prep-block">
-          <div class="wl-prep-title">
-            <span class="wl-step-no">1</span>
-            <b>选默认执行体</b>
-            <small>未点名时优先交给它，之后可在「执行体」页更换</small>
-          </div>
-          <div v-if="readyCount === 0" class="wl-empty wl-empty-compact">
-            <b>还没有可用的执行体</b>
-            <p>请先安装并打开至少一个 AI 应用并完成登录（上一步可点「登录指引」），再重新扫描。</p>
-            <div class="wl-empty-ops">
-              <button type="button" class="wl-btn ghost small" @click="goStep(2)">← 返回上一步</button>
-              <button type="button" class="wl-btn small" @click="rescan">重新扫描</button>
-              <router-link to="/help" class="wl-link">安装与登录说明 →</router-link>
-            </div>
-          </div>
-          <div v-else class="wl-pick-grid wl-pick-grid-3">
-            <button v-for="a in readyAgents" :key="a.name" type="button"
-                    class="wl-pick wl-pick-compact"
-                    :class="{ on: chosen === a.name }" @click="chosen = a.name">
-              <span class="wl-radio" aria-hidden="true"></span>
-              <span class="wl-app-ic" aria-hidden="true">
-                <img v-if="agentIconSrc(a.name)" :src="agentIconSrc(a.name)" alt="" />
-                <AppIcon v-else name="bot" :size="15" />
-              </span>
-              <span class="wl-pick-main">
-                <b>{{ a.label }}</b>
-                <small>{{ pickSub(a) }}</small>
-              </span>
-            </button>
-          </div>
-          <p v-if="otherInstalledCount" class="wl-prep-note">
-            另有 {{ otherInstalledCount }} 个已安装但未就绪的执行体（未打开、未登录或已停用），完成引导后可在「执行体」页统一管理。
-          </p>
-        </div>
-
-        <div class="wl-prep-block">
-          <div class="wl-prep-title">
-            <span class="wl-step-no">2</span>
-            <b>每日自动签到</b>
-            <small>登录后帮你自动领取签到奖励，勾选即生效</small>
-          </div>
-          <div class="wl-checkin-list">
-            <label v-for="c in checkinOptions" :key="c.agent"
-                   class="wl-checkin-row" :class="{ off: !checkinChoice[c.agent] }">
-              <input type="checkbox" v-model="checkinChoice[c.agent]" :disabled="!!busy" />
-              <span class="wl-app-ic" aria-hidden="true">
-                <img v-if="agentIconSrc(c.agent)" :src="agentIconSrc(c.agent)" alt="" />
-                <AppIcon v-else name="bot" :size="15" />
-              </span>
-              <span class="wl-checkin-main">
-                <b>{{ c.label }}</b>
-                <small>{{ c.note }}</small>
-              </span>
-              <span class="wl-checkin-state" :class="'ci-' + checkinState(c.agent)">
-                {{ checkinHint(c) }}
-              </span>
-            </label>
-            <div v-if="!checkinOptions.length" class="wl-note">暂未检测到支持自动签到的应用。</div>
-          </div>
-          <ul class="wl-checkin-rules">
-            <li>每天约 <b>10:31</b> 错峰执行；目前支持 <b>WorkBuddy、Trae CN、豆包、豆包工作</b>，其他应用没有签到活动。</li>
-            <li>走官方接口或客户端原生通道，<b>不占用聊天额度</b>、不发消息、不改账号设置。</li>
-            <li>需要保持对应应用已登录；BotCabin 未运行时会跳过，<b>下次启动或打开应用后自动补签</b>；之后可在「执行体」页随时开关。</li>
-          </ul>
-        </div>
-
-        <details class="wl-advanced">
-          <summary>更多设置：执行体路由与其它入口</summary>
-          <p class="wl-advanced-note">
-            执行体路由开关、登录态、签到与支持表统一在
-            <router-link to="/agents">执行体</router-link> 页管理；完成引导后可随时前往调整，这里不重复配置。
-          </p>
-          <p class="wl-advanced-note">
-            其它入口（小智语音 / MCP / 自建接入）可在
-            <router-link to="/settings">设置 → 接入向导</router-link> 配置；控制台本身可完整使用。
-          </p>
-        </details>
-
-        <div class="wl-actions">
-          <span v-if="readyCount === 0" class="wl-actions-hint">先打开并登录一个 AI 应用，或先跳过引导</span>
-          <button type="button" class="wl-btn ghost" :disabled="!!busy"
-                  @click="goStep(2)">上一步</button>
           <button type="button" class="wl-btn primary"
                   :disabled="!!busy || readyCount === 0 || !chosenReady"
-                  @click="saveChoice">{{ busy === 'choose' ? '保存中…' : '保存并继续 →' }}</button>
-        </div>
-      </section>
-
-      <!-- 4. 第一个任务 -->
-      <section v-else class="wl-card">
-        <div class="wl-card-head">
-          <div>
-            <h2>发第一个任务</h2>
-            <p>点示例会带到首页输入框，不自动发送。</p>
-          </div>
-        </div>
-
-        <div class="wl-ready-banner">
-          <span class="wl-dot g">✓</span>
-          <span>准备就绪。默认执行体：<b>{{ chosenLabel }}</b></span>
-        </div>
-
-        <div class="wl-tip">
-          <span class="wl-tip-ic"><AppIcon name="spark" :size="14" /></span>
-          <p><b>小贴士</b>示例只填入输入框，不会自动发送或扣积分。</p>
-        </div>
-
-        <div class="wl-section-label">选一条示例试试</div>
-        <div class="wl-examples">
-          <button v-for="e in examples" :key="e.label" type="button"
-                  class="wl-example" :disabled="!!busy" :title="e.text"
-                  @click="finish(e.text)">
-            <span class="wl-example-ic"><AppIcon :name="e.icon" :size="18" /></span>
-            <span class="wl-example-main">
-              <b>{{ e.label }}</b>
-              <span>{{ e.desc }}</span>
-            </span>
-            <small>{{ e.hint }}</small>
-            <span class="wl-example-go" aria-hidden="true">→</span>
+                  @click="quickStart('')">
+            {{ busy === 'quick' ? '保存中…' : '直接开始使用 →' }}
           </button>
-        </div>
-
-        <div class="wl-more-grid" aria-label="完成后还可以">
-          <div class="wl-more-item">
-            <AppIcon name="branch" :size="15" />
-            <span><b>继续 / 分叉</b>追加、设预算或从任意轮分叉</span>
-          </div>
-          <div class="wl-more-item">
-            <AppIcon name="bot" :size="15" />
-            <span><b>换执行体</b>卡住时带上下文接力</span>
-          </div>
-          <div class="wl-more-item">
-            <AppIcon name="info" :size="15" />
-            <span><b>随时反馈</b>侧栏底部反馈与建议</span>
-          </div>
-        </div>
-
-        <div class="wl-actions">
-          <button type="button" class="wl-btn ghost" :disabled="!!busy"
-                  @click="goStep(3)">上一步</button>
-          <button type="button" class="wl-btn primary" :disabled="!!busy"
-                  @click="finish('')">{{ busy === 'complete' ? '保存中…' : '开始使用 →' }}</button>
         </div>
       </section>
         </template>
@@ -339,15 +265,17 @@ import SkeletonBlock from '../components/SkeletonBlock.vue'
 import { api } from '../api.js'
 import { showError, toast } from '../feedback.js'
 import { explainError } from '../utils/errors.js'
+import { track } from '../analytics.js'
 import { agentIconSrc } from '../utils/agentIcons.js'
+import { overview } from '../utils/overviewStore.js'
 
 const router = useRouter()
 const markSrc = '/console/mark-128.png'
+// beta.4 M5: 首单压缩为 3 个动作（开始检查 → 选示例/直接开始 → 首页发送）。
+// 旧的 step 3/4 仅保留内部兼容；UI 只用 1/2 两屏。
 const stepMeta = [
   { n: 1, label: '欢迎' },
-  { n: 2, label: '环境与执行体' },
-  { n: 3, label: '默认执行体' },
-  { n: 4, label: '第一个任务' },
+  { n: 2, label: '环境与第一个任务' },
 ]
 const examples = [
   { label: '快速问答', desc: '验证链路', icon: 'bolt', hint: '128 × 4 = ?',
@@ -441,11 +369,6 @@ function checkinHint(c) {
 }
 const guideAgentObj = computed(() =>
   agents.value.find(a => a.name === loginGuideAgent.value) || null)
-const chosenLabel = computed(() => {
-  const a = agents.value.find(x => x.name === chosen.value)
-  return a ? a.label : (chosen.value || summary.value?.recommended_agent || '自动选择')
-})
-
 function guideFor(a) {
   return LOGIN_GUIDES[a?.name] || {
     steps: [
@@ -491,16 +414,6 @@ function stateDesc(a) {
   if (a.login_state === 'confirmed') return '应用已打开并连接，已检测到登录信息，可以接任务。'
   return '应用已打开并连接，暂未确认登录状态。'
 }
-function pickHint(a) {
-  if (a.kind === 'cli') {
-    if (a.usable) return '在线可用，可设为默认'
-    return a.state === 'disabled' ? '已停用，需先打开参与路由' : '请先安装'
-  }
-  if (a.usable) return '在线且已登录，可设为默认'
-  if (a.login_state === 'required') return '还没登录，请先完成登录'
-  if (a.state === 'ready') return '在线，登录状态待确认'
-  return '需先打开并运行'
-}
 function pickSub(a) {
   if (a.kind === 'cli') return '在线 · 后台运行'
   if (a.running && a.login_state === 'confirmed') return '在线 · 已登录'
@@ -520,7 +433,11 @@ async function load(silent = false) {
     summary.value = r
     for (const c of (r.checkin || [])) {
       if (c && c.agent && !(c.agent in checkinChoice)) {
-        checkinChoice[c.agent] = c.enabled !== false
+        // beta.4 M5 review: 未安装/未登录/已停用的应用不默认开启自动签到
+        const ag = (r.agents || []).find(x => x && x.name === c.agent)
+        const canCheck = !!(ag && ag.installed && ag.state !== 'disabled'
+          && ag.login_state !== 'required')
+        checkinChoice[c.agent] = c.enabled !== false && canCheck
       }
     }
     const readyList = (r.agents || []).filter(a => a.usable)
@@ -540,7 +457,7 @@ onMounted(async () => {
   await load()
   if (summary.value && summary.value.state?.status === 'in_progress') {
     const s = Number(summary.value.state.step || 1)
-    step.value = s >= 1 && s <= 4 ? s : 1
+    step.value = s >= 2 ? 2 : 1
   }
 })
 
@@ -559,6 +476,7 @@ async function begin() {
   if (busy.value) return
   busy.value = 'start'
   const r = await runAction({ action: 'start', step: 2 }, begin)
+  track('task_action', { action: 'onboarding_start', result: r ? 'ok' : 'failed' })
   if (r) {
     step.value = 2
     await load(true)
@@ -653,43 +571,32 @@ async function toggleEnabled(a, ev) {
   }
 }
 
-async function saveChoice() {
-  if (busy.value || !chosen.value || !chosenReady.value) return
-  busy.value = 'choose'
-  try {
-    if (checkinOptions.value.length) {
-      const prefs = {}
-      for (const c of checkinOptions.value) {
-        prefs[c.agent] = !!checkinChoice[c.agent]
-      }
-      const rc = await api.onboardingUpdate({ action: 'checkin_prefs', items: prefs })
-      if (rc && rc.ok === false) throw new Error(rc.message || '保存签到设置失败')
-    }
-    const r = await api.onboardingUpdate({ action: 'choose', agent: chosen.value })
-    if (r && r.ok === false) throw new Error(r.message || '设置默认执行体失败')
-    const r2 = await api.onboardingUpdate({ action: 'step', step: 4 })
-    if (r2 && r2.ok === false) throw new Error(r2.message || '保存进度失败')
-    step.value = 4
-    await load(true)
-  } catch (e) {
-    showError({ ...explainError(e, '保存默认执行体失败'), retry: saveChoice })
-  } finally {
-    busy.value = ''
-  }
-}
-
-async function finish(draft) {
+// beta.4 M5: 一次 POST 合并默认执行体 + 签到偏好 + 完成引导；带 draft 时去首页聚焦发送。
+async function quickStart(draft) {
   if (busy.value) return
-  busy.value = 'complete'
+  if (readyCount.value === 0 || !chosenReady.value) return
+  busy.value = 'quick'
   try {
-    const r = await api.onboardingUpdate({
-      action: 'complete', default_agent: chosen.value, entry: 'console',
-    })
-    if (r && r.ok === false) throw new Error(r.message || '保存进度失败')
+    const prefs = {}
+    for (const c of checkinOptions.value) {
+      prefs[c.agent] = !!checkinChoice[c.agent]
+    }
+    const r = await runAction({
+      action: 'quick_start',
+      agent: chosen.value,
+      checkin_prefs: prefs,
+      entry: 'console'
+    }, () => quickStart(draft))
+    track('task_action', { action: 'onboarding_complete', result: r ? 'ok' : 'failed' })
+    if (!r) return
+    // 引导已完成：立即刷新共享 overview，避免首页仍显示旧准备清单
+    overview.onboarding = {
+      ...(overview.onboarding || {}),
+      show_checklist: false,
+      state: r.state || { ...(overview.onboarding?.state || {}), status: 'done' }
+    }
     if (draft) router.push({ path: '/home', query: { draft } })
     else router.push('/home')
-  } catch (e) {
-    showError({ ...explainError(e, '保存引导进度失败'), retry: () => finish(draft) })
   } finally {
     busy.value = ''
   }
@@ -701,6 +608,7 @@ async function doSkip() {
   try {
     await api.onboardingUpdate({ action: 'skip' })
   } catch { /* 跳过不应被网络错误阻塞 */ }
+  track('task_action', { action: 'onboarding_skip', result: 'ok' })
   busy.value = ''
   router.replace('/home')
 }
@@ -718,7 +626,7 @@ async function doSkip() {
   overflow: hidden;
 }
 .wl-window {
-  width: min(980px, 100%);
+  width: min(1120px, 100%);
   height: min(760px, calc(100vh - 48px));
   min-height: 0;
   display: flex;
@@ -809,6 +717,30 @@ async function doSkip() {
   flex-direction: column;
 }
 .wl-card { flex: 1 0 auto; padding: 0; display: flex; flex-direction: column; }
+.wl-content.wl-content-setup { overflow: hidden; }
+.wl-setup-card { flex: 1 1 0; min-height: 0; height: 100%; }
+.wl-setup-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr);
+  gap: 20px;
+  overflow: hidden;
+  padding-bottom: 10px;
+}
+.wl-setup-main, .wl-setup-side {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  padding-bottom: 2px;
+  scrollbar-gutter: stable;
+}
+.wl-setup-main { display: flex; flex-direction: column; }
+.wl-setup-main .wl-section-label:first-child,
+.wl-setup-side .wl-section-label:first-child { margin-top: 2px; }
+.wl-example-label { justify-content: flex-start; gap: 6px; margin-top: 2px; }
+.wl-example-label .wl-step-no { width: 17px; height: 17px; }
+.wl-side-label { margin-top: 0; }
 .wl-card-head {
   display: flex;
   justify-content: space-between;
@@ -1017,18 +949,20 @@ async function doSkip() {
 .wl-dot.g { background: var(--ok-soft); color: var(--ok); }
 .wl-dot.r { background: var(--bad-soft); color: var(--bad); }
 .wl-agents {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 .wl-agent {
   border: 1px solid var(--border);
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--bg-elev);
-  padding: 10px 11px;
+  padding: 6px 9px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 0;
+  min-height: 40px;
+  justify-content: center;
 }
 .wl-agent.st-ready { border-color: color-mix(in srgb, var(--ok) 38%, transparent); }
 .wl-agent.st-ready.lg-required {
@@ -1036,7 +970,8 @@ async function doSkip() {
   background: color-mix(in srgb, var(--warn) 5%, var(--bg-elev));
 }
 .wl-agent.st-missing { opacity: 0.78; }
-.wl-agent-top { display: flex; align-items: center; gap: 7px; }
+.wl-agent-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.wl-setup-side .wl-app-ic { width: 24px; height: 24px; border-radius: 7px; }
 .wl-app-ic {
   width: 30px;
   height: 30px;
@@ -1056,27 +991,29 @@ async function doSkip() {
   object-fit: contain;
   display: block;
 }
-.wl-agent-name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
-.wl-agent-name b { font-size: 12.5px; color: var(--fg); }
-.wl-agent-name small { font-size: 10px; color: var(--fg-faint); }
+.wl-agent-name { flex: 1; min-width: 54px; display: flex; align-items: baseline; gap: 5px; overflow: hidden; }
+.wl-agent-name b { font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wl-agent-name small { font-size: 9.5px; color: var(--fg-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 88px; }
 .wl-state-pill {
   flex: none;
-  font-size: 10px;
-  padding: 2px 6px;
+  font-size: 9.5px;
+  padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid var(--border);
   color: var(--fg-dim);
+  white-space: nowrap;
 }
 .wl-state-pill.st-ready { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .wl-state-pill.st-ready.lg-required { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 .wl-state-pill.st-stopped { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
 .wl-agent-desc { margin: 0; font-size: 11px; line-height: 1.5; color: var(--fg-dim); }
-.wl-agent-ops { display: flex; align-items: center; gap: 7px; min-height: 24px; flex-wrap: wrap; }
+.wl-agent-ops { display: flex; align-items: center; gap: 4px; min-height: 0; flex-wrap: nowrap; flex: none; margin-left: auto; }
+.wl-agent-ops .wl-btn.small { padding: 3px 7px; font-size: 10px; border-radius: 6px; white-space: nowrap; }
 .wl-ready-hint, .wl-missing-hint { font-size: 10.5px; color: var(--fg-faint); }
 .wl-ready-hint.warn { color: var(--warn); }
 .wl-default-tag {
-  font-size: 10px; color: var(--accent); border: 1px solid var(--accent-line);
-  border-radius: 999px; padding: 1px 6px; margin-left: auto;
+  font-size: 9.5px; color: var(--accent); border: 1px solid var(--accent-line);
+  border-radius: 999px; padding: 0 5px; margin-left: 0; white-space: nowrap; flex: none;
 }
 .wl-note { font-size: 11px; color: var(--fg-dim); margin: 10px 0 0; }
 .wl-note a, .wl-link { color: var(--accent); text-decoration: none; }
@@ -1139,7 +1076,12 @@ async function doSkip() {
   color: var(--fg-faint);
 }
 .wl-prep { gap: 0; }
-.wl-prep-block { margin-bottom: 13px; }
+.wl-prep-block { margin-top: 16px; margin-bottom: 12px; }
+.wl-setup-main .wl-pick-grid.wl-pick-grid-3 { gap: 6px; }
+.wl-setup-main .wl-pick.wl-pick-compact { padding: 6px 8px; gap: 6px; border-radius: 9px; }
+.wl-setup-main .wl-pick.wl-pick-compact .wl-app-ic { width: 20px; height: 20px; border-radius: 6px; }
+.wl-setup-main .wl-pick-main b { font-size: 11.5px; }
+.wl-setup-main .wl-pick-main small { font-size: 9.5px; }
 .wl-prep-title {
   display: flex;
   align-items: baseline;
@@ -1241,12 +1183,12 @@ async function doSkip() {
 .wl-checkin-rules li { margin: 0; }
 .wl-checkin-rules b { color: var(--fg-muted); font-weight: 600; }
 .wl-advanced {
-  margin-top: 2px;
+  margin-top: 10px;
   border: 1px solid var(--border-faint);
   border-radius: 10px;
-  padding: 8px 11px;
+  padding: 7px 10px;
   background: var(--bg-elev);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--fg-dim);
 }
 .wl-advanced summary { cursor: pointer; color: var(--fg-muted); }
@@ -1366,15 +1308,15 @@ async function doSkip() {
   font-size: 12px; color: var(--fg-muted);
 }
 .wl-ready-banner b { color: var(--fg); }
-.wl-examples { display: grid; gap: 8px; }
+.wl-examples { display: grid; gap: 6px; }
 .wl-example {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 7px 9px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--bg-elev);
   color: var(--fg);
   text-align: left;
@@ -1389,8 +1331,8 @@ async function doSkip() {
   transform: translateY(-1px);
 }
 .wl-example-ic {
-  width: 34px;
-  height: 34px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
   border: 1px solid var(--border);
@@ -1444,6 +1386,11 @@ async function doSkip() {
   .wl-content { padding: 14px 16px 0; }
   .wl-actions { margin-left: -16px; margin-right: -16px; padding: 12px 16px 14px; }
   .wl-checks, .wl-more-grid { grid-template-columns: 1fr; }
+  .wl-content.wl-content-setup { overflow-y: auto; }
+  .wl-setup-card { height: auto; flex: 0 0 auto; }
+  .wl-setup-grid { display: flex; flex-direction: column; overflow: visible; gap: 14px; }
+  .wl-setup-main, .wl-setup-side { overflow: visible; }
+  .wl-setup-side { padding-top: 2px; }
 }
 @media (max-width: 720px) {
   .wl-stage { padding: 8px 10px 20px; }

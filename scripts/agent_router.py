@@ -38,11 +38,13 @@ try:
     import model_catalog  # 模型参数目录: 上下文/输入上限/按上下文择模(2026-12-13)
 except Exception:
     model_catalog = None
+import wb_family  # WorkBuddy 国内版/国际版执行体与驱动选择
 
 _lock = threading.Lock()
 _busy: dict[str, bool] = {}
 _busy_owner: dict[str, str] = {}
-_stopped_tasks: set[str] = set()  # 已被用户 stop 的 task_id，防残留分叉误点
+_busy_tasks: dict[str, set[str]] = {}
+_stopped_tasks: set[str] = set()  # 已被用户 stop 的 task_id，防止分叉自动应答再投
 _busy_lock = threading.Lock()
 
 
@@ -59,27 +61,57 @@ def _clear_task_stopped(task_id: str) -> None:
         _stopped_tasks.discard(task_id)
 
 
-def _try_claim_busy(agent: str, task_id: str = "") -> bool:
-    """原子占用单执行体忙碌标记，防止并发线程同时通过检查后竞态进入。"""
+def _try_claim_busy(agent: str, task_id: str = "", allow_parallel: bool = False) -> bool:
+    """占用执行体忙标志（B4-37：busy 按 task_id 集合归属）。
+
+    默认保持串行语义（handoff/follow_up/review 等同时只允许一个回合）；
+    仅 _deliver_impl 对并行执行体（WB/豆包）传 allow_parallel=True 追加任务。
+    """
     with _busy_lock:
-        if _busy.get(agent):
+        already = bool(_busy.get(agent))
+        if already and not (allow_parallel and agent in _PARALLEL_AGENTS):
             return False
         _busy[agent] = True
-        if task_id:
-            _busy_owner[agent] = task_id
+        tid = str(task_id or "")
+        if tid:
+            _busy_tasks.setdefault(agent, set()).add(tid)
+            if not _busy_owner.get(agent):
+                _busy_owner[agent] = tid
         return True
 
 
 def _release_busy(agent: str, task_id: str | None = None) -> None:
+    """释放 busy 归属；有 task_id 时只移除自己，空集合才清 busy。"""
     with _busy_lock:
-        # 指定 task_id 时只释放仍属于该任务的占用，避免另一个并行任务
-        # 已经接管 busy owner 后被旧回合误清。
-        if task_id is not None and _busy.get(agent):
-            owner = _busy_owner.get(agent)
-            if owner and owner != task_id:
-                return
+        tid = str(task_id) if task_id is not None else ""
+        if tid:
+            tasks = _busy_tasks.get(agent)
+            if tasks is not None:
+                tasks.discard(tid)
+                if tasks:
+                    if _busy_owner.get(agent) not in tasks:
+                        _busy_owner[agent] = next(iter(tasks))
+                    return
+                _busy_tasks.pop(agent, None)
+            else:
+                # 兼容旧代码/直接写 _busy 的路径：owner 不是自己时不要误清
+                owner = _busy_owner.get(agent)
+                if owner and owner != tid:
+                    return
+        else:
+            _busy_tasks.pop(agent, None)
         _busy[agent] = False
         _busy_owner.pop(agent, None)
+
+
+def _has_other_busy_owner(agent: str, task_id: str) -> bool:
+    """该执行体是否还有 task_id 之外的任务在占用（诊断/分叉守卫用）。"""
+    with _busy_lock:
+        tasks = _busy_tasks.get(agent)
+        if tasks:
+            return any(t != task_id for t in tasks)
+        owner = _busy_owner.get(agent)
+        return bool(_busy.get(agent) and owner and owner != task_id)
 
 
 _TASK_META: dict[str, dict] = {}  # task_id -> {agent, complexity, model}(观测记录用)
@@ -137,8 +169,10 @@ def _mark_version_untested(task_id: str, agent: str) -> None:
 # 超时。串行探测 6~8 个执行体会把「执行体」页拖到 10s+。
 # 这里并行探测 + 10s 缓存：首次最慢约等于单个 driver 的超时，之后秒开。
 _OVERVIEW_TTL = 10.0
-_overview_cache: dict = {"ts": 0.0, "payload": None}
+_overview_cache: dict = {"ts": 0.0, "payload": None, "refreshing": False,
+                         "gen": 0}
 _overview_lock = threading.Lock()
+_overview_refresh_lock = threading.Lock()
 _DRIVER_MODS = {"cdp": "cdp_driver", "cb": "codebuddy_driver",
                 "trae": "trae_driver",
                 "doubao": "doubao_driver",
@@ -153,6 +187,45 @@ def invalidate_overview_cache() -> None:
     with _overview_lock:
         _overview_cache["ts"] = 0.0
         _overview_cache["payload"] = None
+        _overview_cache["gen"] = int(_overview_cache.get("gen") or 0) + 1
+
+_REGISTRY_CACHE: dict = {"key": None, "data": None}
+_REGISTRY_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_registry_cache() -> None:
+    """清空路由注册表缓存，并联动清空适配层默认模型缓存（E7/A3）。"""
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE["key"] = None
+        _REGISTRY_CACHE["data"] = None
+    try:
+        import agent_adapter as _aa
+        _aa.invalidate_registry_cache()
+    except Exception:
+        pass
+
+
+def _registry_sig() -> tuple:
+    """registry 缓存键：agent_registry.json (path, mtime_ns, size) + 插件覆盖层签名。
+
+    插件层保留原有 5s 轮询热插拔语义（先走 load_plugins 自身的缓存检查，再把
+    _cache_ts 与插件开关覆盖文件 STATE_FILE 的 mtime 纳入键）。
+    """
+    try:
+        st = REGISTRY_FILE.stat()
+        base = (str(REGISTRY_FILE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        base = (str(REGISTRY_FILE), 0, 0)
+    try:
+        import agent_plugin as _ap
+        _ap.load_plugins()
+        sf = _ap.STATE_FILE
+        sst = sf.stat() if sf.is_file() else None
+        plug = (str(sf), sst.st_mtime_ns if sst else 0,
+                float(getattr(_ap, "_cache_ts", 0.0) or 0.0))
+    except Exception:
+        plug = ("", 0, 0.0)
+    return base + (plug,)
 
 
 def _registry() -> dict:
@@ -160,7 +233,14 @@ def _registry() -> dict:
 
     插排机制(v2,2026-11-26):新执行体丢一个 manifest 进 plugins/ 即注册,
     带缓存自动重载,免重启守护。
+    E7/A3: 按 (path, mtime_ns, size) + 插件签名做进程内缓存，返回深拷贝避免
+    调用方原地修改污染缓存；缓存重载/显式失效时联动适配层默认模型缓存。
     """
+    key = _registry_sig()
+    with _REGISTRY_CACHE_LOCK:
+        ent = _REGISTRY_CACHE
+        if ent["data"] is not None and ent["key"] == key:
+            return copy.deepcopy(ent["data"])
     try:
         data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
         builtin = data if isinstance(data, dict) else {}
@@ -168,9 +248,18 @@ def _registry() -> dict:
         builtin = {}
     try:
         import agent_plugin
-        return agent_plugin.merged_registry(builtin)
+        merged = agent_plugin.merged_registry(builtin)
     except Exception:
-        return builtin
+        merged = builtin
+    with _REGISTRY_CACHE_LOCK:
+        _REGISTRY_CACHE["key"] = key
+        _REGISTRY_CACHE["data"] = merged
+    try:
+        import agent_adapter as _aa
+        _aa.invalidate_registry_cache()
+    except Exception:
+        pass
+    return copy.deepcopy(merged)
 
 
 def registered_agents() -> list[str]:
@@ -209,6 +298,7 @@ def set_enabled(agent: str, enabled: bool) -> dict:
             res = _ap.set_plugin_enabled(agent, enabled)
             if res.get("ok"):
                 invalidate_overview_cache()
+                invalidate_registry_cache()
             return res
     except Exception:
         pass
@@ -227,6 +317,7 @@ def set_enabled(agent: str, enabled: bool) -> dict:
         REGISTRY_FILE.write_text(json.dumps(builtin, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
         invalidate_overview_cache()
+        invalidate_registry_cache()
         return {"ok": True, "agent": agent, "enabled": bool(enabled)}
     except Exception as e:
         return {"ok": False, "message": f"写入失败:{e}"}
@@ -276,6 +367,7 @@ def set_default(agent: str) -> dict:
             if not res.get("ok"):
                 return res
             invalidate_overview_cache()
+            invalidate_registry_cache()
             return {"ok": True, "agent": name, "message": "已设为默认执行体",
                     "plugin": True}
         except Exception as e:
@@ -296,6 +388,7 @@ def set_default(agent: str) -> dict:
         except Exception:
             pass
         invalidate_overview_cache()
+        invalidate_registry_cache()
         return {"ok": True, "agent": name, "message": "已设为默认执行体"}
     except Exception as e:
         return {"ok": False, "message": f"写入失败:{e}"}
@@ -308,8 +401,7 @@ def _probe_entry(entry: dict, r: dict) -> dict:
     drv = entry["driver"]
     try:
         if drv == "cdp":
-            from cdp_driver import wb_visibility
-            entry["status"] = wb_visibility()
+            entry["status"] = wb_family.driver_for(entry.get("name")).wb_visibility()
             entry["probed"] = True
         elif drv == "cb":
             from codebuddy_driver import cb_running, cdp_alive
@@ -350,20 +442,18 @@ def _probe_entry(entry: dict, r: dict) -> dict:
     return entry
 
 
-def agents_overview() -> dict:
-    """全部执行体的注册信息 + 运行状态(配置页「执行体」卡数据源)。
+def _overview_with_busy(payload: dict, *, stale: bool = False,
+                        age: float = 0.0) -> dict:
+    out = copy.deepcopy(payload)
+    for a in out.get("agents", []):
+        a["busy"] = bool(_busy.get(a.get("name")))
+    if stale:
+        out["stale"] = True
+        out["age_s"] = round(max(0.0, age), 1)
+    return out
 
-    状态探测只做本机只读 visibility；多个执行体并行探测，并缓存 5 秒，
-    避免逐个等待未启动应用的 CDP connect 超时。
-    """
-    with _overview_lock:
-        cached = _overview_cache.get("payload")
-        if cached and (time.monotonic() - _overview_cache.get("ts", 0.0)) < _OVERVIEW_TTL:
-            payload = copy.deepcopy(cached)
-            for a in payload.get("agents", []):
-                a["busy"] = bool(_busy.get(a.get("name")))
-            return payload
 
+def _build_overview_payload() -> dict:
     reg = _registry()
     default = default_agent()
     agents = []
@@ -388,12 +478,58 @@ def agents_overview() -> dict:
         with ThreadPoolExecutor(max_workers=min(8, len(probes)),
                                  thread_name_prefix="agent-probe") as pool:
             list(pool.map(lambda pair: _probe_entry(pair[0], pair[1]), probes))
+    return {"agents": agents, "default": default}
 
-    payload = {"agents": agents, "default": default}
+
+def _refresh_overview_sync() -> dict:
+    """同步探测并写缓存；并发调用会串行化并在拿到锁后复用新缓存。"""
+    with _overview_refresh_lock:
+        with _overview_lock:
+            cached = _overview_cache.get("payload")
+            age = time.monotonic() - float(_overview_cache.get("ts") or 0.0)
+            gen = int(_overview_cache.get("gen") or 0)
+            if cached and age < _OVERVIEW_TTL:
+                return _overview_with_busy(cached)
+        payload = _build_overview_payload()
+        with _overview_lock:
+            if int(_overview_cache.get("gen") or 0) == gen:
+                _overview_cache["ts"] = time.monotonic()
+                _overview_cache["payload"] = copy.deepcopy(payload)
+            _overview_cache["refreshing"] = False
+        return payload
+
+
+def _overview_background_refresh() -> None:
+    try:
+        _refresh_overview_sync()
+    except Exception:
+        pass
+    finally:
+        with _overview_lock:
+            _overview_cache["refreshing"] = False
+
+
+def agents_overview() -> dict:
+    """全部执行体的注册信息 + 运行状态(配置页「执行体」卡数据源)。
+
+    状态探测只做本机只读 visibility；多个执行体并行探测，结果缓存 10 秒。
+    缓存过期时先返回 stale 快照并后台单飞刷新（stale-while-revalidate），
+    避免首页/执行体页在慢探测期间被阻塞；首次冷读仍需等待一次探测。
+    """
+    now = time.monotonic()
     with _overview_lock:
-        _overview_cache["ts"] = time.monotonic()
-        _overview_cache["payload"] = copy.deepcopy(payload)
-    return payload
+        cached = _overview_cache.get("payload")
+        age = now - float(_overview_cache.get("ts") or 0.0)
+        if cached and age < _OVERVIEW_TTL:
+            return _overview_with_busy(cached)
+        if cached:
+            if not _overview_cache.get("refreshing"):
+                _overview_cache["refreshing"] = True
+                threading.Thread(target=_overview_background_refresh,
+                                 daemon=True,
+                                 name="agent-overview-refresh").start()
+            return _overview_with_busy(cached, stale=True, age=age)
+    return _refresh_overview_sync()
 
 
 # 话题句 vs 指令句(2026-12-18 F-ROUTE-03): 「写一篇关于豆包的介绍/比较 Trae 和
@@ -457,7 +593,13 @@ def _infer_agent(text: str) -> str:
             or "\u8c46\u5305\u5de5\u4f5c" in t) \
             and (reg.get("doubaowork") or {}).get("enabled"):
         return "doubaowork"
-    if (re.search(boundary % r"workbuddy|work buddy|workbudy", t)
+    # 国际版(WorkBuddy AI)必须先于国内版判断：文本里含 "workbuddy ai"/
+    # "workbuddyai"/"workbuddy 国际版" 时不能被泛化的 workbuddy 抢走。
+    if (re.search(boundary % r"workbuddy[\s-]?ai|workbuddyai", t)
+            or ("workbuddy" in t and ("国际版" in t or "international" in t))) \
+            and (reg.get("workbuddy-ai") or {}).get("enabled"):
+        return "workbuddy-ai"
+    if (re.search(boundary % r"workbuddy(?![\s-]?ai)|work buddy|workbudy", t)
             or "\u6c83\u514b\u5df4\u8fea" in t
             or "\u6c83\u5df4\u8fea" in t) \
             and (reg.get("workbuddy") or {}).get("enabled"):
@@ -698,7 +840,7 @@ def model_candidate_groups(text: str, agent: str = "workbuddy",
                 classify_task_type(text)) or []))
         groups.append(list(tiers.get(level) or tiers.get("simple") or []))
         return groups
-    if agent != "workbuddy":
+    if not wb_family.is_workbuddy(agent):
         return []
     m = _pick_wb_model(text, complexity)
     return [[m]] if m else []
@@ -829,6 +971,115 @@ def _record_telemetry(task_id: str, agent: str, complexity: str,
         pass
 
 
+def _resolve_op_model(task: dict | None, target_agent: str,
+                      explicit_model: str | None = None) -> str | None:
+    """B4-40/M2: 复核/接力/对比继承原模型；目标目录不支持该模型则不强行切。
+
+    显式参数优先；否则取任务 model / 最近 agent_run 的 model；仅当目标执行体
+    目录里能查到该模型且未被目录标记 blocked 才继承，避免把 A 家模型名硬塞给 B 家。
+    """
+    if explicit_model:
+        return str(explicit_model)
+    t = task or {}
+    cand = str(t.get("model") or "").strip()
+    if not cand:
+        for run in reversed(t.get("agent_runs") or []):
+            if isinstance(run, dict) and str(run.get("model") or "").strip():
+                cand = str(run.get("model")).strip()
+                break
+    if not cand:
+        return None
+    try:
+        if model_catalog is not None:
+            info = model_catalog.model_info(target_agent, cand)
+            if info and not model_catalog.model_blocked(target_agent, info):
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _tiers_from_task(task: dict | None) -> dict:
+    """从任务 meta 提取请求过的产品档位（context/thinking/max）。"""
+    t = task or {}
+    out: dict = {}
+    arr = t.get("tiers")
+    if isinstance(arr, list):
+        for it in arr:
+            if not isinstance(it, dict):
+                continue
+            kind = str(it.get("kind") or "").strip()
+            if kind == "context" and it.get("level"):
+                out["context_tier"] = str(it.get("level"))
+            elif kind == "thinking" and it.get("level"):
+                out["thinking_level"] = str(it.get("level"))
+            elif kind == "max" and "on" in it:
+                out["max_mode"] = bool(it.get("on"))
+    for k in ("context_tier", "thinking_level", "max_mode"):
+        if k not in out and t.get(k) not in (None, ""):
+            out[k] = t.get(k)
+    return out
+
+
+def _resolve_op_tiers(task: dict | None, target_agent: str,
+                      model: str | None = None,
+                      explicit: dict | None = None) -> dict:
+    """M2-B: 复核/接力/对比继承任务级档位，显式覆盖优先。
+
+    只保留目标执行体声明支持、且目标模型参数确认可用的档位；
+    不支持的档位不硬塞（避免把原模型档位强加给别的执行体导致拒发）。
+    model 未显式给出时用目标默认模型解析；无法确认模型能力时不继承档位。
+    """
+    raw = _tiers_from_task(task)
+    if isinstance(explicit, dict):
+        for k in ("context_tier", "thinking_level", "max_mode"):
+            v = explicit.get(k)
+            if v is not None and v != "":
+                raw[k] = v
+    if not raw:
+        return {}
+    try:
+        import agent_adapter
+        caps = agent_adapter.get_adapter(target_agent).capabilities() or {}
+        ctl = (caps.get("tier_controls") or {}).get("switch") or {}
+    except Exception:
+        ctl = {}
+    eff_model = model
+    if not eff_model:
+        try:
+            import agent_adapter as _aa
+            eff_model = _aa.registry_default_model(target_agent)
+        except Exception:
+            eff_model = None
+    info = None
+    try:
+        if model_catalog is not None and eff_model:
+            info = model_catalog.model_info(target_agent, eff_model)
+    except Exception:
+        info = None
+    # 无法确认目标模型能力时，不继承模型相关档位（避免把 960K/high 硬塞给不支持端）
+    if not info:
+        return {}
+    out: dict = {}
+    ct = str(raw.get("context_tier") or "").strip()
+    if ct and ctl.get("context"):
+        tiers = [str(x).strip().lower()
+                 for x in ((info or {}).get("context_tiers") or [])]
+        if ct.lower() in tiers:
+            out["context_tier"] = ct
+    tl = str(raw.get("thinking_level") or "").strip()
+    if tl and ctl.get("thinking"):
+        levels = [str(x).strip().lower()
+                  for x in ((info or {}).get("thinking_levels") or [])]
+        if tl.lower() in levels:
+            out["thinking_level"] = tl
+    mm = raw.get("max_mode")
+    if mm is not None and ctl.get("max"):
+        if (info or {}).get("max_mode"):
+            out["max_mode"] = bool(mm)
+    return out
+
+
 # 瞬态错误标记(v2.3 统一重试):界面未就绪/发送竞态/面板抖动是间歇性的;
 # 额度/订阅类是永久错误,重试无意义,不重试。
 _TRANSIENT = ("发送未生效", "请先打开", "首次启动", "聊天面板", "输入框未就绪",
@@ -837,12 +1088,87 @@ _TRANSIENT = ("发送未生效", "请先打开", "首次启动", "聊天面板",
 _PERMANENT = ("额度", "积分不足", "积分用尽", "配额", "余额不足", "订阅",
               "out of credits", "credits", "quota", "insufficient",
               "限流", "429", "rate limit", "too many requests",
+              "请求太频繁", "请求过于频繁", "模型切换未验证",
               "登录墙", "请先登录", "请重新登录", "登录已过期", "未登录", "login",
               "模型已失效", "模型当前不可用", "当前模型不可用", "当前账号不可用",
+              "账号受限", "账号被限制", "账户受限", "account has been restricted",
+              "unusual activity on this account", "11140",
               "凭据", "api key",
               # 2026-12-13 实测: 输入超过模型上下文时 Trae 直接回这张错误卡,
               # 原样重试只会再被拒一次(每次都白等一轮)
               "上下文长度已超过最大限制", "context length")
+
+# B4-38/M2: 只有“确认未发出/未执行”的瞬态错误才允许自动重投一次；
+# 可能已产生部分输出/副作用的错误一律转人工或让用户确认。
+_SAFE_RETRY_MARKERS = ("请先打开", "首次启动", "聊天面板", "输入框未就绪",
+                       "面板未能打开", "发送按钮", "调试口未能启动",
+                       "无可驱动页面")
+_RETRY_BLOCK_MARKERS = ("超时", "部分", "已发送", "已提交", "已写入", "已执行",
+                        "可能已", "不确定", "发送后", "校验失败", "聊天区未出现",
+                        "发送未生效", "停止", "uncertain", "partial", "timeout",
+                        "already sent", "maybe")
+
+
+def _normalize_reply_result(result: dict) -> dict:
+    """把「整段只是账号/额度提示」的“成功回复”改判为失败。
+
+    有些执行体把客户端提示当普通回复返回（WorkBuddy 积分提示、国际版账号
+    受限提示 "Your account has been restricted..." / 11140）。只认整段提示，
+    避免误伤正文里引用这些词的任务结果。
+    """
+    if not isinstance(result, dict) or not result.get("ok"):
+        return result
+    sp = str(result.get("speak") or "").strip()
+    if not sp:
+        return result
+    try:
+        import agent_errors as ae
+        if ae.is_quota_notice_reply(sp) or ae.is_account_restricted_reply(sp):
+            return {"ok": False, "speak": "执行失败:" + sp}
+    except Exception:
+        pass
+    return result
+
+
+def _can_auto_retry(result: dict) -> bool:
+    if not isinstance(result, dict) or result.get("ok"):
+        return False
+    if result.get("uncertain") or result.get("partial_text") or result.get("waiting_user"):
+        return False
+    if result.get("stopped"):
+        return False
+    code = str(result.get("code") or result.get("error_code") or "").strip().upper()
+    if code in ("UNCERTAIN", "TIMEOUT", "STOPPED", "MODEL_SWITCH_FAIL",
+                "QUOTA_EXHAUSTED", "RATE_LIMITED", "BUSY", "FALLBACK_FORBIDDEN",
+                "ACCOUNT_RESTRICTED"):
+        return False
+    speak = str(result.get("speak") or "")
+    low = speak.lower()
+    if any(m.lower() in low for m in _RETRY_BLOCK_MARKERS):
+        return False
+    if any(p in low for p in _PERMANENT):
+        return False
+    return any(m in speak for m in _SAFE_RETRY_MARKERS)
+
+
+def _retry_after_seconds(speak: str) -> float | None:
+    """从 429/限流文本里解析 Retry-After 秒数（无则 None）。"""
+    try:
+        import re as _re
+        m = _re.search(r"retry[-_ ]?after\s*[:=]?\s*(\d+(?:\.\d+)?)",
+                       str(speak or ""), _re.I)
+        if m:
+            return max(0.0, min(3600.0, float(m.group(1))))
+        m2 = _re.search(r"retry[-_ ]?after\s*[:=]?\s*([A-Z][a-z]{2},[^\n]+?GMT)",
+                        str(speak or ""), _re.I)
+        if m2:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(m2.group(1).strip())
+            if dt is not None:
+                return max(0.0, min(3600.0, dt.timestamp() - time.time()))
+    except Exception:
+        pass
+    return None
 
 
 def _skill_gate(skill: str | None, agent: str | None,
@@ -1035,10 +1361,16 @@ def _reject_result(agent: str, msg: str, *, code: str = "",
     return out
 
 
+_SAFE_NEED_RE_RE = re.compile(r"[A-Za-z0-9\\/:_\-]")
+
+
 def _notify_needs_user(task_id: str, text: str, reason: str) -> None:
     """任务需要用户处理: 托盘气泡 + needs_action 元数据(2026-12-14)。
 
     同一任务只提醒一次, 避免每次轮询重复弹。
+    通知卫生(2026-12-26 L6 评审): 气泡只带安全的静态中文原因标签(如
+    「执行体在等你选择」), 绝不把任务提示词/执行体回复正文/路径拼进
+    Windows 气泡; text 参数仅为兼容旧调用保留、不进入通知。
     """
     try:
         if task_state is not None:
@@ -1046,10 +1378,14 @@ def _notify_needs_user(task_id: str, text: str, reason: str) -> None:
             if t.get("needs_user_notified"):
                 return
             task_state.set_meta(task_id, "needs_user_notified", time.time())
+        del text  # 兼容旧签名; 正文不进入系统通知
         import telemetry
-        msg = ("%s — %s" % ((text or "")[:60], (reason or "")[:100]))
-        msg = msg.replace("'", "’").replace('"', "’").replace("\n", " ")
-        telemetry.notify("BotCabin 需要你处理", msg)
+        _lab = str(reason or "").strip()
+        # 安全闸: 仅接受短中文标签; 含 ASCII/路径/过长疑似正文一律降级为通用文案
+        if (not _lab or len(_lab) > 24
+                or _SAFE_NEED_RE_RE.search(_lab)):
+            _lab = "请在任务中心查看并处理"
+        telemetry.notify("BotCabin 需要你处理", _lab)
     except Exception:
         pass
 
@@ -1075,14 +1411,43 @@ def _desk_wait_note(task_id: str, agent: str) -> None:
         pass
 
 
+# 不触碰桌面窗口/键盘的执行体不占用桌面锁(否则 CLI/HTTP 任务会把 GUI 任务
+# 堵在 waiting_desk，最长等 driver 超时)。未知/未来插件仍默认走桌面锁。
+_DESK_FREE_DRIVERS = frozenset({
+    "cli", "cli_doubao", "openai_compat", "opencode", "dsh",
+    "module:opencode_driver", "module:dsh_driver",
+})
+
+
+def _needs_desk_lock(agent: str) -> bool:
+    try:
+        r = _registry().get(agent) or {}
+        drv = str(r.get("driver") or "")
+    except Exception:
+        return True
+    return drv not in _DESK_FREE_DRIVERS
+
+
 def _with_desk(agent: str, task_id: str, fn):
     """在全局桌面锁内执行一个 UI 动作(多个执行体不互相抢焦点)。
 
     2026-12-19 修正: 等待桌面锁期间任务可能已被用户 stop/pause/close；
     拿到锁后立即重检状态，若已取消/暂停/归档则直接放弃，不再覆盖状态或抢窗口。
+    2026-12-23 B4-37: 等待有超时（desk_lock 默认 30s），超时返回结构化错误，
+    不再无限卡在 running/waiting_desk。
+    2026-12-25 M1-D 部分收口: CLI/HTTP 等不触碰桌面的执行体直接执行，不占桌面锁；
+    GUI 执行体仍需整轮持锁，等待回复期间释放锁的完整拆分留 beta.5。
     """
+    if not _needs_desk_lock(agent):
+        return fn()
     import desk_lock
-    desk_lock.acquire(agent, on_wait=lambda: _desk_wait_note(task_id, agent))
+    try:
+        acquired = desk_lock.acquire(agent, on_wait=lambda: _desk_wait_note(task_id, agent))
+    except Exception:
+        acquired = False
+    if not acquired:
+        return {"ok": False, "code": "DESK_LOCK_TIMEOUT",
+                "speak": "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试"}
     try:
         if task_state is not None and task_id:
             try:
@@ -1128,23 +1493,21 @@ def _record_session(task_id: str, agent: str, text: str, result: dict,
             reg = {}
         if reg.get("driver") == "cdp":
             try:
-                from cdp_driver import last_session_id as _lsi
-                from cdp_driver import last_session_title as _lst
-                _sess_title = _lst() or ""
-                _sess_id = _lsi() or ""
+                _wd = wb_family.driver_for(agent)
+                _sess_title = _wd.last_session_title() or ""
+                _sess_id = _wd.last_session_id() or ""
             except Exception:
+                _wd = None
                 pass
-            if not _sess_title:
+            if not _sess_title and _wd is not None:
                 # 兜底: 活动标题读空(切换时滞) → 读侧栏最新卡片标题。
                 # 2026-12-20 实机: 最新卡片若仍是新建前的那个会话, 说明新会话卡
                 # 还没进侧栏 —— 宁可不记(之后按无句柄降级续发), 也不把别的会话
                 # 当成本任务句柄(实测第 4 轮切回时打开了别的会话)。
                 try:
                     import asyncio as _aio
-                    from cdp_driver import _latest_session_title_async as _lst2
-                    from cdp_driver import _TITLE_BEFORE_NEW_CHAT as _before
-                    _cand = _aio.run(_lst2()) or ""
-                    if _cand and _cand != _before:
+                    _cand = _aio.run(_wd._latest_session_title_async()) or ""
+                    if _cand and _cand != _wd._TITLE_BEFORE_NEW_CHAT:
                         _sess_title = _cand
                 except Exception:
                     pass
@@ -1194,7 +1557,7 @@ def _defer_fork(task_id: str, agent: str, reply: str, fork: dict,
             task_state.add_event(task_id, "fork", "等你选择", (note or q)[:200])
         except Exception:
             pass
-        _notify_needs_user(task_id, reply, q or "执行体在等你选择")
+        _notify_needs_user(task_id, "", "执行体在等你选择")
         return {"status": task_state.AWAITING_INPUT,
                 "speak": "[需你选择·%s] %s" % (state, reply), "error": None}
     # 确认/澄清无法在安全前提下自动回答: 不再无限等待, 直接失败并给出
@@ -1212,7 +1575,7 @@ def _defer_fork(task_id: str, agent: str, reply: str, fork: dict,
             "reason": (note or q or label)[:200]})
     except Exception:
         pass
-    _notify_needs_user(task_id, reply, q or label)
+    _notify_needs_user(task_id, "", label)
     _dbg("task %s fork %s -> deferred to user (no safe auto-answer)"
          % (task_id, state))
     return {"status": "failed",
@@ -1247,8 +1610,7 @@ def _settle_fork(task_id: str, reply: str, task_text: str, agent: str,
         # 或执行体是否已被其他 task_id 占用，避免停止后仍挂 awaiting_input 或误点新任务。
         with _busy_lock:
             _was_stopped = task_id in _stopped_tasks
-            _other_owner = bool(_busy.get(agent) and _busy_owner.get(agent)
-                                and _busy_owner.get(agent) != task_id)
+        _other_owner = _has_other_busy_owner(agent, task_id)
         if _was_stopped:
             return {"status": "cancelled", "speak": cur, "error": None}
         if task_state is not None:
@@ -1412,6 +1774,147 @@ def _preserve_paused_turn(task_id: str, raw_text: str, result: dict,
         pass
 
 
+# ---------------- beta.4 M3 (B4-10): 调度/排队一句理由 ----------------
+# 模板化、只含规则名+用户可读执行体名；绝不包含 task_id/路径/提示词/模型原值。
+_ROUTE_TEMPLATES = {
+    "explicit_agent": "显式指定执行体 → {agent}",
+    "explicit_model": "已指定模型 → 交由 {agent} 执行",
+    "auto": "自动路由 → 未点名执行体，默认交给 {agent}",
+    "handoff": "手动接力 → {agent}",
+    "reroute_size": "自动路由 → 原文太长，改派装得下的执行体 {agent}",
+    "fallback_model": "自动路由 → 付费额度已用完，改用免费档",
+    "wait_busy": "排队中：{agent} 正在处理另一条任务",
+    "wait_desktop": "排队中：等待另一个执行体释放桌面输入",
+    "rate_limited": "限流冷却中：稍后重试 {agent}",
+    "cold_start": "尚未接入可用执行体，请先安装或打开应用",
+}
+
+
+def _agent_display(agent: str) -> str:
+    try:
+        if model_catalog is not None:
+            lbl = (getattr(model_catalog, "AGENT_LABELS", None) or {}).get(agent)
+            if lbl:
+                return str(lbl)
+    except Exception:
+        pass
+    return "该执行体"
+
+
+_ROUTE_KIND_ALIAS = {
+    "handoff": "explicit_agent",
+    "reroute_size": "auto",
+    "fallback_model": "auto",
+    "wait_busy": "wait_desktop",
+    "cold_start": "cold_start",
+}
+
+
+def route_reason(kind: str, agent: str = "") -> dict:
+    key = str(kind or "")
+    tpl = _ROUTE_TEMPLATES.get(key)
+    if not tpl:
+        return {"kind": "", "text": ""}
+    out_kind = _ROUTE_KIND_ALIAS.get(key, key)
+    return {"kind": out_kind, "text": tpl.format(agent=_agent_display(agent))}
+
+
+def _set_route_reason(task_id: str, kind: str, agent: str = "") -> None:
+    if task_state is None or not task_id:
+        return
+    rr = route_reason(kind, agent)
+    if not rr.get("text"):
+        return
+    try:
+        rr = dict(rr, ts=time.time())
+        task_state.set_meta(task_id, "route_reason", rr)
+    except Exception:
+        pass
+
+
+def _privacy_guard_outbound(text: str, task_id: str, agent: str | None,
+                            op: str = "dispatch",
+                            attachments: list[str] | None = None) -> tuple[bool, str, dict]:
+    """beta.5 B5-P2/P3/P4 出站隐私防火墙（默认关闭；开启后严格 fail-closed，异常绝不放行原文）。"""
+    try:
+        import privacy_firewall as _pf
+    except Exception as e:
+        # 模块缺失且无法确认是否开启时，按安全默认 fail-closed
+        _err_msg = f"隐私防火墙模块不可用，已阻断外发（fail-closed）：{str(e)[:80]}"
+        return False, "", {"code": "SECRET_BLOCKED", "message": _err_msg,
+                           "sensitivity": "secret", "rule_hits": {"module_error": 1}}
+    try:
+        active = _pf.is_active()
+    except Exception as e:
+        return False, "", {"code": "SECRET_BLOCKED",
+                           "message": f"隐私防火墙状态读取异常，已阻断外发（fail-closed）：{str(e)[:80]}",
+                           "sensitivity": "secret", "rule_hits": {"prefs_error": 1}}
+    if not active:
+        return True, text, {}
+    try:
+        res = _pf.guard_outbound(
+            text, task_id=task_id, agent=agent or "", op=op, attachments=attachments
+        )
+    except Exception as e:
+        try:
+            _dbg("privacy firewall ERROR (fail-closed) [%s]: %s" % (op, str(e)[:120]))
+        except Exception:
+            pass
+        res = {
+            "ok": False,
+            "action": "blocked_vault_error",
+            "blocked": True,
+            "code": "SECRET_BLOCKED",
+            "sensitivity": "secret",
+            "rule_hits": {"firewall_error": 1},
+            "message": f"隐私防火墙检查异常，已阻断外发（fail-closed）：{str(e)[:80]}",
+        }
+    if res.get("blocked"):
+        code = str(res.get("code") or "SECRET_BLOCKED")
+        msg = str(res.get("message") or "隐私防火墙已阻止本次外发")
+        try:
+            _dbg("privacy firewall BLOCK [%s] %s (%s)" % (op, code, agent or ""))
+        except Exception:
+            pass
+        if task_state is not None and op == "dispatch":
+            try:
+                if not task_state.get_task(task_id):
+                    task_state.create_task(task_id, agent, "[隐私防火墙已阻断外发]", None)
+                task_state.set_status(task_id, "failed", msg)
+                task_state.set_meta(task_id, "error", {
+                    "code": code,
+                    "category": "flow",
+                    "label": "隐私防火墙阻断" if code == "SECRET_BLOCKED" else "仅本地模式阻断",
+                    "hint": msg,
+                    "action": {"action": "none", "label": "知道了"},
+                    "actions": [{"action": "none", "label": "知道了"}],
+                })
+                task_state.set_meta(task_id, "privacy", {
+                    "redacted": False,
+                    "blocked": True,
+                    "sensitivity": res.get("sensitivity") or "secret",
+                    "rule_hits": res.get("rule_hits") or {},
+                    "placeholder_count": 0,
+                })
+            except Exception:
+                pass
+        _record_failure_ledger(agent, {"code": code, "category": "flow"},
+                               stage="detect", source=op, ui_state="blocked")
+        return False, "", res
+    out_text = str(res.get("redacted_text") if res.get("redacted_text") is not None else text)
+    if res.get("action") == "redacted" and task_state is not None and task_id:
+        try:
+            task_state.set_meta(task_id, "privacy", {
+                "redacted": True,
+                "sensitivity": res.get("sensitivity") or "confidential",
+                "rule_hits": res.get("rule_hits") or {},
+                "placeholder_count": int(res.get("placeholder_count") or 0),
+            })
+        except Exception:
+            pass
+    return True, out_text, res
+
+
 def deliver(task_id: str, text: str, agent: str | None = None,
             model_override: str | None = None,
             effort: str | None = None,
@@ -1422,7 +1925,8 @@ def deliver(task_id: str, text: str, agent: str | None = None,
             context_tier: str | None = None,
             thinking_level: str | None = None,
             max_mode: bool | None = None,
-            auto_continue: bool = True) -> dict:
+            auto_continue: bool = True,
+            model_explicit: bool | None = None) -> dict:
     """投递入口(v2.5): 系统性意图判定 → 状态机流转 → 瞬态重试 → 会话/用量记录。
 
     ① 意图判定(task_state.classify):延续请求自动路由到同会话续发;
@@ -1436,7 +1940,14 @@ def deliver(task_id: str, text: str, agent: str | None = None,
       策略按入口分级; 来源写入任务元数据。缺省按 console。"""
     from cdp_driver import _dbg
     t0 = time.monotonic()
-    agent_resolved = agent or _infer_agent(text)
+    _inferred_agent = None
+    if not agent:
+        _inferred_agent = _infer_agent(text)
+    agent_resolved = agent or _inferred_agent
+    _explicit_model = (model_override is not None if model_explicit is None
+                       else bool(model_explicit))
+    _route_kind = ("explicit_agent" if agent else
+                   ("explicit_model" if model_override is not None else "auto"))
 
     # 已归档任务只读：排队中的派发/重试若在归档后才执行，绝不能 create_task
     # 重置状态或 set_status(running) 把 closed 任务重新拉活（2026-12-22 fuzzer 实锤）。
@@ -1449,8 +1960,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         except Exception:
             pass
 
-    # ⓪ 入口级安全闸(2026-12-05, 所有投递路径必经): 语音/控制台/MCP/定时
-    #    同一套裁决(此前控制台与 MCP 绕过安全闸, 同一句话语音被拒而它们直执行)。
+    # ⓪ 入口级安全闸(2026-12-05, 所有投递路径必经): 放在脱敏前执行，确保基于路径/金额的安全规则不被脱敏致盲
     src = (source or "").strip() or "console"
     try:
         import task_executor as _te
@@ -1463,7 +1973,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         if task_state is not None:
             try:
                 if not task_state.get_task(task_id):
-                    task_state.create_task(task_id, agent_resolved, text,
+                    task_state.create_task(task_id, agent_resolved, "[安全闸拒绝]",
                                            model_override)
                 task_state.set_meta(task_id, "source", src)
                 task_state.set_status(task_id, "failed", msg)
@@ -1487,7 +1997,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
             if task_state is not None:
                 try:
                     if not task_state.get_task(task_id):
-                        task_state.create_task(task_id, agent_resolved, text,
+                        task_state.create_task(task_id, agent_resolved, "[技能安全闸拒绝]",
                                                model_override)
                     task_state.set_meta(task_id, "source", src)
                     task_state.set_status(task_id, "failed", msg)
@@ -1503,44 +2013,57 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                                    ui_state="blocked")
             return {"ok": False, "speak": msg}
 
-    # ① 系统性意图判定:延续/引用文本优先绑定已有任务（不新建）
-    #    2026-12-18: 用 resolve_continuation 支持“继续上一个任务/接着刚才的”及
-    #    done/failed 任务的同任务续发；显式点名 agent 才按 agent 过滤，未点名时
-    #    跨执行体找最近任务，避免“继续上一个任务”被默认执行体截走另开新单。
-    if task_state is not None and auto_continue and src not in ("recurring",
-                                                                "schedule"):
-        _cont = None
+    # ① 系统性意图判定: 先确定最终目标任务 id，再在最终 task_id 下执行出站隐私防火墙，
+    #    避免按新 task_id 脱敏却把占位符塞进旧任务会话导致占位符错配。
+    _cont = None
+    if task_state is not None and auto_continue and src not in ("recurring", "schedule"):
         try:
             _cont = task_state.resolve_continuation(text, agent=agent)
         except Exception:
             _cont = None
-        if _cont:
-            target = _cont.get("task_id") or ""
-            _tst = _cont.get("status")
-            if _tst == "paused":
-                return {"ok": False, "code": "TASK_PAUSED", "task_id": target,
-                        "continued": True,
-                        "speak": f"任务 {target} 已暂停，请先在任务中心恢复再继续。"}
-            target_agent = (_cont.get("agent") or agent_resolved or "")
-            if _tst in (task_state.QUEUED, task_state.DISPATCHING,
-                        task_state.RUNNING):
-                n = task_state.queue_follow_up(target, text)
-                _dbg("follow_up queued for %s (n=%s)" % (target, n))
-                try:
-                    kick_follow_up_worker()
-                except Exception:
-                    pass
-                return {"ok": True, "queued": n, "task_id": target,
-                        "continued": True, "waiting_turn": True,
-                        "speak": f"任务 {target} 还在执行中,本次跟进已排队"
-                                 f"(第 {n} 条),该单完成后自动续发"}
-            _dbg("intent=continue -> %s (%s)" % (target, _tst))
-            result = follow_up(target, text, agent=target_agent)
-            if isinstance(result, dict):
-                result = dict(result)
-                result.setdefault("task_id", target)
-                result.setdefault("continued", True)
-            return result
+    _eff_tid = (_cont.get("task_id") or task_id) if _cont else task_id
+    _eff_agent = ((_cont.get("agent") or agent_resolved) if _cont else agent_resolved) or ""
+
+    # ⓪·0 出站隐私防火墙（beta.5 B5-P2/P3/P4，含附件扫描，默认关闭；开启后 fail-closed）
+    _pf_ok, text, _pf_meta = _privacy_guard_outbound(
+        text, task_id=_eff_tid, agent=_eff_agent,
+        op=("follow_up" if _cont else "dispatch"),
+        attachments=attachments,
+    )
+    if not _pf_ok:
+        return {
+            "ok": False,
+            "code": _pf_meta.get("code") or "SECRET_BLOCKED",
+            "speak": _pf_meta.get("message") or "隐私防火墙已阻止外发",
+        }
+
+    if _cont:
+        target = _cont.get("task_id") or ""
+        _tst = _cont.get("status")
+        if _tst == "paused":
+            return {"ok": False, "code": "TASK_PAUSED", "task_id": target,
+                    "continued": True,
+                    "speak": f"任务 {target} 已暂停，请先在任务中心恢复再继续。"}
+        target_agent = (_cont.get("agent") or agent_resolved or "")
+        if _tst in (task_state.QUEUED, task_state.DISPATCHING,
+                    task_state.RUNNING):
+            n = task_state.queue_follow_up(target, text)
+            _dbg("follow_up queued for %s (n=%s)" % (target, n))
+            try:
+                kick_follow_up_worker()
+            except Exception:
+                pass
+            return {"ok": True, "queued": n, "task_id": target,
+                    "continued": True, "waiting_turn": True,
+                    "speak": f"任务 {target} 还在执行中,本次跟进已排队"
+                             f"(第 {n} 条),该单完成后自动续发"}
+        _dbg("intent=continue -> %s (%s)" % (target, _tst))
+        result = follow_up(target, text, agent=target_agent)
+        if isinstance(result, dict):
+            result = dict(result)
+            result.setdefault("task_id", target)
+            result.setdefault("continued", True)
+        return result
 
     # ①·5 额度耗尽自动降级(2026-12-21, 确定性离线规则, 不依赖任何大模型):
     #   状态: agent_errors.quota_blocked(agent) —— 该执行体付费档报过 QUOTA_EXHAUSTED 且
@@ -1571,6 +2094,19 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         text, memory_info = agent_memory.inject_memory_with_meta(text)
     except Exception:
         pass
+    # 若项目记忆注入了额外文本，再过一遍出站隐私防火墙（已有占位符不受影响）
+    if memory_info and text != raw_text:
+        _pf_ok2, text, _pf_meta2 = _privacy_guard_outbound(
+            text, task_id=task_id, agent=agent_resolved, op="dispatch"
+        )
+        if not _pf_ok2:
+            return {
+                "ok": False,
+                "code": _pf_meta2.get("code") or "SECRET_BLOCKED",
+                "speak": _pf_meta2.get("message") or "隐私防火墙已阻止外发",
+            }
+        if _pf_meta2.get("action") == "redacted":
+            _pf_meta = _pf_meta2
     # ⓪·3 输入长度闸(2026-12-13): 文本装不进执行体的输入框/模型上下文时不再
     #    发出去。此前 WorkBuddy/CodeBuddy 超过 100,000 字会被输入框**静默截断**
     #    (界面无提示): 任务看着发出去了, 实际只发了前半段; Trae/豆包超过模型
@@ -1604,6 +2140,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         return {"ok": False, "speak": msg, "code": "INPUT_TOO_LONG"}
     if size["action"] == "reroute":
         agent_resolved = size["agent"]
+        _route_kind = "reroute_size"
     if size.get("model"):
         model_override = size["model"]
 
@@ -1637,14 +2174,46 @@ def deliver(task_id: str, text: str, agent: str | None = None,
             return {"ok": False, "speak": msg, "code": "TIER_SWITCH_FAILED"}
 
     if task_state is not None:
+        _preserved_dispatch_meta = {}
         try:
             _pre_ct = task_state.get_task(task_id)
             if _pre_ct and _pre_ct.get("lifecycle") == task_state.LIFECYCLE_CLOSED:
                 return {"ok": False, "code": "TASK_CLOSED",
                         "speak": "任务 %s 已归档，不能重新派发" % task_id}
+            # beta.4 G4: 异步派发受理后、worker 进入 deliver 前用户可能已停止/暂停；
+            # create_task 会把状态重置为 dispatching，必须先拒绝，避免复活已取消任务。
+            _pre_st = str((_pre_ct or {}).get("status") or "")
+            if _pre_st in ("cancelled", "paused"):
+                return {"ok": False,
+                        "code": "CANCELLED" if _pre_st == "cancelled" else "PAUSED",
+                        "speak": ("任务已停止，不再投递" if _pre_st == "cancelled"
+                                  else "任务已暂停，不再投递")}
+            if isinstance(_pre_ct, dict):
+                for _mk in ("worktree", "worktree_path", "worktree_branch", "route_decision"):
+                    if _pre_ct.get(_mk) is not None:
+                        _preserved_dispatch_meta[_mk] = _pre_ct.get(_mk)
         except Exception:
             pass
         task_state.create_task(task_id, agent_resolved, raw_text, model_override)
+        _set_route_reason(task_id, _route_kind, agent_resolved)
+        try:
+            task_state.set_meta(task_id, "model_explicit", bool(_explicit_model))
+            # beta.4 M10: 本地可观测字段 model_source（explicit / auto / auto_fallback）
+            task_state.set_meta(task_id, "model_source",
+                                "explicit" if _explicit_model
+                                else ("auto_fallback" if _auto_fb_from is not None
+                                      else "auto"))
+            for _mk, _mv in _preserved_dispatch_meta.items():
+                task_state.set_meta(task_id, _mk, _mv)
+            if _pf_meta and _pf_meta.get("action") == "redacted":
+                task_state.set_meta(task_id, "privacy", {
+                    "redacted": True,
+                    "sensitivity": _pf_meta.get("sensitivity") or "confidential",
+                    "rule_hits": _pf_meta.get("rule_hits") or {},
+                    "placeholder_count": int(_pf_meta.get("placeholder_count") or 0),
+                })
+        except Exception:
+            pass
         # 版本同步(2026-12-22): 当前安装版本不在实测基线内时非阻断标记，
         # 任务卡/事件可追踪；失败时作为反馈线索（反馈流程见 FEATURE-POINT-SOP）。
         _mark_version_untested(task_id, agent_resolved)
@@ -1707,6 +2276,45 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                                      str(model_override or ""))
             except Exception:
                 pass
+            _set_route_reason(task_id, "fallback_model", agent_resolved)
+
+    # beta.4 M2-B: 429 跨进程冷却/熔断闸门 —— 冷却期内不再打上游，直接失败并给出可重试时间
+    try:
+        import agent_errors as _ae_cd
+        _cd = _ae_cd.rate_gate(agent_resolved, str(model_override or ""))
+    except Exception:
+        _cd = None
+    if _cd:
+        _left = int(_cd.get("remaining_s") or 1)
+        _cd_msg = "请求被限流，冷却中（约 %d 秒后可重试）" % _left
+        try:
+            if task_state is not None:
+                task_state.set_status(task_id, task_state.FAILED, _cd_msg)
+                task_state.set_meta(task_id, "error", {
+                    "code": "RATE_LIMITED", "category": "account",
+                    "label": "请求被限流", "hint": _cd_msg,
+                    "retry_after": _left, "rule": "rate_cooldown"})
+                task_state.set_meta(task_id, "rate_limit", {
+                    "retry_after": _left, "ts": time.time(),
+                    "action": "wait_retry",
+                    "cooldown_until": _cd.get("until"),
+                    "failures": int(_cd.get("count") or 0),
+                    "circuit_open": bool(_cd.get("circuit_open")),
+                    "half_open": bool(_cd.get("half_open")),
+                    "half_open_busy": bool(_cd.get("half_open_busy")),
+                    "phase": _cd.get("phase") or ("half_open_busy"
+                                                  if _cd.get("half_open")
+                                                  else "open")})
+                task_state.add_event(task_id, "rate_limit",
+                                     "限流冷却中，暂不投递",
+                                     "约 %d 秒后可重试" % _left)
+                _set_route_reason(task_id, "rate_limited", agent_resolved)
+        except Exception:
+            pass
+        _record_failure_ledger(agent_resolved, {"code": "RATE_LIMITED",
+                                                 "category": "account"},
+                               stage="detect", source=src, ui_state="blocked")
+        return {"ok": False, "speak": _cd_msg, "code": "RATE_LIMITED"}
 
     # ②·pre 执行前置判定(必经闸门, 2026-12-01 用户定则成文):
     #   先判执行体当前状态与任务归属, 再决定 继续接上/新会话/排队。
@@ -1722,6 +2330,8 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         pass
     if pf["action"] == "reject":
         _rej_reason = pf.get("reason") or "前置判定拒绝投递"
+        if "正在处理" in _rej_reason:
+            _set_route_reason(task_id, "wait_busy", agent_resolved)
         _rej_code = ("AGENT_BUSY" if "正在处理" in _rej_reason
                      else "PREFLIGHT_REJECT")
         # 2026-12-18 实机(OpenCode busy): 此前直接 return, 任务停在 dispatching
@@ -1744,10 +2354,29 @@ def deliver(task_id: str, text: str, agent: str | None = None,
 
     # (项目记忆已在建任务前注入, 见 ② 处的说明 —— 输入长度闸要量到注入后的文本)
     # new_session 决策 → WB 先开全新会话(不接在当前活动会话上)
-    if pf["action"] == "deliver_new_session" and agent_resolved == "workbuddy":
+    if pf["action"] == "deliver_new_session" and wb_family.is_workbuddy(agent_resolved):
         try:
-            from cdp_driver import new_chat
-            _pre = _with_desk(agent_resolved, task_id, new_chat)
+            _pre = _with_desk(agent_resolved, task_id,
+                              wb_family.driver_for(agent_resolved).new_chat)
+            if isinstance(_pre, dict) and _pre.get("code") == "DESK_LOCK_TIMEOUT":
+                _dl_msg = _pre.get("speak") or "等待桌面锁超时"
+                if task_state is not None:
+                    try:
+                        task_state.set_status(task_id, task_state.FAILED, _dl_msg)
+                        task_state.set_meta(task_id, "error", {
+                            "code": "DESK_LOCK_TIMEOUT", "category": "bridge",
+                            "label": "等待桌面锁超时", "hint": _dl_msg,
+                            "retryable": True, "rule": "desk_lock"})
+                        task_state.add_event(task_id, "error",
+                                             "等待桌面锁超时", _dl_msg[:160])
+                    except Exception:
+                        pass
+                _record_failure_ledger(
+                    agent_resolved, {"code": "DESK_LOCK_TIMEOUT",
+                                     "category": "bridge"},
+                    stage="detect", source=src, ui_state="blocked")
+                return {"ok": False, "code": "DESK_LOCK_TIMEOUT",
+                        "speak": _dl_msg}
             if isinstance(_pre, dict) and _pre.get("aborted"):
                 return {"ok": False, "code": _pre.get("code"),
                         "speak": _pre.get("speak") or "任务已取消"}
@@ -1783,9 +2412,17 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                 "speak": result.get("speak") or "任务已取消"}
     if not result.get("ok"):
         err = result.get("speak") or ""
-        if any(m in err for m in _TRANSIENT) and \
-                not any(p in err.lower() for p in _PERMANENT):
-            _dbg("transient retry: %s" % err[:90])
+        _retry_ok = True
+        if task_state is not None:
+            try:
+                _t_rt = task_state.get_task(task_id) or {}
+                if _t_rt.get("lifecycle") == task_state.LIFECYCLE_CLOSED or \
+                        _t_rt.get("status") in ("cancelled", "paused"):
+                    _retry_ok = False
+            except Exception:
+                pass
+        if _retry_ok and _can_auto_retry(result):
+            _dbg("transient retry (safe, not_sent): %s" % err[:90])
             time.sleep(8)
             result = _with_desk(
                 agent_resolved, task_id,
@@ -1807,18 +2444,17 @@ def deliver(task_id: str, text: str, agent: str | None = None,
     #   c) 成功且本次是**非免费档**跑通的 → 说明付费额度恢复, 清掉 quota_blocked。
     _pre_meta = _TASK_META.get(task_id) or {}
     _attempted = _pre_meta.get("model")
-    if result.get("ok"):
-        try:
-            import agent_errors as _ae_n
-            _sp0 = str(result.get("speak") or "")
-            if _sp0 and _ae_n.is_quota_notice_reply(_sp0):
-                result = {"ok": False, "speak": "执行失败:" + _sp0.strip()}
-        except Exception:
-            pass
+    result = _normalize_reply_result(result)
     try:
         import agent_errors as _ae_qr
     except Exception:
         _ae_qr = None
+    if result.get("ok"):
+        try:
+            import agent_errors as _ae_rclr
+            _ae_rclr.clear_rate_limit(agent_resolved, str(_attempted or ""))
+        except Exception:
+            pass
     if not result.get("ok"):
         _fb_code = ""
         if _ae_qr is not None:
@@ -1833,7 +2469,27 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                                             str(result.get("speak") or ""))
             except Exception:
                 pass
-            _fb_model = _quota_fallback_model(agent_resolved, _attempted, text)
+            if _explicit_model:
+                # B4-38/M2: 用户显式指定模型时永不自动降级到免费档
+                try:
+                    if task_state is not None:
+                        task_state.set_meta(task_id, "model_fallback_blocked", {
+                            "from": str(_attempted or ""),
+                            "reason": "QUOTA_EXHAUSTED", "ts": time.time(),
+                            "rule": "explicit_model_pin"})
+                        task_state.add_event(
+                            task_id, "model", "显式模型不自动降级",
+                            "原模型 %s 额度不足，保留原选择，等待用户处理"
+                            % (_attempted or "?"))
+                except Exception:
+                    pass
+                result = dict(result)
+                result["code"] = "FALLBACK_FORBIDDEN"
+                result["speak"] = (result.get("speak") or "") + \
+                    "（显式指定模型，不自动降级）"
+                _fb_model = None
+            else:
+                _fb_model = _quota_fallback_model(agent_resolved, _attempted, text)
             if _fb_model:
                 _dbg("quota fallback: %s 模型 %s 额度耗尽 -> 自动改用免费档 %s"
                      % (task_id, _attempted or "?", _fb_model))
@@ -1858,6 +2514,38 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                 if isinstance(result, dict) and result.get("aborted"):
                     return {"ok": False, "code": result.get("code"),
                             "speak": result.get("speak") or "任务已取消"}
+        elif _fb_code == "RATE_LIMITED":
+            result = dict(result)
+            result["code"] = "RATE_LIMITED"
+            try:
+                _ra = _retry_after_seconds(str(result.get("speak") or ""))
+                _cd_ent = None
+                try:
+                    import agent_errors as _ae_rl
+                    _cd_ent = _ae_rl.record_rate_limit(
+                        agent_resolved, str(_attempted or ""), _ra)
+                except Exception:
+                    _cd_ent = None
+                if task_state is not None:
+                    _wait_ra = _ra if _ra is not None else (
+                        (_cd_ent or {}).get("retry_after"))
+                    _circuit = bool((_cd_ent or {}).get("circuit_open"))
+                    task_state.set_meta(task_id, "rate_limit", {
+                        "retry_after": _wait_ra, "ts": time.time(),
+                        "action": "wait_retry",
+                        "cooldown_until": (_cd_ent or {}).get("until"),
+                        "failures": int((_cd_ent or {}).get("count") or 1),
+                        "circuit_open": _circuit})
+                    task_state.add_event(
+                        task_id, "rate_limit",
+                        "限流熔断已触发" if _circuit else "请求被限流，暂不自动重试",
+                        ("冷却 %s 秒（连续 %s 次）" % (
+                            int(_wait_ra), int((_cd_ent or {}).get("count") or 1)))
+                        if _wait_ra is not None
+                        else "请稍后重试或换模型/执行体")
+                    _set_route_reason(task_id, "rate_limited", agent_resolved)
+            except Exception:
+                pass
     else:
         if _ae_qr is not None:
             try:
@@ -1926,6 +2614,12 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                 if cur == "paused" and result.get("ok"):
                     _preserve_paused_turn(task_id, raw_text, result,
                                           time.monotonic() - t0)
+                if cur == "cancelled":
+                    try:
+                        import worktree_manager as _wm_cl
+                        _wm_cl.cleanup_if_clean(task_id, reason="auto_clean_cancelled")
+                    except Exception:
+                        pass
                 _dbg("task %s keep user-state %s (skip %s)"
                      % (task_id, cur, final_status))
                 return result
@@ -1934,6 +2628,12 @@ def deliver(task_id: str, text: str, agent: str | None = None,
         _out_reply = (_partial_text if _uncertain else
                       (result.get("speak") or ""))
         task_state.set_status(task_id, final_status, _out_reply)
+        if final_status == "failed":
+            try:
+                import worktree_manager as _wm_fl
+                _wm_fl.cleanup_if_clean(task_id, reason="auto_clean_failed")
+            except Exception:
+                pass
         if _waiting_user:
             try:
                 _wu_reason = str(result.get("speak") or "执行体在等你回答")[:200]
@@ -1949,7 +2649,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
             except Exception:
                 pass
             try:
-                _notify_needs_user(task_id, raw_text, _wu_reason)
+                _notify_needs_user(task_id, "", "执行体在等你回答")
             except Exception:
                 pass
         elif _uncertain:
@@ -2000,14 +2700,22 @@ def deliver(task_id: str, text: str, agent: str | None = None,
             try:
                 import agent_errors
                 err = agent_errors.classify(result.get("speak") or "")
+                if result.get("code") == "FALLBACK_FORBIDDEN":
+                    err = {
+                        "code": "FALLBACK_FORBIDDEN", "category": "account",
+                        "label": "显式模型不自动降级",
+                        "hint": "用户显式指定了模型，额度不足时不自动改用其它模型；请换模型或充值后重试",
+                        "raw": str(result.get("speak") or "")[:500],
+                        "retryable": False, "rule": "explicit_model_pin",
+                    }
                 task_state.set_meta(task_id, "error", err)
                 if err.get("code") == "USER_INTERRUPTED":
                     # 用户接管桌面不是执行体故障: 不污染健康账本, 标记待用户处理
                     task_state.set_meta(task_id, "needs_action", {
                         "kind": "user_interrupted",
                         "reason": err.get("hint") or err.get("label") or "检测到用户操作"})
-                    _notify_needs_user(task_id, raw_text,
-                                       err.get("hint") or err.get("label") or "")
+                    _notify_needs_user(task_id, "",
+                                       err.get("label") or "检测到用户操作")
                 else:
                     agent_errors.record_health(
                         agent_resolved, False, result.get("speak") or "",
@@ -2018,8 +2726,8 @@ def deliver(task_id: str, text: str, agent: str | None = None,
                     task_state.set_meta(task_id, "needs_action", {
                         "kind": "permission",
                         "reason": err.get("hint") or err.get("label") or "客户端需要你处理"})
-                    _notify_needs_user(task_id, raw_text,
-                                       err.get("hint") or err.get("label") or "")
+                    _notify_needs_user(task_id, "",
+                                       err.get("label") or "客户端需要你处理")
             except Exception:
                 pass
         if fork_error:
@@ -2062,7 +2770,7 @@ def deliver(task_id: str, text: str, agent: str | None = None,
 
 
 # 并行执行体(每任务独立会话, 可并行多任务): 2026-12-01 实验 A/B/C 实证
-_PARALLEL_AGENTS = ("workbuddy", "doubao")
+_PARALLEL_AGENTS = ("workbuddy", "workbuddy-ai", "doubao")
 
 
 def preflight(agent: str, task_id: str) -> dict:
@@ -2084,10 +2792,9 @@ def preflight(agent: str, task_id: str) -> dict:
     # ⓪ 用户手动活动感知(v2.8, 仅 WB —— UI 信号自动判, 不问用户):
     #   停止按钮可见 = 有回合在跑(用户手动任务!); 活动会话非桥柄 =
     #   用户手动会话。WB 支持并行 → 开新会话投递, 绝不打断用户回合。
-    if agent == "workbuddy":
+    if wb_family.is_workbuddy(agent):
         try:
-            import cdp_driver
-            act = cdp_driver.activity_state()
+            act = wb_family.driver_for(agent).activity_state()
             checks.append({"check": "user_activity", **{
                 k: act.get(k) for k in
                 ("stop_visible", "has_title", "is_bridge_session")}})
@@ -2129,7 +2836,7 @@ def preflight(agent: str, task_id: str) -> dict:
 
     # ② 会话归属(WB): 新任务默认新会话隔离 —— 不接在当前活动会话上
     # (用户可能正在会话里干活; new_chat 由调用方执行)。
-    if agent == "workbuddy":
+    if wb_family.is_workbuddy(agent):
         checks.append({"check": "session_isolation",
                        "action": "new_chat_before_deliver"})
 
@@ -2255,12 +2962,31 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
         sess = obs.session_detail(task_id)
     except Exception:
         pass
+    _t_seed = {}
     if not sess:
-        _t_seed = {}
         try:
             _t_seed = task_state.get_task(task_id) or {}
         except Exception:
             _t_seed = {}
+    # ⓪·0 出站隐私防火墙（必须在 seeded/普通续发分支之前统一拦截，防止 mcp_server/org_loop 绕过）
+    _pf_tgt = (
+        agent
+        or (sess.get("agent") if isinstance(sess, dict) else "")
+        or _t_seed.get("active_agent")
+        or _t_seed.get("agent")
+        or ""
+    )
+    _pf_ok, text, _pf_meta = _privacy_guard_outbound(
+        text, task_id=task_id, agent=_pf_tgt, op="follow_up"
+    )
+    if not _pf_ok:
+        return _reject_result(
+            _pf_tgt,
+            _pf_meta.get("message") or "隐私防火墙已阻止外发",
+            code=str(_pf_meta.get("code") or "SECRET_BLOCKED"),
+            source="follow_up",
+        )
+    if not sess:
         if _t_seed.get("seed_context"):
             return _follow_up_seeded(task_id, text, agent,
                                      str(_t_seed.get("seed_context") or ""))
@@ -2358,6 +3084,13 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                 _new_id = "fu-%s-%s" % (task_id[:18],
                                         time.strftime("%m%d-%H%M%S"))
                 _degrade_text = _follow_up_degrade_text(task_id, text)
+                # 若开启了隐私脱敏，先把旧 task_id 占位符在内存还原，再由 deliver(_new_id, ...) 按 _new_id 重映射
+                try:
+                    import privacy_firewall as _pf_dg
+                    if _pf_dg.is_active():
+                        _degrade_text, _ = _pf_dg.reidentify(_degrade_text, task_id)
+                except Exception:
+                    pass
                 # 2026-12-21: 降级出的新任务是原任务的延续 —— 原任务记录的是目录里
                 # 真实存在的模型(显式点名的 Hy4 flash / 之前自动选中的 GLM-5.4 等)
                 # 就沿用它, 不按退化后变长的文本重新自动选档(实测: 点名免费档的
@@ -2373,7 +3106,8 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                 r = deliver(_new_id, _degrade_text, agent=tgt,
                             model_override=_m0 or None,
                             source=_guard_task.get("source") or "console",
-                            auto_continue=False)
+                            auto_continue=False,
+                            model_explicit=False)
                 r["speak"] = ("原任务 %s 当前窗口已切走(%s), "
                               "已带原任务上下文转新任务继续。 "
                               % (cur, cur_status)) + (r.get("speak") or "")
@@ -2405,7 +3139,7 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
         _pick = _pick_choice_option(_fk_card.get("options") or [], text)
         if _pick:
             import agent_observability as _obs_c
-            import cdp_driver as _cdp_c
+            _cdp_c = wb_family.driver_for(tgt)
             _orig_c = ""
             try:
                 _tc0 = task_state.get_task(task_id) or {}
@@ -2425,7 +3159,7 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                         task_text=_orig_c))
             finally:
                 if _busy_claimed_c:
-                    _release_busy(tgt)
+                    _release_busy(tgt, task_id)
             if not _res_c.get("ok"):
                 return {"ok": False,
                         "speak": _res_c.get("speak") or "选择卡选项应答失败"}
@@ -2610,12 +3344,16 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                 code="BUSY", source="follow_up")
         _busy_claimed = True
     try:
-        try:
-            import desk_lock as _dl
-            _dl.acquire(tgt, on_wait=lambda: _desk_wait_note(task_id, tgt))
-            _desk_held = True
-        except Exception:
-            pass
+        if _needs_desk_lock(tgt):
+            try:
+                import desk_lock as _dl
+                if not _dl.acquire(tgt, on_wait=lambda: _desk_wait_note(task_id, tgt)):
+                    return _reject_result(
+                        tgt or "", "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试",
+                        code="DESK_LOCK_TIMEOUT", source="follow_up")
+                _desk_held = True
+            except Exception:
+                pass
         # 2026-12-19 修正: 等待桌面锁后重检任务状态（放在主 try/finally 内，确保锁必释放）
         _t_post = (task_state.get_task(task_id) or {}) if task_state is not None else {}
         if _t_post.get("lifecycle") == task_state.LIFECYCLE_CLOSED:
@@ -2643,18 +3381,19 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                                   code="TASK_CLOSED", source="follow_up")
         _mark_waiting(task_id, tgt, "跟进")
         if reg.get("driver") == "cdp":
-            from cdp_driver import deliver_and_collect
-            reply = deliver_and_collect(fu_text,
-                                        timeout=fu_timeout,
-                                        follow_up=True,
-                                        task_text=orig_text,
-                                        resume_title=resume_title,
-                                        resume_marker=resume_marker,
-                                        resume_id=resume_id)
+            _wbd = wb_family.driver_for(tgt)
+            reply = _wbd.deliver_and_collect(
+                fu_text,
+                timeout=fu_timeout,
+                follow_up=True,
+                task_text=orig_text,
+                resume_title=resume_title,
+                resume_marker=resume_marker,
+                resume_id=resume_id)
             # 2026-12-20: 首轮没能记下会话句柄时(当时新会话卡还没进侧栏), 续发
             # 成功即说明就在这个会话里 —— 这时补记句柄, 供之后切回原任务。
             try:
-                import cdp_driver as _cdp_h
+                _cdp_h = _wbd
                 if not _cdp_h.last_session_title() \
                         and not _cdp_h.last_session_id():
                     _cdp_h.capture_session_title(timeout=1.0)
@@ -2682,8 +3421,9 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                 _fmodel = None
             _feffort = str(_ft_meta.get("effort") or "").strip() or None
             if mod in ("dsh_driver", "opencode_driver"):
-                # CLI 插件：显式传任务保存的 session_id/model/effort，避免
+                # CLI 插件：显式传任务保存的 session_id/model/effort/cwd，避免
                 # 对比轮/其他任务/桥重启改写全局最后会话后串接错会话或丢档位。
+                _wt_cwd = str(_ft_meta.get("worktree_path") or "").strip() or None
                 _recover_reason = ""
                 if not _fsid:
                     # 没有保存会话 ID 时不能回退到进程全局最后会话（可能属于
@@ -2691,11 +3431,11 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                     _recover_reason = "任务未保存会话 ID"
                 else:
                     try:
-                        if mod == "dsh_driver":
+                        if _wt_cwd:
                             reply = drv.send_and_collect_follow_up(
                                 fu_text, timeout=_to, model=_fmodel,
                                 effort=_feffort, session_id=_fsid,
-                                allow_global_fallback=False)
+                                allow_global_fallback=False, cwd=_wt_cwd)
                         else:
                             reply = drv.send_and_collect_follow_up(
                                 fu_text, timeout=_to, model=_fmodel,
@@ -2725,9 +3465,14 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
                         ("以下是本任务此前的上下文（原会话已失效，现新建会话继续）：\n"
                          + "\n\n".join(_seed_parts) + "\n\n用户的新指令：" + fu_text)
                         if _seed_parts else fu_text)
-                    reply = drv.send_and_collect(
-                        _recover_text, timeout=_to, model=_fmodel,
-                        effort=_feffort)
+                    if _wt_cwd:
+                        reply = drv.send_and_collect(
+                            _recover_text, timeout=_to, model=_fmodel,
+                            effort=_feffort, cwd=_wt_cwd)
+                    else:
+                        reply = drv.send_and_collect(
+                            _recover_text, timeout=_to, model=_fmodel,
+                            effort=_feffort)
                     try:
                         task_state.set_meta(task_id, "session_recovered", {
                             "ts": time.time(), "old_session_id": _fsid,
@@ -2932,7 +3677,7 @@ def follow_up(task_id: str, text: str, agent: str | None = None,
             except Exception:
                 pass
         if _busy_claimed:
-            _release_busy(tgt)
+            _release_busy(tgt, task_id)
 
 
 def _pause_for_budget(task_id: str, reason: str) -> None:
@@ -2989,7 +3734,10 @@ def _follow_up_seeded(task_id: str, text: str, agent: str | None,
     t0 = time.monotonic()
     try:
         import desk_lock as _dl
-        _dl.acquire(tgt, on_wait=lambda: _desk_wait_note(task_id, tgt))
+        if not _dl.acquire(tgt, on_wait=lambda: _desk_wait_note(task_id, tgt)):
+            _release_busy(tgt, task_id)
+            return {"ok": False, "code": "DESK_LOCK_TIMEOUT",
+                    "speak": "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试"}
         _desk_held = True
     except Exception:
         pass
@@ -3073,7 +3821,7 @@ def _follow_up_seeded(task_id: str, text: str, agent: str | None,
                 _dl2.release()
             except Exception:
                 pass
-        _release_busy(tgt)
+        _release_busy(tgt, task_id)
 
 
 def agent_busy(agent: str) -> bool:
@@ -3082,8 +3830,13 @@ def agent_busy(agent: str) -> bool:
 
 
 def _notify_task_status(task_id: str, status: str, reply: str = "") -> None:
-    """任务走到用户可见的终态时, 给桌面壳托盘写一条通知(尽力而为)。"""
-    if status not in ("done", "failed", "awaiting_input"):
+    """任务走到需要用户关注的终态时, 给桌面壳托盘写一条通知(尽力而为)。
+
+    成功默认安静(beta.4 M5 / USER-SURFACE-CONTRACT): done 不再弹托盘气泡;
+    仅 failed / awaiting_input 通知。气泡只承载「执行体 + 状态/错误标签」,
+    绝不携带任务提示词、回复正文或本机路径。
+    """
+    if status not in ("failed", "awaiting_input"):
         return
     if task_state is None:
         return
@@ -3093,13 +3846,17 @@ def _notify_task_status(task_id: str, status: str, reply: str = "") -> None:
         return
     try:
         t = task_state.get_task(task_id) or {}
-        title = (t.get("first_prompt") or t.get("text") or task_id or "")[:60]
         agent = t.get("active_agent") or t.get("agent") or ""
-        label = {"done": "完成", "failed": "失败",
+        label = {"failed": "失败",
                  "awaiting_input": "需要你处理"}.get(status, status)
-        msg = "%s · %s" % (agent or "执行体", title)
-        if reply:
-            msg += "：" + str(reply).replace("\n", " ")[:80]
+        if status == "failed":
+            err = (t.get("error_label")
+                   or (t.get("route_decision") or {}).get("error_label")
+                   or "")
+            base = "执行失败" + ("：" + str(err)[:60] if err else "，请在任务中心查看原因")
+        else:
+            base = "任务需要你处理，请在任务中心查看"
+        msg = "%s · %s" % (agent or "执行体", base)
         import tray_notify
         tray_notify.push(status, "BotCabin · 任务" + label, msg,
                          task_id=task_id, status=status)
@@ -3164,7 +3921,8 @@ def _build_review_prompt(t: dict, primary: str, reply: str) -> str:
     return "\n\n".join(parts)
 
 
-def review_task(task_id: str, reviewer_agent: str) -> dict:
+def review_task(task_id: str, reviewer_agent: str, model: str | None = None,
+                tiers: dict | None = None) -> dict:
     """多 Agent 复核 v1：任务完成后，让另一个执行体只读复核当前结果。
 
     不修改任务 last_reply/status/turns；结果写入 task.review 元数据并追加
@@ -3263,9 +4021,13 @@ def review_task(task_id: str, reviewer_agent: str) -> dict:
     except Exception:
         pass
     rid = "rv-%s-%s" % (task_id[-8:], time.strftime("%m%d-%H%M%S"))
+    _rv_model = _resolve_op_model(t, reviewer, model)
+    _rv_tiers = _resolve_op_tiers(t, reviewer, _rv_model, tiers)
     rv_meta = {
         "id": rid, "status": "running", "primary": primary,
-        "reviewer": reviewer, "started_ts": time.time(),
+        "reviewer": reviewer, "model": _rv_model or "",
+        "tiers": _rv_tiers or {},
+        "started_ts": time.time(),
     }
     try:
         task_state.set_meta(task_id, "review", dict(rv_meta))
@@ -3287,7 +4049,17 @@ def review_task(task_id: str, reviewer_agent: str) -> dict:
     try:
         try:
             import desk_lock as _dl_rv
-            _dl_rv.acquire(reviewer, on_wait=lambda: _desk_wait_note(task_id, reviewer))
+            if not _dl_rv.acquire(reviewer, on_wait=lambda: _desk_wait_note(task_id, reviewer)):
+                msg = "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试"
+                rv_meta.update({"status": "failed", "error": msg,
+                                "finished_ts": time.time()})
+                try:
+                    task_state.set_meta(task_id, "review", dict(rv_meta))
+                    task_state.add_event(task_id, "review", "独立复核等待桌面锁超时", msg)
+                except Exception:
+                    pass
+                return {"ok": False, "speak": msg,
+                        "code": "DESK_LOCK_TIMEOUT", "review_id": rid}
             desk_held = True
         except Exception:
             pass
@@ -3298,7 +4070,12 @@ def review_task(task_id: str, reviewer_agent: str) -> dict:
             pass
         ad = get_adapter(reviewer)
         t0 = time.monotonic()
-        rv_reply = str(ad.send(prompt, timeout=_to) or "").strip()
+        _rv_kw = {"timeout": _to}
+        if _rv_model:
+            _rv_kw["model"] = _rv_model
+        if _rv_tiers:
+            _rv_kw["tiers"] = _rv_tiers
+        rv_reply = str(ad.send(prompt, **_rv_kw) or "").strip()
         secs = time.monotonic() - t0
         verdict, findings = _parse_review_reply(rv_reply)
         try:
@@ -3355,7 +4132,8 @@ def review_task(task_id: str, reviewer_agent: str) -> dict:
 
 
 def compare_task(task_id: str, target_agent: str, question: str = "",
-                 include_context: bool = True) -> dict:
+                 include_context: bool = True, model: str | None = None,
+                 tiers: dict | None = None) -> dict:
     """B3-05 对比轮 v1（同步执行，由 m2_api 后台线程调用）。
 
     同一任务内，把同一问题串行发给当前执行体与 target_agent；两边都收到
@@ -3462,6 +4240,7 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
         pass
     results = []
     replies = 0
+    desk_timeout = False
     for a in (primary, target):
         cur = task_state.get_task(task_id) or {}
         if cur.get("status") in ("cancelled", "paused"):
@@ -3482,10 +4261,15 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
         try:
             try:
                 import desk_lock as _dl_c
-                _dl_c.acquire(a, on_wait=lambda a=a: _desk_wait_note(task_id, a))
+                if not _dl_c.acquire(a, on_wait=lambda a=a: _desk_wait_note(task_id, a)):
+                    desk_timeout = True
+                    results.append({"agent": a, "ok": False,
+                                    "code": "DESK_LOCK_TIMEOUT",
+                                    "error": "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试"})
+                    break
                 desk_held = True
             except Exception:
-                pass
+                raise
             try:
                 task_state.set_phase(task_id, "comparing", "对比中：%s" % a,
                                      "等待 %s 回答" % a)
@@ -3494,8 +4278,15 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
             _to, _to_info = task_timeout(regs.get(a) or {}, prompt, a)
             _record_timeout_tier(task_id, _to_info, "timeout_tier_compare")
             _mark_version_untested(task_id, a)
+            _cmp_model = _resolve_op_model(t, a, model)
+            _cmp_tiers = _resolve_op_tiers(t, a, _cmp_model, tiers)
             ad = get_adapter(a)
-            reply = ad.send(prompt, timeout=_to)
+            _cmp_kw = {"timeout": _to}
+            if _cmp_model:
+                _cmp_kw["model"] = _cmp_model
+            if _cmp_tiers:
+                _cmp_kw["tiers"] = _cmp_tiers
+            reply = ad.send(prompt, **_cmp_kw)
             reply = str(reply or "")
             secs = time.monotonic() - t0_one
             next_turn = int((task_state.get_task(task_id) or {}).get("turns") or 1) + 1
@@ -3503,11 +4294,12 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
                 import agent_observability as _obs_cmp
                 rec = _obs_cmp.append_turn(
                     task_id, prompt, reply, secs, agent=a,
-                    kind="compare", compare_group=gid)
+                    kind="compare", compare_group=gid, model=_cmp_model)
                 if rec is None:
                     _obs_cmp.record_session(
                         task_id, a, prompt,
                         {"ok": True, "speak": reply}, secs, title="",
+                        model=_cmp_model,
                         turn=next_turn, kind="compare", compare_group=gid)
             except Exception:
                 pass
@@ -3515,10 +4307,12 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
                 task_state.append_turn(
                     task_id, reply, secs, new_status=task_state.RUNNING,
                     prompt=prompt, agent=a, kind="compare",
-                    compare_group=gid)
+                    compare_group=gid, model=_cmp_model)
             except Exception:
                 pass
             results.append({"agent": a, "ok": True,
+                            "model": _cmp_model or "",
+                            "tiers": _cmp_tiers or {},
                             "seconds": round(secs, 1),
                             "chars": len(reply), "reply": reply[:200]})
             replies += 1
@@ -3557,6 +4351,24 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
             task_state.set_meta(task_id, "compare", dict(cmp_meta))
         except Exception:
             pass
+    if desk_timeout:
+        _msg = "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试"
+        try:
+            cmp_meta["results"] = list(results)
+            cmp_meta["status"] = "failed"
+            cmp_meta["finished_ts"] = time.time()
+            task_state.set_meta(task_id, "compare", dict(cmp_meta))
+            task_state.set_status(task_id, task_state.FAILED, _msg)
+            task_state.set_meta(task_id, "error", {
+                "code": "DESK_LOCK_TIMEOUT", "category": "bridge",
+                "label": "等待桌面锁超时", "hint": _msg,
+                "retryable": True, "rule": "desk_lock"})
+            task_state.add_event(task_id, "compare", "对比等待桌面锁超时", _msg)
+        except Exception:
+            pass
+        return {"ok": False, "code": "DESK_LOCK_TIMEOUT",
+                "compare_group": gid, "results": results,
+                "status": "failed", "speak": _msg}
     cur = task_state.get_task(task_id) or {}
     if cur.get("status") in ("cancelled", "paused"):
         try:
@@ -3607,7 +4419,8 @@ def compare_task(task_id: str, target_agent: str, question: str = "",
 
 
 def handoff_task(task_id: str, agent: str, text: str,
-                 model: str | None = None) -> dict:
+                 model: str | None = None,
+                 tiers: dict | None = None) -> dict:
     """跨执行体接力(2026-12-14): 同一任务换一个执行体继续。
 
     与 follow_up 的区别: 目标执行体没有原会话, 必须把任务上下文显式带过去;
@@ -3644,6 +4457,8 @@ def handoff_task(task_id: str, agent: str, text: str,
                               "执行体 %s 未启用, 无法接力" % agent,
                               code="DISABLED", source="handoff")
     old_agent = t.get("active_agent") or t.get("agent") or ""
+    model = _resolve_op_model(t, agent, model)
+    ho_tiers = _resolve_op_tiers(t, agent, model, tiers)
     if old_agent and agent == old_agent:
         return _reject_result(
             agent or "",
@@ -3695,7 +4510,11 @@ def handoff_task(task_id: str, agent: str, text: str,
     _desk_held = False
     try:
         import desk_lock as _dl
-        _dl.acquire(agent, on_wait=lambda: _desk_wait_note(task_id, agent))
+        if not _dl.acquire(agent, on_wait=lambda: _desk_wait_note(task_id, agent)):
+            _release_busy(agent, task_id)
+            return _reject_result(
+                agent or "", "等待桌面锁超时：另一个执行体仍占用桌面，请稍后重试",
+                code="DESK_LOCK_TIMEOUT", source="handoff")
         _desk_held = True
     except Exception:
         pass
@@ -3715,7 +4534,10 @@ def handoff_task(task_id: str, agent: str, text: str,
             _af_ho.set_task_context(task_id, agent)
         except Exception:
             pass
-        task_state.append_agent_run(task_id, agent, handoff_from=old_agent)
+        task_state.append_agent_run(task_id, agent, model=model,
+                                    handoff_from=old_agent,
+                                    tiers=ho_tiers or None)
+        _set_route_reason(task_id, "handoff", agent)
         task_state.add_event(task_id, "handoff", "换执行体接力",
                              "%s → %s" % (old_agent or "?", agent))
         _mark_version_untested(task_id, agent)
@@ -3747,14 +4569,18 @@ def handoff_task(task_id: str, agent: str, text: str,
                 task_state.set_meta(task_id, "model", model)
             except Exception:
                 pass
+        if ho_tiers:
+            _kw["tiers"] = ho_tiers
         reply = ad.send(prompt, **_kw)
         _remember_cli_session(task_id, ad)
         seconds = time.monotonic() - t0
         _record_session(task_id, agent, prompt,
-                        {"ok": True, "speak": reply}, t0, {},
+                        {"ok": True, "speak": reply}, t0,
+                        {"model": model},
                         turn=int(t_fresh.get("turns") or 0) + 1)
         task_state.set_meta(task_id, "seed_context", None)
-        task_state.append_turn(task_id, reply, seconds, prompt=display_prompt)
+        task_state.append_turn(task_id, reply, seconds, prompt=display_prompt,
+                               agent=agent, model=model)
         _dbg("handoff %s -> %s done in %.1fs" % (task_id, agent, seconds))
         # 新执行体若又追问, 规则答得了的继续自动答一轮
         try:
@@ -3865,7 +4691,7 @@ def handoff_task(task_id: str, agent: str, text: str,
                 _dl2.release()
             except Exception:
                 pass
-        _release_busy(agent)
+        _release_busy(agent, task_id)
 
 
 class FollowUpWorker(threading.Thread):
@@ -3953,14 +4779,23 @@ class FollowUpWorker(threading.Thread):
 
     def _continue_one(self, task_id: str, agent: str) -> None:
         from cdp_driver import _dbg
-        text = task_state.pop_follow_up(task_id)
-        if not text:
+        claim = task_state.claim_follow_up(task_id, lease_seconds=120)
+        if not claim:
             return
-        # 已归档任务的残留跟进直接清掉(不占桌面锁、不点击旧会话)
+        text = str(claim.get("text") or "")
+        token = str(claim.get("token") or "")
+        if not text or not token:
+            return
+        # 已归档/取消任务的残留跟进清掉；暂停态只释放租约、保留队列(冻结直到 resume)
         _cur0 = task_state.get_task(task_id) or {}
-        if _cur0.get("lifecycle") == task_state.LIFECYCLE_CLOSED:
-            while task_state.has_queued_follow_up(task_id):
-                task_state.pop_follow_up(task_id)
+        _st0 = _cur0.get("status")
+        if _cur0.get("lifecycle") == task_state.LIFECYCLE_CLOSED or _st0 == "cancelled":
+            task_state.clear_follow_ups(task_id, token=token)
+            for k in (task_id, "busy:" + task_id, "user:" + task_id):
+                self._retries.pop(k, None)
+            return
+        if _st0 == "paused":
+            task_state.release_follow_up(task_id, token)
             return
         t0 = time.monotonic()
 
@@ -3977,8 +4812,7 @@ class FollowUpWorker(threading.Thread):
 
         def _drop_stale() -> None:
             try:
-                while task_state.has_queued_follow_up(task_id):
-                    task_state.pop_follow_up(task_id)
+                task_state.clear_follow_ups(task_id, token=token)
             except Exception:
                 pass
             for k in (task_id, "busy:" + task_id, "user:" + task_id):
@@ -3986,6 +4820,10 @@ class FollowUpWorker(threading.Thread):
 
         result = follow_up(task_id, text, agent=agent)
         if result.get("ok"):
+            try:
+                task_state.ack_follow_up(task_id, token)
+            except Exception:
+                pass
             self._retries.pop(task_id, None)
             self._retries.pop("user:" + task_id, None)
             if result.get("degraded"):
@@ -3995,12 +4833,7 @@ class FollowUpWorker(threading.Thread):
                 except Exception:
                     pass
             _dbg("worker: follow-up delivered for %s" % task_id)
-            try:
-                import telemetry
-                telemetry.notify("BotCabin · 跟进完成",
-                                 (result.get("speak") or "")[:80])
-            except Exception:
-                pass
+            # 成功默认安静(beta.4 M5): 跟进成功不再弹 Windows 气泡; 失败/需处理才通知。
             return
 
         speak = result.get("speak") or ""
@@ -4014,7 +4847,7 @@ class FollowUpWorker(threading.Thread):
             nb = self._retries.get("user:" + task_id, 0) + 1
             self._retries["user:" + task_id] = nb
             if nb <= 12:
-                task_state.requeue_front(task_id, text)
+                task_state.release_follow_up(task_id, token)
                 _dbg("worker: user interacting, requeued (%d/12)" % nb)
                 return
             self._retries.pop("user:" + task_id, None)
@@ -4028,7 +4861,7 @@ class FollowUpWorker(threading.Thread):
             nb = self._retries.get("busy:" + task_id, 0) + 1
             self._retries["busy:" + task_id] = nb
             if nb <= 20:
-                task_state.requeue_front(task_id, text)  # 忙,保持队首下轮再试
+                task_state.release_follow_up(task_id, token)  # 忙,保留队首下轮再试
                 _dbg("worker: %s busy, requeued (%d/20)" % (agent, nb))
                 return
             self._retries.pop("busy:" + task_id, None)
@@ -4037,8 +4870,7 @@ class FollowUpWorker(threading.Thread):
                         or "安全闸拒绝" in speak
                         or "TASK_PAUSED" in str(result.get("code") or "")
                         or "TASK_CLOSED" in str(result.get("code") or ""))
-        if not is_input_err and any(m in speak for m in _TRANSIENT) and \
-                not any(p in speak.lower() for p in _PERMANENT):
+        if not is_input_err and _can_auto_retry(result):
             st = _user_state()
             if st:
                 _drop_stale()
@@ -4046,9 +4878,9 @@ class FollowUpWorker(threading.Thread):
                 return
             n = self._retries.get(task_id, 0) + 1
             self._retries[task_id] = n
-            if n <= 3:
-                task_state.requeue_front(task_id, text)
-                _dbg("worker: transient, requeued (%d/3)" % n)
+            if n <= 1:
+                task_state.release_follow_up(task_id, token)
+                _dbg("worker: safe transient, requeued (%d/1)" % n)
                 return
             speak = f"跟进连续失败 {n} 次:{speak}"
         # 永久失败/重试超限:清队列 + 标 failed + 通知
@@ -4087,14 +4919,18 @@ class FollowUpWorker(threading.Thread):
                 task_state.set_schedule(task_id, sched)
         except Exception:
             pass
-        while task_state.has_queued_follow_up(task_id):
-            task_state.pop_follow_up(task_id)
+        try:
+            task_state.clear_follow_ups(task_id, token=token)
+        except Exception:
+            pass
         self._retries.pop(task_id, None)
         self._retries.pop("busy:" + task_id, None)
         _dbg("worker: follow-up FAILED for %s: %s" % (task_id, speak[:90]))
         try:
             import telemetry
-            telemetry.notify("BotCabin · 跟进失败", speak[:80])
+            _lab = (err or {}).get("label") or "处理失败"
+            telemetry.notify("BotCabin · 跟进失败",
+                             "%s · %s（详情见任务中心）" % (agent or "执行体", _lab))
         except Exception:
             pass
 
@@ -4153,6 +4989,7 @@ def resume_task(task_id: str) -> dict:
     try:
         task_state.set_meta(task_id, "budget_blocked", None)
         task_state.set_meta(task_id, "paused_from", None)
+        task_state.set_meta(task_id, "recovery_state", None)
     except Exception:
         pass
     if task_state.has_queued_follow_up(task_id):
@@ -4184,9 +5021,9 @@ def stop_task(task_id: str) -> dict:
     for agent in agents:
         reg = _registry().get(agent) or {}
         try:
-            if agent == "workbuddy" or reg.get("driver") == "cdp":
-                from cdp_driver import stop_wb
-                clicked = bool(stop_wb()) or clicked
+            if wb_family.is_workbuddy(agent) or reg.get("driver") == "cdp":
+                _wbs = wb_family.driver_for(agent)
+                clicked = bool(_wbs.stop_wb()) or clicked
             elif reg.get("driver") in ("trae", "doubao", "doubaowork", "cb"):
                 import importlib
                 mod = {"trae": "trae_driver",
@@ -4212,8 +5049,7 @@ def stop_task(task_id: str) -> dict:
                           % ("已点击" if clicked else "未找到,仅标记取消"))
     # 停止后不能留旧跟进再被 worker 续发/定时再拉起：清空排队跟进并停用定时计划
     try:
-        while task_state.has_queued_follow_up(task_id):
-            task_state.pop_follow_up(task_id)
+        task_state.clear_follow_ups(task_id)
     except Exception:
         pass
     try:
@@ -4276,8 +5112,7 @@ def stop_all_tasks() -> dict:
         if not tid:
             continue
         try:
-            while task_state.has_queued_follow_up(tid):
-                task_state.pop_follow_up(tid)
+            task_state.clear_follow_ups(tid)
         except Exception:
             pass
     # 急停同时停用所有仍启用的定时续跑计划，避免定时器把已停止/已完成任务再次拉起
@@ -4431,18 +5266,11 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
     _to, _to_info = task_timeout(reg, text, agent)
     _record_timeout_tier(task_id, _to_info)
 
-    with _busy_lock:
-        if _busy.get(agent):
-            # v2.6 并行解锁(A11+preflight): 并行执行体(WB/doubao)每任务
-            # 独立会话可并行 —— preflight 已判会话归属, 此处不拒绝;
-            # 串行执行体保持单并发拒绝。
-            if agent not in _PARALLEL_AGENTS:
-                _record_telemetry(task_id, agent, _tel_complexity, _tel_model,
-                                  False, time.monotonic() - t_start)
-                return {"ok": False,
-                        "speak": f"执行体 {agent} 正在处理上一条任务,请稍后再试"}
-        _busy[agent] = agent if agent in _PARALLEL_AGENTS else True
-        _busy_owner[agent] = task_id
+    if not _try_claim_busy(agent, task_id, allow_parallel=True):
+        _record_telemetry(task_id, agent, _tel_complexity, _tel_model,
+                          False, time.monotonic() - t_start)
+        return {"ok": False,
+                "speak": f"执行体 {agent} 正在处理上一条任务,请稍后再试"}
     try:
         # 标准化能力路径(2026-12-10): 附件/技能/模式由 agent_adapter 统一编排。
         # 仅在新参数出现时走这里; 纯文本+模型+档位仍走原有驱动分支, 避免回归。
@@ -4465,15 +5293,16 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
             except Exception as e:
                 return _driver_fail(e)
         if reg.get("driver") == "cdp":
-            from cdp_driver import deliver_and_collect
-            # 瞬态重试(v1.0.3):界面未就绪/发送竞态是间歇性的,等 10 秒重试一次;
-            # 实测同一任务第二轮即成。非瞬态错误(未找到 exe 等)直接如实返回。
-            transient = ("发送未生效", "请先打开", "首次启动", "聊天面板")
+            _wbd = wb_family.driver_for(agent)
+            deliver_and_collect = _wbd.deliver_and_collect
+            # B4-38/M2: 内层也只允许“确认未发出/未执行”的瞬态错误重试一次；
+            # 发送未生效/已发送后校验失败等可能已产生副作用的错误不再重投。
             last_err = ""
             last_exc = None
             has_tiers = bool(context_tier or thinking_level
                              or max_mode is not None)
-            for attempt in range(1, 3):
+            # B4-38/M2: 内层不再重投；安全重试统一由 deliver 的 _can_auto_retry 控制一次
+            for attempt in range(1, 2):
                 try:
                     # 消耗策略(v2.4): model_override(协助开发钉档)优先,
                     # 否则按任务复杂度自动选档,模型切换在新会话内、输入前执行。
@@ -4485,15 +5314,14 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                         # 任务级档位: 必须在**新会话 + 选模型之后**应用。
                         # 之前的顺序是先切档再投递, 而投递内部会新建会话,
                         # 产品会把模型/档位重置, 用户以为用了 960K 实际回默认。
-                        from cdp_driver import new_chat as _wb_new_chat
+                        _wb_new_chat = _wbd.new_chat
                         model_pref = model_override or pick_model(
                             text, agent, complexity=eff_complex)
                         if not _wb_new_chat():
                             return {"ok": False,
                                     "speak": "执行失败:无法进入全新会话,拒绝投递"}
                         if model_pref:
-                            from cdp_driver import select_model as _wb_select
-                            _wb_select(model_pref)
+                            _wbd.select_model(model_pref)
                         _tier = _apply_tiers(agent, model_pref, context_tier,
                                              thinking_level, max_mode)
                         if not _tier.get("ok"):
@@ -4546,8 +5374,8 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                     # FR-C05 会话柄: 记下刚工作的会话标题,跟进期定向用
                     try:
                         import task_state as _ts
-                        from cdp_driver import last_session_id as _lsi
-                        from cdp_driver import last_session_title
+                        _lsi = _wbd.last_session_id
+                        last_session_title = _wbd.last_session_title
                         if last_session_title():
                             _ts.set_meta(task_id, "session_title",
                                          last_session_title())
@@ -4557,11 +5385,7 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                         pass
                     return {"ok": True, "speak": reply}
                 except Exception as e:
-                    last_err = str(e)
-                    last_exc = e
-                    if attempt < 2 and any(m in last_err for m in transient):
-                        time.sleep(10)
-                        continue
+                    # B4-38/M2: 内层不重试、不 sleep；安全重试仅在 deliver 外层一次
                     return _driver_fail(e)
             return _driver_fail(last_exc if last_exc is not None else last_err)
         if reg.get("driver") == "trae":
@@ -4842,18 +5666,31 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
             except Exception as e:
                 return _driver_fail(e)
         if reg.get("driver") in ("module:dsh_driver", "module:opencode_driver"):
-            # DSH / OpenCode: 走标准适配器, 把模型与推理档真实传给驱动
-            # (DSH 写临时 --patch; OpenCode 传 --model), 不再落到通用插件分支
-            # 只调用无参 send_and_collect 导致模型选择被忽略。
+            # DSH / OpenCode / Claude Code / Codex / Gemini: 走标准 CLI 适配器,
+            # 把模型、推理档与可选 worktree cwd 真实传给驱动, 免桌面锁可并行。
             try:
                 from agent_adapter import get_adapter as _get_cli_ad
                 ad = _get_cli_ad(agent)
                 _mark_waiting(task_id, agent, model_override)
-                reply = ad.send(
-                    text, model=model_override, effort=effort, timeout=_to,
-                    tiers={"context_tier": context_tier,
-                           "thinking_level": thinking_level,
-                           "max_mode": max_mode})
+                _wt_cwd = None
+                try:
+                    _wt_meta = (task_state.get_task(task_id) or {}) if task_state is not None else {}
+                    _wt_cwd = str(_wt_meta.get("worktree_path") or "").strip() or None
+                except Exception:
+                    _wt_cwd = None
+                if _wt_cwd:
+                    reply = ad.send(
+                        text, model=model_override, effort=effort, timeout=_to,
+                        tiers={"context_tier": context_tier,
+                               "thinking_level": thinking_level,
+                               "max_mode": max_mode},
+                        cwd=_wt_cwd)
+                else:
+                    reply = ad.send(
+                        text, model=model_override, effort=effort, timeout=_to,
+                        tiers={"context_tier": context_tier,
+                               "thinking_level": thinking_level,
+                               "max_mode": max_mode})
                 _remember_cli_session(task_id, ad)
                 _tel_ok = True
                 _tel_model = model_override or "auto"
@@ -4933,10 +5770,7 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
         return {"ok": False,
                 "speak": f"执行体 {agent} 的驱动 {reg.get('driver')} 尚未接入"}
     finally:
-        with _busy_lock:
-            _busy[agent] = False
-            if _busy_owner.get(agent) == task_id:
-                _busy_owner.pop(agent, None)
+        _release_busy(agent, task_id)
         _TASK_META[task_id] = {"agent": _tel_agent or agent,
                                "complexity": _tel_complexity,
                                "model": _tel_model}

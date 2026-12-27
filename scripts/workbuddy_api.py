@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import os
 import ssl
 import time
 from pathlib import Path
@@ -251,8 +252,23 @@ def _post(path: str, a: dict, timeout: float = 20.0):
         conn.close()
 
 
+def billing_enabled() -> bool:
+    """可选的 Magpie-token billing 增强：仅当本机已存在 Magpie 授权时才生效。
+
+    不要求用户安装/登录 Magpie、不创建凭据；无 Magpie 时自动跳过并走官方
+    客户端原生连登（含自动唤醒最小化拉起）。如需完全禁用可设
+    BOTCABIN_ENABLE_MAGPIE_BILLING=0。
+    """
+    return str(os.environ.get("BOTCABIN_ENABLE_MAGPIE_BILLING", "1")
+               ).strip().lower() not in ("0", "false", "off", "no", "disable")
+
+
 def checkin_billing() -> dict:
-    """可选增强: billing 积分签到(+100 积分/天)。无 magpie 凭据则跳过。"""
+    """可选增强: billing 积分签到(+100 积分/天)。仅在本机已有 Magpie 授权时生效；
+    无 Magpie 授权自动跳过（不是必需依赖，也不默认向用户索取 Magpie 登录）。"""
+    if not billing_enabled():
+        return {"ok": True, "skipped": True,
+                "note": "disabled_by_default(no_magpie_dependency)"}
     a = _load_auth()
     if not a:
         return {"ok": True, "skipped": True,

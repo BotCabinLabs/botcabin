@@ -1229,10 +1229,17 @@ def _parse_events(stdout: str) -> tuple[str, str]:
 
 
 def _run_headless(text: str, timeout: float, session_id: str = "",
-                  model: str | None = None, effort: str | None = None) -> str:
+                  model: str | None = None, effort: str | None = None,
+                  cwd: str | Path | None = None) -> str:
     exe = _find_exe()
     if not exe:
         raise DshError("未找到 DeepSeek Harness 安装")
+    if cwd is not None and str(cwd).strip():
+        run_cwd = Path(cwd)
+        if not run_cwd.is_dir():
+            raise DshError("配置缺失或不完整: 指定的隔离工作目录不存在")
+    else:
+        run_cwd = _workspace()
     workspace = _workspace()
     with _run_lock:
         patch = _patch_file(workspace, model=model, effort=effort)
@@ -1256,7 +1263,7 @@ def _run_headless(text: str, timeout: float, session_id: str = "",
         argv = _build_argv(exe, run_patch, session_id)
         nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
-            argv, cwd=str(workspace), env=_env(),
+            argv, cwd=str(run_cwd), env=_env(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, creationflags=nw,
         )
@@ -1326,17 +1333,19 @@ def new_session() -> None:
 
 def send_and_collect(text: str, timeout: float = 300,
                      model: str | None = None,
-                     effort: str | None = None) -> str:
+                     effort: str | None = None,
+                     cwd: str | Path | None = None) -> str:
     """发送一条新任务(新 DSH headless 会话), 返回最终回复文本。"""
     new_session()
-    return _run_headless(text, timeout, "", model=model, effort=effort)
+    return _run_headless(text, timeout, "", model=model, effort=effort, cwd=cwd)
 
 
 def send_and_collect_follow_up(text: str, timeout: float = 300,
                                model: str | None = None,
                                effort: str | None = None,
                                session_id: str | None = None,
-                               allow_global_fallback: bool = True) -> str:
+                               allow_global_fallback: bool = True,
+                               cwd: str | Path | None = None) -> str:
     """跟进: 续接指定/上次 sessionId 的 DSH 会话。
 
     allow_global_fallback=False 时，任务没有保存 session_id 就不回退到进程
@@ -1345,7 +1354,7 @@ def send_and_collect_follow_up(text: str, timeout: float = 300,
     with _last_lock:
         sid = str(session_id or (
             _last_session_id if allow_global_fallback else "") or "")
-    return _run_headless(text, timeout, sid, model=model, effort=effort)
+    return _run_headless(text, timeout, sid, model=model, effort=effort, cwd=cwd)
 
 
 def last_session_id() -> str:

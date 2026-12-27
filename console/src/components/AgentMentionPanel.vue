@@ -1,7 +1,8 @@
 <template>
   <!-- @ 执行体面板(2026-12-21): 输入 @ 后弹出的候选框。只做展示/点选;
        键盘导航(↑↓/Enter/Tab/Esc)由宿主输入框的 keydown 处理。 -->
-  <div class="at-panel" role="listbox" aria-label="选择执行体">
+  <div class="at-panel" :class="{ down }" :style="{ maxHeight: maxHeight + 'px' }"
+       role="listbox" aria-label="选择执行体">
     <div class="at-head">
       选择执行体 <span class="at-hint">↑↓ 选择 · Enter/Tab 选定 · Esc 关闭</span>
     </div>
@@ -25,47 +26,58 @@
 <script setup>
 defineProps({
   items: { type: Array, default: () => [] },
-  selected: { type: Number, default: 0 }
+  selected: { type: Number, default: 0 },
+  down: { type: Boolean, default: false },
+  maxHeight: { type: Number, default: 300 }
 })
 defineEmits(['pick', 'hover'])
 </script>
 
 <style scoped>
+/* 与 MenuPicker / 斜杠命令同一套浮层：输入框上方，不挤压页面布局 */
 .at-panel {
-  margin: 2px 0 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--r, 10px);
-  background: var(--bg-elev);
-  box-shadow: var(--shadow-panel);
-  max-height: 264px;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 60;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-card);
+  box-shadow: var(--shadow-pop);
+  max-height: min(300px, calc(100vh - 24px));
   overflow: auto;
-  padding: 4px;
+  padding: 5px;
 }
+.at-panel.down { top: calc(100% + 8px); bottom: auto; }
 .at-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  padding: 5px 8px 7px;
-  font-size: 11.5px;
-  letter-spacing: .04em;
+  padding: 5px 8px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .02em;
   color: var(--fg-faint);
   border-bottom: 1px solid var(--border-faint);
+  margin-bottom: 2px;
 }
-.at-hint { font-size: 11px; color: var(--fg-faint); }
+.at-hint { font-size: 10px; font-weight: 400; color: var(--fg-faint); }
 .at-item {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 7px 9px;
+  padding: 7px 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--fg);
   text-align: left;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
 }
 .at-item.on, .at-item:hover { background: var(--accent-fill); }

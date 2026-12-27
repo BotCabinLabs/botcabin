@@ -51,6 +51,12 @@ CODES = {
                           "在该应用内切换可用模型(或更新模型目录)后重试"),
     "QUOTA_EXHAUSTED": ("account", "额度/积分不足",
                         "签到/充值或切换免费档后重试"),
+    "ACCOUNT_RESTRICTED": ("account", "账号被限制",
+                           "在官方客户端查看限制原因/申诉，或换账号/执行体；不要自动重试"),
+    "SECRET_BLOCKED": ("flow", "隐私防火墙阻断（含高敏凭据）",
+                       "请移除密码、密钥、令牌或银行卡等高敏凭据后再发送"),
+    "LOCAL_ONLY_BLOCKED": ("flow", "仅本地模式已阻止外发",
+                           "当前开启了「仅本地模式」，已阻止发送到云端执行体；可在设置中关闭或改用本地执行体"),
     "SEND_FAIL": ("ui", "发送未生效",
                   "send_mode 改 real_mouse(框架校验 isTrusted)或查选择器"),
     "COLLECT_EMPTY": ("ui", "收集为空(版本差异)",
@@ -97,6 +103,29 @@ CODES = {
                        "查看目标执行体状态与错误详情；修复后重试或换一个可用执行体接力"),
     "BUSY": ("flow", "执行体忙碌", "等待或 stop 上一单"),
     "DISABLED": ("env", "执行体已停用", "控制台启用后重跑"),
+    # ---- beta.4 M3 (B4-02/B4-10): 调度/桥侧结构化码 ----
+    "DESK_LOCK_TIMEOUT": ("bridge", "等待桌面锁超时",
+                          "另一个执行体仍占用桌面，请稍后重试或换执行体"),
+    "FALLBACK_FORBIDDEN": ("account", "显式模型不自动降级",
+                           "你显式指定了模型，额度不足时不会自动换模型；换模型或充值后重试"),
+    "OP_IN_FLIGHT": ("flow", "任务已有操作执行中",
+                     "接力/复核/对比正在跑，等它结束后再操作"),
+    "HANDOFF_INFLIGHT": ("flow", "任务正在接力中", "等接力结束后再操作"),
+    "COMPARE_INFLIGHT": ("flow", "任务正在对比中", "等对比结束后再操作"),
+    "REVIEW_INFLIGHT": ("flow", "任务正在复核中", "等复核结束后再操作"),
+    "NO_AGENT_AVAILABLE": ("env", "还没有可用的执行体",
+                           "先到「执行体」页安装或打开一个 AI 应用，再发送任务"),
+    "SAFETY_GATE": ("flow", "被安全闸拦下", "这类操作需要你在控制台确认后执行"),
+    "SKILL_GATE": ("flow", "技能被安全闸拦下", "该技能只能在控制台确认后调用"),
+    "INPUT_TOO_LONG": ("ui", "文本太长未发出", "缩短任务、拆成几段或换执行体后重发"),
+    "TIER_SWITCH_FAILED": ("ui", "任务档位不支持", "去掉该档位要求，或换一个支持的执行体"),
+    "PREFLIGHT_REJECT": ("flow", "前置判定拒绝派发", "稍后重试或换一个执行体"),
+    "AGENT_BUSY": ("flow", "执行体正在处理上一条任务", "等它结束后重试或换执行体"),
+    "UNCERTAIN": ("flow", "待确认（可能已完成）", "按完成处理、重新采集或重试"),
+    "CONFIRM_REQUIRED": ("flow", "需要你确认", "在任务里确认后重试"),
+    "MISSING_INFO": ("flow", "缺少必要信息", "补充信息后继续"),
+    "TASK_CLOSED": ("flow", "任务已归档", "归档任务只读；需要重跑请新建任务"),
+    "TASK_PAUSED": ("flow", "任务已暂停", "先在任务中心恢复再继续"),
     "OK": ("ok", "正常", ""),
     "UNKNOWN": ("framework", "未分类错误",
                 "带完整报错上报桥侧(分类表扩充)"),
@@ -113,6 +142,7 @@ _ERROR_ACTIONS = {
     "SELECTOR_MISS": ("retry", "重试"),
     "MODEL_UNAVAILABLE": ("check_quota", "换模型或检查账号"),
     "QUOTA_EXHAUSTED": ("check_quota", "检查额度/换免费档"),
+    "ACCOUNT_RESTRICTED": ("handoff", "换执行体"),
     "RATE_LIMITED": ("wait_retry", "稍后重试"),
     "NETWORK_ERROR": ("wait_retry", "稍后重试"),
     "SEND_FAIL": ("retry", "重试"),
@@ -130,17 +160,104 @@ _ERROR_ACTIONS = {
     "EXE_NOT_FOUND": ("check_app", "检查安装"),
     "DEBUG_PORT_FAIL": ("check_app", "检查应用"),
     "NO_DRIVABLE_PAGE": ("check_app", "打开聊天页"),
+    # beta.4 M3 (B4-02/B4-10)
+    "DESK_LOCK_TIMEOUT": ("wait_retry", "稍后重试"),
+    "FALLBACK_FORBIDDEN": ("check_quota", "换模型或检查额度"),
+    "OP_IN_FLIGHT": ("wait_retry", "稍后重试"),
+    "HANDOFF_INFLIGHT": ("wait_retry", "等接力结束"),
+    "COMPARE_INFLIGHT": ("wait_retry", "等对比结束"),
+    "REVIEW_INFLIGHT": ("wait_retry", "等复核结束"),
+    "NO_AGENT_AVAILABLE": ("check_app", "去安装/打开应用"),
+    "SAFETY_GATE": ("none", "需在控制台确认"),
+    "SKILL_GATE": ("none", "需在控制台确认"),
+    "INPUT_TOO_LONG": ("none", "缩短后重发"),
+    "TIER_SWITCH_FAILED": ("retry", "去掉档位重试"),
+    "PREFLIGHT_REJECT": ("wait_retry", "稍后重试"),
+    "AGENT_BUSY": ("wait_retry", "稍后重试"),
+    "CONFIRM_REQUIRED": ("answer", "去确认"),
+    "MISSING_INFO": ("answer", "去补充"),
+    "TASK_CLOSED": ("none", "任务已归档"),
+    "TASK_PAUSED": ("none", "先恢复任务"),
 }
 
 
+def _error_code_of(err) -> str:
+    return str(err.get("code") if isinstance(err, dict) else (err or "")).strip().upper()
+
+
 def action_for(err) -> dict:
-    """把错误(码或 classify 结果)映射成用户下一步动作 {action,label}。"""
-    code = str(err.get("code") if isinstance(err, dict) else (err or "")).strip().upper()
+    """把错误(码或 classify 结果)映射成用户下一步动作 {code,action,label}。
+
+    保持既有兼容语义：未知码默认 retry/重试；多动作/复制诊断用 actions_for。
+    """
+    code = _error_code_of(err)
     action, label = _ERROR_ACTIONS.get(code, ("retry", "重试"))
     return {"code": code or "UNKNOWN", "action": action, "label": label}
 
+
+_COPY_DIAG_ACTION = {"action": "copy_diag", "label": "复制诊断"}
+_HANDOFF_SECONDARY_ACTIONS = frozenset({"check_quota", "check_app", "login",
+                                        "wait_retry"})
+
+
+def actions_for(err, *, retry_after=None) -> list[dict]:
+    """错误 → 用户下一步动作列表（首项为主按钮，至少 1 项）。
+
+    未知错误不假装能修：主按钮复制诊断，次按钮“仍然重试”（需确认）。
+    wait_retry 只提示等待（可带 Retry-After 秒数），不自动重投。
+    """
+    code = _error_code_of(err)
+    primary = _ERROR_ACTIONS.get(code)
+    out: list[dict] = []
+    if primary is None:
+        out.append(dict(_COPY_DIAG_ACTION, primary=True))
+        out.append({"action": "retry", "label": "仍然重试",
+                    "primary": False, "confirm": True})
+        return out
+    action, label = primary
+    if code == "RATE_LIMITED" and action == "wait_retry" and retry_after is not None:
+        try:
+            sec = max(1, int(round(float(retry_after))))
+            label = "等待 %d 秒后重试" % sec
+        except (TypeError, ValueError):
+            pass
+    if action != "none":
+        item = {"action": action, "label": label, "primary": True}
+        if code == "TIER_SWITCH_FAILED":
+            item["drop_tiers"] = True
+        out.append(item)
+    if action in _HANDOFF_SECONDARY_ACTIONS and code != "NO_AGENT_AVAILABLE":
+        out.append({"action": "handoff", "label": "换执行体", "primary": False})
+    out.append(dict(_COPY_DIAG_ACTION, primary=(action == "none")))
+    return out
+
 # 关键词 → 错误码(顺序即优先级,先专后泛)
 _RULES = [
+    # ---- 签到/唤醒通道内部哨兵串(2026-12-26 L6): 必须先于通用规则, 否则落
+    #      UNKNOWN 显示「未分类错误」; 覆盖 checkin_wake/ui_checkin 全部错误标记 ----
+    (r"running_not_ready|already_running", "DEBUG_PORT_FAIL"),
+    (r"not_checked_all_queries|get_fail_all_queries|no_alice_entries", "TIMEOUT"),
+    (r"not_running_quiet|quiet_unsupported|not_running|launch_failed|launch_not_ready",
+     "WINDOW_NOT_FOUND"),
+    (r"login_required|login_unknown", "LOGIN_WALL"),
+    (r"\bdesk_busy\b", "DESK_LOCK_TIMEOUT"),
+    (r"bad_json", "VENDOR_REJECTED"),
+    # ---- beta.4 M3: 桥侧/调度侧结构化短语（必须先于通用“超时/模型/安全闸”）----
+    (r"等待桌面锁超时|desk[_ ]?lock.{0,10}timeout|DESK_LOCK_TIMEOUT",
+     "DESK_LOCK_TIMEOUT"),
+    (r"显式指定模型.{0,12}不自动降级|显式模型不自动降级|model_fallback_blocked|"
+     r"\bFALLBACK_FORBIDDEN\b", "FALLBACK_FORBIDDEN"),
+    (r"已有接力/复核/对比在执行|任务已有操作执行中|OP_IN_FLIGHT", "OP_IN_FLIGHT"),
+    (r"正在接力中|HANDOFF_INFLIGHT", "HANDOFF_INFLIGHT"),
+    (r"正在对比中|COMPARE_INFLIGHT", "COMPARE_INFLIGHT"),
+    (r"正在复核中|REVIEW_INFLIGHT", "REVIEW_INFLIGHT"),
+    (r"还没有可用的执行体|没有可用的执行体|无可用执行体|NO_AGENT_AVAILABLE",
+     "NO_AGENT_AVAILABLE"),
+    (r"技能调用被安全闸拒绝|技能安全闸拒绝|SKILL_GATE", "SKILL_GATE"),
+    (r"被安全闸拒绝|安全闸拒绝|SAFETY_GATE", "SAFETY_GATE"),
+    (r"文本太长.{0,16}发不出去|输入过长未发出|INPUT_TOO_LONG", "INPUT_TOO_LONG"),
+    (r"产品档位不支持|TIER_SWITCH_FAILED", "TIER_SWITCH_FAILED"),
+    (r"前置判定拒绝|PREFLIGHT_REJECT", "PREFLIGHT_REJECT"),
     (r"未找到.{0,8}可执行|可执行文件", "EXE_NOT_FOUND"),
     (r"模型凭据|还没有可用的模型|missing_credential|no api key for provider|端点鉴权失败|\bapi_key\b",
      "CREDENTIALS_MISSING"),
@@ -148,7 +265,7 @@ _RULES = [
      "LOGIN_WALL"),
     (r"未安装|没有安装|请确认已安装|未找到.{0,24}安装(?:位置|包|目录|程序)?", "APP_NOT_INSTALLED"),
     (r"调试口未能启动|调试端口", "DEBUG_PORT_FAIL"),
-    (r"秒退|坏版本|应用损坏|OpenCode 启动失败|启动失败 rc=|启动后未找到窗口|ShellExecute failed",
+    (r"秒退|坏版本|应用损坏|OpenCode 启动失败|启动失败(?:\s*rc=|:)|启动后未找到窗口|ShellExecute failed",
      "APP_BROKEN"),
     # 2026-12-20 实测(QwenWork _find_window): 没启动/窗口没起来, 不同于上面的
     # "启动后仍找不到窗口"(已拉起但没出来 = 应用坏了)。
@@ -188,12 +305,19 @@ _RULES = [
      "QUOTA_EXHAUSTED"),
     (r"端点限流|请求被限流|请求太频繁|\(429\)|rate.?limit|too many requests|"
      r"请求(?:过于)?频繁", "RATE_LIMITED"),
+    # 账号被风控/限制（WorkBuddy 国际版实测 11140 / "Your account has been
+    # restricted due to unusual activity"）：不是模型问题，重试无意义。
+    (r"account\s+has\s+been\s+restricted|account\s+(?:is|was)\s+restricted|"
+     r"unusual\s+activity\s+on\s+this\s+account|restricted\s+due\s+to\s+unusual|"
+     r"accounts?\s+restricted|(?:账号|账户)(?:已被|被|已)?(?:限制|受限)|"
+     r"账号异常活动|账号风险|风控拦截|限制.{0,6}申诉|\b11140\b",
+     "ACCOUNT_RESTRICTED"),
     (r"模型已失效|模型当前不可用|当前模型不可用|切换模型后继续|排队提醒.{0,20}请求量较高|"
-     r"目前排在\s*\d+\s*位|当前账号不可用|模型下拉里没有|模型列表里没有|"
-     r"账户受限|账号受限|账号风险|风控拦截",
+     r"目前排在\s*\d+\s*位|当前账号不可用|模型下拉里没有|模型列表里没有",
      "MODEL_UNAVAILABLE"),
     (r"未配置\s*OpenAI\s*兼容端点|base_url 必须|manifest\.[a-z0-9_.]+\s*必填|"
-     r"manifest\.cdp|js 模式需要|真鼠标模式需要|skill 不能为空|尚未接入",
+     r"manifest\.cdp|js 模式需要|真鼠标模式需要|skill 不能为空|model 不能为空|"
+     r"未知的无头\s*CLI\s*规格|配置缺失或不完整|尚未接入",
      "CONFIG_INVALID"),
     (r"含异常标记|本轮报错.{0,12}任务未执行|CLI 执行失败|没有返回最终结果|"
      r"QwenWork 任务失败", "VENDOR_REJECTED"),
@@ -210,7 +334,8 @@ _RULES = [
      r"输入框|发送按钮", "PANEL_CLOSED"),
     (r"选择器|selector", "SELECTOR_MISS"),
     (r"CDP 投递失败|CDP path 不在白名单|JS 异常|js 异常|窗口度量读取失败|"
-     r"Cannot read properties of null|getBoundingClientRect|cannot access local variable",
+     r"Cannot read properties of null|getBoundingClientRect|cannot access local variable|"
+     r"无法加载.{0,24}cdp_driver|无法加载驱动模块",
      "BRIDGE_ERROR"),
     (r"网络错误|网络异常|连接失败|connection (?:error|refused|reset)|network error|"
      r"端点错误|no close frame received or sent", "NETWORK_ERROR"),
@@ -338,6 +463,7 @@ def health() -> dict:
 # 需要先处理账号/凭据、重试无意义的健康失败码。用于派发前快速止损失败与任务计划冻结。
 ACCOUNT_BLOCK_CODES = frozenset({
     "QUOTA_EXHAUSTED", "RATE_LIMITED", "LOGIN_WALL", "CREDENTIALS_MISSING",
+    "ACCOUNT_RESTRICTED",
 })
 
 
@@ -442,6 +568,245 @@ def quota_blocked(agent: str) -> dict | None:
         return None
 
 
+# beta.4 M2-B: 429 跨进程冷却/熔断状态（按 agent + model 维度，原子替换落盘）。
+# 连续失败达到阈值后指数退避并标记 circuit_open；成功投递后清除。
+RATE_STATE_FILE = ROOT / "data" / "rate_cooldown.json"
+_RATE_THRESHOLD = 2
+
+
+def _r_load() -> dict:
+    try:
+        d = json.loads(RATE_STATE_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _r_save(data: dict) -> None:
+    try:
+        RATE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = RATE_STATE_FILE.with_name("%s.tmp.%d.%d"
+                                        % (RATE_STATE_FILE.name, os.getpid(),
+                                           next(_tmp_seq)))
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        for _ in range(6):
+            try:
+                os.replace(str(tmp), str(RATE_STATE_FILE))
+                return
+            except PermissionError:
+                time.sleep(0.05)
+    except Exception:
+        pass
+
+
+def _rate_key(agent: str, model: str = "") -> str:
+    return "%s|%s" % (str(agent or "").strip().lower(),
+                      str(model or "").strip() or "*")
+
+
+def record_rate_limit(agent: str, model: str = "", retry_after=None,
+                      now: float | None = None) -> dict | None:
+    """记录一次 429：计算冷却 TTL；达到阈值后指数退避并熔断（circuit_open）。"""
+    if not agent:
+        return None
+    now_ts = float(now if now is not None else time.time())
+    try:
+        ra = float(retry_after) if retry_after is not None else None
+    except (TypeError, ValueError):
+        ra = None
+    base = max(1.0, min(3600.0, ra if ra is not None else 30.0))
+    key = _rate_key(agent, model)
+    with _lock:
+        data = _r_load()
+        ent = data.get(key) if isinstance(data.get(key), dict) else {}
+        count = int(ent.get("count") or 0) + 1
+        mult = (2 ** min(count - 1, 5)) if count >= _RATE_THRESHOLD else 1
+        ttl = min(3600.0, base * mult)
+        ent.update({
+            "agent": str(agent or ""), "model": str(model or ""),
+            "count": count, "first_ts": float(ent.get("first_ts") or now_ts),
+            "last_ts": now_ts, "until": now_ts + ttl,
+            "retry_after": round(ttl, 2), "base_retry_after": base,
+            "circuit_open": count >= _RATE_THRESHOLD,
+            "probe_until": 0,
+        })
+        data[key] = ent
+        _r_save(data)
+    return ent
+
+
+def rate_cooldown(agent: str, model: str = "",
+                  now: float | None = None) -> dict | None:
+    """查询是否仍在 429 冷却中；返回带 remaining_s 的条目，否则 None。"""
+    if not agent:
+        return None
+    now_ts = float(now if now is not None else time.time())
+    try:
+        data = _r_load()
+    except Exception:
+        return None
+    a = str(agent or "").strip().lower()
+    keys = []
+    m = str(model or "").strip()
+    if m:
+        keys.extend([_rate_key(a, m), _rate_key(a, "")])
+    else:
+        keys.append(_rate_key(a, ""))
+        keys.extend(k for k in data if str(k).startswith(a + "|"))
+    best = None
+    for k in keys:
+        ent = data.get(k)
+        if not isinstance(ent, dict):
+            continue
+        try:
+            until = float(ent.get("until") or 0)
+        except (TypeError, ValueError):
+            continue
+        if until > now_ts and (best is None or until > float(best.get("until") or 0)):
+            best = dict(ent)
+    if best is not None:
+        best["remaining_s"] = max(1, int(round(float(best["until"]) - now_ts)))
+        return best
+    return None
+
+
+def _rate_keys_for(agent: str, model: str, data: dict) -> list[str]:
+    a = str(agent or "").strip().lower()
+    m = str(model or "").strip()
+    if m:
+        return [_rate_key(a, m), _rate_key(a, "")]
+    return [_rate_key(a, "")] + [k for k in data if str(k).startswith(a + "|")]
+
+
+_RATE_LOCK_FAILED = object()
+
+
+def _rate_state_locked(fn):
+    """在跨进程 state 锁内执行读改写；拿不到锁时返回 _RATE_LOCK_FAILED。"""
+    hold = True
+    try:
+        import desk_lock
+        lock_path = RATE_STATE_FILE.with_name(RATE_STATE_FILE.name + ".lock")
+        deadline = time.time() + 0.5
+        while True:
+            hold = desk_lock.try_file_lock(lock_path)
+            if hold is not None or time.time() >= deadline:
+                break
+            time.sleep(0.01)
+    except Exception:
+        hold = True
+    if hold is None:
+        return _RATE_LOCK_FAILED
+    try:
+        return fn()
+    finally:
+        try:
+            if hold is not True:
+                import desk_lock
+                desk_lock.release_file_lock(hold)
+        except Exception:
+            pass
+
+
+def rate_gate(agent: str, model: str = "",
+              now: float | None = None, lease_s: float = 60.0) -> dict | None:
+    """投递前的 429 闸门: 冷却期内阻断; 冷却到期且熔断过则只放行一个 half-open 探针。
+
+    返回 dict 表示继续阻断(remaining_s/half_open); None 表示允许本次投递。
+    探针失败会由 record_rate_limit 重新开熔断并递增 count; 成功由 clear_rate_limit 清除。
+    """
+    if not agent:
+        return None
+    now_ts = float(now if now is not None else time.time())
+    try:
+        lease = max(1.0, min(300.0, float(lease_s)))
+    except (TypeError, ValueError):
+        lease = 60.0
+
+    def _claim() -> dict | None:
+        try:
+            data = _r_load()
+        except Exception:
+            data = {}
+        keys = _rate_keys_for(agent, model, data)
+        active = None
+        probe_busy = None
+        expired_circuit = []
+        for k in keys:
+            ent = data.get(k)
+            if not isinstance(ent, dict):
+                continue
+            try:
+                until = float(ent.get("until") or 0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until > now_ts:
+                if active is None or until > float(active.get("until") or 0):
+                    active = dict(ent)
+                continue
+            if not ent.get("circuit_open"):
+                continue
+            try:
+                probe_until = float(ent.get("probe_until") or 0)
+            except (TypeError, ValueError):
+                probe_until = 0.0
+            if probe_until > now_ts:
+                if probe_busy is None or probe_until > float(probe_busy.get("probe_until") or 0):
+                    probe_busy = dict(ent)
+                continue
+            expired_circuit.append((str(k), ent))
+        if active is not None:
+            active["remaining_s"] = max(
+                1, int(round(float(active.get("until") or now_ts) - now_ts)))
+            return active
+        if probe_busy is not None:
+            out = dict(probe_busy)
+            out["remaining_s"] = max(
+                1, int(round(float(probe_busy.get("probe_until") or now_ts) - now_ts)))
+            out["half_open"] = True
+            out["half_open_busy"] = True
+            return out
+        if not expired_circuit:
+            return None
+        # 只放行一个探针：原子写入租约，其余并发请求看到 probe_until 后继续阻断。
+        key, ent = max(expired_circuit,
+                       key=lambda kv: float(kv[1].get("until") or 0))
+        ent = dict(ent)
+        ent["probe_until"] = now_ts + lease
+        ent["probe_started_ts"] = now_ts
+        ent["half_open_probes"] = int(ent.get("half_open_probes") or 0) + 1
+        data[key] = ent
+        _r_save(data)
+        return None
+
+    res = _rate_state_locked(_claim)
+    if res is _RATE_LOCK_FAILED:
+        # 锁被其它进程占用且未拿到结果: 保守阻断 1 秒，避免并发集中打上游。
+        return {"remaining_s": 1, "half_open": True, "phase": "lock_busy"}
+    return res
+
+
+def clear_rate_limit(agent: str, model: str = "") -> None:
+    """成功投递后清除该 agent(+model) 的限流/熔断记录。"""
+    if not agent:
+        return
+    with _lock:
+        data = _r_load()
+        changed = False
+        k1 = _rate_key(agent, model)
+        if k1 in data:
+            data.pop(k1, None)
+            changed = True
+        if model:
+            k2 = _rate_key(agent, "")
+            if k2 in data:
+                data.pop(k2, None)
+                changed = True
+        if changed:
+            _r_save(data)
+
+
 # 有些执行体把"积分已用完"当普通回复吐出来(实测 WorkBuddy: 回复正文就是
 # "积分已用完，请购买积分或升级套餐"): 整段回复只有这类提示短句时, 它是阻塞提示
 # 而不是任务结果。只认"整段恰好是提示语"(锚定首尾, ≤120 字, ≤3 行), 长答案里顺带
@@ -465,6 +830,41 @@ def is_quota_notice_reply(reply: str) -> bool:
     if _QUOTA_NOTICE_FULL_RE.match(joined):
         return True
     return all(_QUOTA_NOTICE_FULL_RE.match(ln) is not None for ln in lines)
+
+
+# 2026-12-25 WorkBuddy 国际版实测：账号被限制时客户端把提示当普通回复返回
+# ("Your account has been restricted due to unusual activity" / Task interrupted
+# / 11140)。整段只是这类提示时改判失败，由 classify -> ACCOUNT_RESTRICTED 处理。
+_ACCOUNT_RESTRICTED_REPLY_RE = re.compile(
+    r"(?:your\s+)?account\s+has\s+been\s+restricted|"
+    r"account\s+(?:is|was)\s+restricted|"
+    r"unusual\s+activity\s+on\s+this\s+account|"
+    r"restricted\s+due\s+to\s+unusual\s+activity|"
+    r"(?:账号|账户)(?:已被|被|已)?(?:限制|受限)|账号异常活动|风控拦截",
+    re.I)
+
+
+_ACCOUNT_RESTRICTED_ZH_FULL_RE = re.compile(
+    r"^\s*(?:执行失败\s*[:：]\s*)?(?:任务已中断\s*[:：]?\s*)?"
+    r"(?:你的|您的)?(?:账号|账户)(?:已被|被|已|存在)?"
+    r"(?:限制|受限|异常活动|风险)(?:[，,。.!\s：:].*)?\s*$")
+
+
+def is_account_restricted_reply(reply: str) -> bool:
+    """整段回复是否只是「账号被限制」提示（不是任务结果）。
+
+    仅认整段提示：英文官方短句或中文完整短句；正文中顺带讨论「账号受限」
+    不作为提示语（避免把正常答案误判失败）。
+    """
+    t = (reply or "").strip()
+    if not t or len(t) > 400:
+        return False
+    low = t.lower()
+    if ("your account has been restricted" in low
+            or "unusual activity on this account" in low
+            or "restricted due to unusual activity" in low):
+        return True
+    return bool(_ACCOUNT_RESTRICTED_ZH_FULL_RE.match(t))
 
 
 RETIRED_AGENTS = frozenset({"qoder", "doubaox", "douyin", "douyin-cli"})

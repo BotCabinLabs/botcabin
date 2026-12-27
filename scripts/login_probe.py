@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""login_probe.py —— 五个桌面 AI 客户端的自动登录态探测(只读, 不打印/不保存凭据)。
+"""login_probe.py —— 六个桌面 AI 客户端的自动登录态探测(只读, 不打印/不保存凭据)。
 
 只读取本机客户端已经落盘的登录凭据元数据(不读取/不返回 token 明文、不联网):
   · WorkBuddy : ~/.workbuddy/auth/workbuddy-desktop.info (账号 + auth 过期时间)
@@ -8,6 +8,8 @@
   · 千问办公  : %APPDATA%/QwenWorkCN/auth-v2.dat / auth.dat (加密凭据存在且非空)
   · 豆包      : %LOCALAPPDATA%/Doubao/User Data/Default/Network/Cookies
                 (只查 cookie 名/长度/过期时间, 不解密 value)
+  · 豆包工作  : %LOCALAPPDATA%/DoubaoWork/User Data/Default/Network/Cookies
+                (同上, 只查 cookie 元数据)
 
 返回三态:
   confirmed —— 有有效登录凭据(未过期/可续期)
@@ -115,6 +117,15 @@ def _probe_workbuddy() -> str:
     return "unknown" if saw_file else "required"
 
 
+def _probe_workbuddy_ai() -> str:
+    """国际版登录态元数据（只读过期时间/是否含账号，不输出凭据内容）。"""
+    p = _home() / ".workbuddy-ai" / "auth" / "workbuddy-desktop-ai.info"
+    if not p.is_file():
+        return "required"
+    st = _probe_auth_info(p)
+    return st if st != "unknown" else "unknown"
+
+
 def _probe_codebuddy() -> str:
     files = []
     for root in _localappdata_roots():
@@ -174,14 +185,14 @@ def _probe_qwenwork() -> str:
     return "required"
 
 
-def _probe_doubao() -> str:
+def _probe_doubao_app(app_dir: str = "Doubao") -> str:
     try:
         import sqlite3
     except Exception:
         return "unknown"
     db = None
     for root in _localappdata_roots():
-        cand = (root / "Doubao" / "User Data" / "Default"
+        cand = (root / app_dir / "User Data" / "Default"
                 / "Network" / "Cookies")
         if cand.is_file():
             db = cand
@@ -224,6 +235,14 @@ def _probe_doubao() -> str:
         if elen > 0 and (exp == 0 or exp > now_chrome):
             return "confirmed"
     return "required"
+
+
+def _probe_doubao() -> str:
+    return _probe_doubao_app("Doubao")
+
+
+def _probe_doubaowork() -> str:
+    return _probe_doubao_app("DoubaoWork")
 
 
 def _cdp_eval(port: int, js: str, picker, timeout: float = 1.4):
@@ -332,6 +351,8 @@ def detect_login(agent: str, running: bool = False) -> str:
                 if live != "unknown":
                     return live
             return _probe_workbuddy()
+        if agent == "workbuddy-ai":
+            return _probe_workbuddy_ai()
         if agent == "codebuddy":
             return _probe_codebuddy()
         if agent == "trae":
@@ -344,6 +365,8 @@ def detect_login(agent: str, running: bool = False) -> str:
                 if live != "unknown":
                     return live
             return _probe_doubao()
+        if agent == "doubaowork":
+            return _probe_doubaowork()
     except Exception:
         return "unknown"
     return "unknown"

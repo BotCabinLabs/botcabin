@@ -27,6 +27,7 @@ _TTL = 5.0
 
 _LABELS = {
     "workbuddy": "WorkBuddy",
+    "workbuddy-ai": "WorkBuddy AI",
     "codebuddy": "CodeBuddy",
     "trae": "Trae CN",
     "qwenwork": "千问办公",

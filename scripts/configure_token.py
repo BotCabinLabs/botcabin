@@ -406,11 +406,14 @@ except Exception:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str,
+              headers: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(str(k), str(v))
         self.end_headers()
         self.wfile.write(body)
 
@@ -569,9 +572,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                 import agent_roster
-                self._send(200, json.dumps(agent_roster.snapshot(),
-                                           ensure_ascii=False).encode("utf-8"),
-                           "application/json; charset=utf-8")
+                q = parse_qs(urlparse(self.path).query)
+                fresh = (q.get("fresh") or [""])[0] in ("1", "true", "yes")
+                if fresh:
+                    agent_roster.invalidate_cache()
+                self._send(200, json.dumps(
+                    agent_roster.snapshot(use_cache=not fresh),
+                    ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "agents": [],
                                             "message": str(e)[:160]},
@@ -654,7 +662,194 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                 import m2_api
-                self._send(200, m2_api.tasks_view().encode("utf-8"),
+                q = parse_qs(urlparse(self.path).query)
+                summary = (q.get("summary") or [""])[0].lower() in ("1", "true", "yes")
+                task_id = str((q.get("task_id") or [""])[0] or "").strip()[:128]
+                self._send(200, m2_api.tasks_view(summary=summary,
+                                                 task_id=task_id or None).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/templates":
+            # beta.4 E5/B4-34: 常用任务模板（本地 CRUD）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import templates as _tpl
+                self._send(200, _tpl.list_templates_json().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "items": [],
+                                            "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/model_registry":
+            # beta.4 E6/B4-28: 只读规范模型登记表（Phase 0）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import model_registry
+                self._send(200, model_registry.registry_json().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "models": [],
+                                            "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/model_first/status":
+            # beta.4 E6/B4-29: 模型优先实验开关状态（默认关闭，只读）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import model_router
+                self._send(200, model_router.status_json().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "enabled": False,
+                                            "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/client_events/summary":
+            # beta.4 E4: 本机事件汇总（只读，不含原始 payload/正文）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import client_events
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    days = int((q.get("days") or ["7"])[0] or 7)
+                except (TypeError, ValueError):
+                    days = 7
+                self._send(200, client_events.summary(days=days).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p in ("/api/local_insights", "/api/local_insights/export.csv"):
+            # beta.4 E4/B4-22: 本地聚合统计/CSV 导出（只含计数，不含正文/路径/模型原值）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import local_insights
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    days = int((q.get("days") or ["7"])[0] or 7)
+                except (TypeError, ValueError):
+                    days = 7
+                if _p.endswith("export.csv"):
+                    body = ("\ufeff" + local_insights.export_csv(days=days)).encode("utf-8")
+                    self._send(200, body, "text/csv; charset=utf-8",
+                               {"Content-Disposition":
+                                'attachment; filename="botcabin-local-insights.csv"'})
+                else:
+                    self._send(200, local_insights.build(days=days).encode("utf-8"),
+                               "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p in ("/api/worktrees", "/api/worktrees/inspect",
+                  "/api/pipelines", "/api/pipelines/status"):
+            # P0-4: Git Worktree 隔离与有界异构编排流水线（只读查询）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                q = parse_qs(urlparse(self.path).query)
+                if _p == "/api/worktrees":
+                    import worktree_manager as _wm
+                    body = json.dumps({"ok": True, "items": _wm.list_worktrees(active_only=False)},
+                                      ensure_ascii=False)
+                elif _p == "/api/worktrees/inspect":
+                    import worktree_manager as _wm
+                    tid = (q.get("task_id") or [""])[0]
+                    body = json.dumps(_wm.inspect_worktree(tid), ensure_ascii=False)
+                elif _p == "/api/pipelines":
+                    import orchestrator_chains as _oc
+                    lim = int((q.get("limit") or ["20"])[0] or 20)
+                    body = json.dumps({
+                        "ok": True,
+                        "pipelines": _oc.list_pipelines(),
+                        "runs": _oc.list_runs(limit=lim),
+                    }, ensure_ascii=False)
+                else:
+                    import orchestrator_chains as _oc
+                    rid = (q.get("run_id") or [""])[0]
+                    body = json.dumps(_oc.get_run(rid), ensure_ascii=False)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p in ("/api/scheduler/rank", "/api/scheduler/plan", "/api/scheduler/prefs"):
+            # P0-2 / P1-B: 动态多信号调度评分、推荐链规划与策略查询（只读，不触发 CDP/桌面）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import smart_scheduler as _ss
+                q = parse_qs(urlparse(self.path).query)
+                if _p == "/api/scheduler/prefs":
+                    body = json.dumps({"ok": True, **_ss.get_prefs(),
+                                       "strategies": list(_ss.STRATEGIES.keys())},
+                                      ensure_ascii=False)
+                else:
+                    _loc_q = str((q.get("local_only") or [""])[0]).lower() in ("1", "true", "yes")
+                    if not _loc_q:
+                        try:
+                            import privacy_firewall as _pf_q
+                            _loc_q = bool((_pf_q.get_prefs() or {}).get("local_only"))
+                        except Exception:
+                            _loc_q = False
+                    _fn = _ss.plan_route if _p == "/api/scheduler/plan" else _ss.rank_agents
+                    res = _fn(
+                        text=(q.get("text") or [""])[0][:2000],
+                        strategy=(q.get("strategy") or [""])[0] or None,
+                        task_type=(q.get("task_type") or [""])[0] or None,
+                        local_only=_loc_q,
+                    )
+                    body = json.dumps(res, ensure_ascii=False)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p in ("/api/privacy/status", "/api/privacy/audit"):
+            # beta.5 B5-P1/P7: 隐私防火墙状态/脱敏审计（只读，绝不含原文）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import privacy_firewall as _pf
+                if _p == "/api/privacy/status":
+                    body = _pf.status_json()
+                else:
+                    q = parse_qs(urlparse(self.path).query)
+                    try:
+                        lim = int((q.get("limit") or ["50"])[0] or 50)
+                    except (TypeError, ValueError):
+                        lim = 50
+                    body = _pf.audit_json(limit=lim)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/stats/brief":
+            # beta.4 M7: 首页三数字最小统计（只读、本地按需、不含正文/路径）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    days = int((q.get("days") or ["1"])[0] or 1)
+                except (TypeError, ValueError):
+                    days = 1
+                self._send(200, m2_api.stats_brief(days=days).encode("utf-8"),
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
@@ -673,6 +868,31 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
+            return
+        if _p == "/api/tasks/diagnostic":
+            # beta.4 M3: 本地失败诊断摘要（脱敏、GET 只读；前端先预览/复制）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import task_state as _ts
+                import task_diagnostic as _td
+                q = parse_qs(urlparse(self.path).query)
+                tid = (q.get("task_id") or [""])[0]
+                task = _ts.get_task(tid) if tid else None
+                if not task:
+                    self._send(404, json.dumps(
+                        {"ok": False, "message": "任务不存在"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                self._send(200, json.dumps({
+                    "ok": True, "diagnostic": _td.diagnostic_summary(task),
+                    "text": _td.diagnostic_text(task),
+                }, ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8")
             return
         if _p in ("/api/programs", "/api/programs/get"):
             # 组织层 v1(2026-12-20): Program 概览 / 详情(只读)
@@ -1252,6 +1472,239 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                 import m2_api
                 self._send(200, m2_api.checkin_prefs_set(payload).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/templates/save", "/api/templates/delete"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import templates as _tpl
+                body = (_tpl.save_template(payload)
+                        if self.path.endswith("/save")
+                        else _tpl.delete_template(payload))
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/worktrees/apply", "/api/worktrees/remove",
+                         "/api/worktrees/compare", "/api/worktrees/arena-vote",
+                         "/api/pipelines/run", "/api/pipelines/save",
+                         "/api/pipelines/delete"):
+            # P0-4 / P1-A: Worktree 审阅对比/Arena择优/应用/清理 & 有界编排流水线控制（仅本机）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 64 * 1024:
+                    self._send(413, json.dumps({"ok": False, "message": "请求过大"},
+                                               ensure_ascii=False).encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                if self.path == "/api/worktrees/apply":
+                    import worktree_manager as _wm
+                    res = _wm.apply_worktree_patch(
+                        str((payload or {}).get("task_id") or ""),
+                        dry_run=bool((payload or {}).get("dry_run")),
+                    )
+                elif self.path == "/api/worktrees/remove":
+                    import worktree_manager as _wm
+                    res = _wm.remove_worktree(
+                        str((payload or {}).get("task_id") or ""),
+                        delete_branch=bool((payload or {}).get("delete_branch", True)),
+                    )
+                elif self.path == "/api/worktrees/compare":
+                    import worktree_manager as _wm
+                    res = _wm.compare_worktrees(
+                        str((payload or {}).get("task_a") or ""),
+                        str((payload or {}).get("task_b") or ""),
+                        blind=bool((payload or {}).get("blind")),
+                    )
+                elif self.path == "/api/worktrees/arena-vote":
+                    import smart_scheduler as _ss
+                    import task_state as _ts
+                    import worktree_manager as _wm
+                    ta = str((payload or {}).get("task_a") or "").strip()
+                    tb = str((payload or {}).get("task_b") or "").strip()
+                    choice = str((payload or {}).get("winner") or "").strip().upper()
+                    if choice not in ("A", "B", "TIE"):
+                        res = {"ok": False, "code": "INVALID_WINNER", "message": "winner 必须是 A / B / TIE"}
+                    else:
+                        cmp_res = _wm.compare_worktrees(ta, tb, blind=False)
+                        if not cmp_res.get("ok"):
+                            res = cmp_res
+                        else:
+                            cands = {c["slot"]: c for c in cmp_res["candidates"]}
+                            ag_a = str(cands["A"].get("agent") or "").strip().lower()
+                            ag_b = str(cands["B"].get("agent") or "").strip().lower()
+                            if not ag_a:
+                                ta_obj = _ts.get_task(ta) or {}
+                                ag_a = str(ta_obj.get("active_agent") or ta_obj.get("agent") or "").lower()
+                            if not ag_b:
+                                tb_obj = _ts.get_task(tb) or {}
+                                ag_b = str(tb_obj.get("active_agent") or tb_obj.get("agent") or "").lower()
+                            if choice == "A" and ag_a:
+                                _ss.record_quality_signal(ag_a, outcome="win", source="arena")
+                                if ag_b and ag_b != ag_a:
+                                    _ss.record_quality_signal(ag_b, outcome="loss", source="arena")
+                            elif choice == "B" and ag_b:
+                                _ss.record_quality_signal(ag_b, outcome="win", source="arena")
+                                if ag_a and ag_a != ag_b:
+                                    _ss.record_quality_signal(ag_a, outcome="loss", source="arena")
+                            elif choice == "TIE":
+                                if ag_a:
+                                    _ss.record_quality_signal(ag_a, outcome="tie", source="arena")
+                                if ag_b and ag_b != ag_a:
+                                    _ss.record_quality_signal(ag_b, outcome="tie", source="arena")
+                            res = {
+                                "ok": True,
+                                "winner": choice,
+                                "revealed": {"A": ag_a, "B": ag_b},
+                                "overlap_risk": cmp_res.get("has_overlap_risk"),
+                                "message": "已记录择优结果并反哺调度评分（未自动合并代码，可手动应用选定补丁）",
+                            }
+                elif self.path == "/api/pipelines/run":
+                    import orchestrator_chains as _oc
+                    res = _oc.start_run(payload if isinstance(payload, dict) else {})
+                elif self.path == "/api/pipelines/save":
+                    import orchestrator_chains as _oc
+                    res = _oc.save_pipeline(payload if isinstance(payload, dict) else {})
+                else:
+                    import orchestrator_chains as _oc
+                    res = _oc.delete_pipeline(str((payload or {}).get("id") or ""))
+                self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path == "/api/scheduler/prefs":
+            # P0-2: 保存默认调度策略与自动路由开关（仅本机）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 16 * 1024:
+                    self._send(413, json.dumps({"ok": False, "message": "请求过大"},
+                                               ensure_ascii=False).encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import smart_scheduler as _ss
+                body = json.dumps(_ss.set_prefs(payload), ensure_ascii=False)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/scheduler/rank", "/api/scheduler/plan"):
+            # P0-2 / P1-B: POST 方式提交较长待评估文本（避免 GET URL 长度限制与日志暴露）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 64 * 1024:
+                    self._send(413, json.dumps({"ok": False, "message": "请求过大"},
+                                               ensure_ascii=False).encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import smart_scheduler as _ss
+                _loc_p = bool((payload or {}).get("local_only"))
+                if not _loc_p:
+                    try:
+                        import privacy_firewall as _pf_p
+                        _loc_p = bool((_pf_p.get_prefs() or {}).get("local_only"))
+                    except Exception:
+                        _loc_p = False
+                _fn = _ss.plan_route if self.path == "/api/scheduler/plan" else _ss.rank_agents
+                res = _fn(
+                    text=str((payload or {}).get("text") or "")[:20000],
+                    strategy=(payload or {}).get("strategy") or None,
+                    task_type=(payload or {}).get("task_type") or None,
+                    local_only=_loc_p,
+                )
+                self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/privacy/prefs", "/api/privacy/preview",
+                         "/api/privacy/vault/terms"):
+            # beta.5 B5-P1/P2/P7: 隐私防火墙配置/脱敏预览/自定义敏感词典（仅本机）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 64 * 1024:
+                    self._send(413, json.dumps(
+                        {"ok": False, "message": "请求过大"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import privacy_firewall as _pf
+                if self.path == "/api/privacy/prefs":
+                    body = _pf.prefs_set_json(payload)
+                elif self.path == "/api/privacy/preview":
+                    body = _pf.preview_json(payload)
+                else:
+                    body = _pf.vault_terms_json(payload)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path == "/api/client_events":
+            # beta.4 E4: 本机控制台事件（白名单校验/批量≤20/16KB；不上传）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 64 * 1024:
+                    self._send(413, json.dumps(
+                        {"ok": False, "message": "事件请求过大"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import client_events
+                events = payload.get("events") if isinstance(payload, dict) else payload
+                self._send(200, client_events.record_batch(events).encode("utf-8"),
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
@@ -1841,8 +2294,9 @@ def main() -> None:
         # 重启前刚开跑的任务, 且之后没有任何清扫会再碰它)
         import bridge_instance as _bi
         _orc = _bi.startup_cleanup()
-        if _orc["cancelled"]:
-            print(f"[config] 重启孤儿任务: {_orc['cancelled']} 个已关闭"
+        if _orc.get("cancelled") or _orc.get("paused"):
+            print(f"[config] 重启孤儿任务: {_orc.get('cancelled', 0)} 个已关闭 + "
+                  f"{_orc.get('paused', 0)} 个状态未知已暂停等待核查"
                   f"(原执行进程已不存在)", flush=True)
     except Exception as _e:
         print(f"[config] 重启孤儿清理失败(不影响页面): {_e}")
@@ -1871,10 +2325,34 @@ def main() -> None:
         # 会让控制台"进行中"数字虚假很久(2026-12-13 实测: probe-save 挂了一下午)。
         _n1 = _ts.expire_stale_active(hours=0.25)
         _n2 = _ts.expire_stale_awaiting(hours=24)
-        if _n1 or _n2:
-            print(f"[config] 过期治理: 僵尸活跃 {_n1} + 超时等待 {_n2} 已关闭")
+        _n3 = _ts.auto_archive_done(ttl_hours=24)
+        _nq = 0
+        try:
+            import task_queue as _tq
+            _nq = _tq.expire_stale_confirm(hours=24)
+        except Exception:
+            pass
+        if _n1 or _n2 or _n3 or _nq:
+            print(f"[config] 过期治理: 僵尸活跃 {_n1} + 超时等待 {_n2} "
+                  f"+ 自动归档 {_n3} + 队列待确认 {_nq} 已关闭")
     except Exception as _e:
         print(f"[config] 过期治理失败(不影响页面): {_e}")
+    # beta.4 M5: 正常完成任务 24h 无操作自动归档（成功零打扰；后台每小时检查一次）
+    try:
+        def _auto_archive_loop():
+            import time as _at
+            while True:
+                _at.sleep(3600)
+                try:
+                    import task_state as _ts_aa
+                    _ts_aa.auto_archive_done(ttl_hours=24)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_auto_archive_loop, daemon=True,
+                         name="auto-archive-done").start()
+    except Exception as _e:
+        print(f"[config] 自动归档 worker 启动失败(不影响页面): {_e}")
     # 签到自动化(2026-12-05 用户实测发现: 此前只在 relay 里跑, 重启后 relay
     # 没开机自启 → 签到永不执行)。控制台服务同样拉起:
     #   recurring worker(每 30s 检查到期签到预设) + 开机补签首扫(延迟 90s)
@@ -1897,7 +2375,7 @@ def main() -> None:
             import time as _bt
             _bt.sleep(90)
             try:
-                sent = _rc.dispatch_due()
+                sent = _rc.dispatch_due(allow_wake=True)
                 ck = [s for s in sent if "checkin" in s]
                 print(f"[config] 开机补签首扫: {len(sent)} 项派发"
                       f"(checkin {len(ck)})")

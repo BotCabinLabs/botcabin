@@ -154,6 +154,10 @@
                 <span class="qw-user" :title="acc.user">{{ acc.user }}</span>
                 <span class="qw-plan">{{ acc.plan }}</span>
               </div>
+              <div v-if="acc.refreshing && !(acc.windows && acc.windows.length)"
+                   class="qw-win">
+                <div class="qw-sub">读取中…（后台刷新，稍后自动更新）</div>
+              </div>
               <div v-for="w in acc.windows" :key="w.name" class="qw-win">
                 <div class="qw-win-line">
                   <span class="qw-name">{{ w.name }}</span>
@@ -212,12 +216,121 @@
           </div>
         </div>
       </section>
+
+      <!-- beta.4 E4/大道至简：本地聚合统计与导出统一归入「会话与用量」，首页只保留入口链接 -->
+      <section class="panel insights-panel" aria-label="本地统计与导出">
+        <div class="panel-head">
+          <div class="ph-l">
+            <span class="panel-title">本地统计与导出</span>
+            <span class="count">近 7 天</span>
+          </div>
+          <span class="panel-link" style="cursor: default">仅聚合计数 · 本机</span>
+        </div>
+        <div class="panel-body">
+          <div v-if="insightsError" class="ins-err" role="alert">
+            {{ insightsError }}
+            <button type="button" class="ins-retry" @click="loadInsights">重试</button>
+          </div>
+          <div v-else-if="insightsLoading" class="ins-muted">加载中…</div>
+          <div v-else-if="insights" class="ins-body">
+            <div class="ins-grid">
+              <div><span>任务</span><b>{{ insights.tasks.total }}</b></div>
+              <div><span>成功率</span><b>{{ insights.tasks.success_rate == null ? '—' : insights.tasks.success_rate + '%' }}</b></div>
+              <div><span>平均耗时</span><b>{{ insights.tasks.avg_wait_s == null ? '—' : insights.tasks.avg_wait_s + 's' }}</b></div>
+              <div><span>签到成功</span><b>{{ insights.checkins.ok }}/{{ insights.checkins.total }}</b></div>
+            </div>
+            <div v-if="insights.tasks.failures.length" class="ins-row">
+              <span class="ins-k">失败原因</span>
+              <span v-for="f in insights.tasks.failures.slice(0, 6)" :key="f.code"
+                    class="ins-tag" :title="f.code">{{ f.label || f.code }} ×{{ f.count }}</span>
+            </div>
+            <div v-if="insights.model_sources.length" class="ins-row">
+              <span class="ins-k">模型来源</span>
+              <span v-for="m in insights.model_sources" :key="m.key"
+                    class="ins-tag">{{ m.key }} ×{{ m.count }}</span>
+            </div>
+            <div v-if="insights.checkins.by_agent.length" class="ins-row">
+              <span class="ins-k">签到明细</span>
+              <span v-for="c in insights.checkins.by_agent" :key="c.agent"
+                    class="ins-tag">{{ c.agent }} 成{{ c.ok }}/{{ c.total }}</span>
+            </div>
+            <div v-if="insights.event_details && insights.event_details.dispatch_funnel && (insights.event_details.dispatch_funnel.home_views || insights.event_details.dispatch_funnel.dispatch_submit)"
+                 class="ins-row">
+              <span class="ins-k">首页派发漏斗</span>
+              <span class="ins-tag">首页访问 ×{{ insights.event_details.dispatch_funnel.home_views || 0 }}</span>
+              <span class="ins-tag">聚焦输入 ×{{ insights.event_details.dispatch_funnel.dispatch_focus || 0 }}</span>
+              <span class="ins-tag">打开模型 ×{{ insights.event_details.dispatch_funnel.model_picker_open || 0 }}</span>
+              <span class="ins-tag">选定模型 ×{{ insights.event_details.dispatch_funnel.model_select || 0 }}</span>
+              <span class="ins-tag">提交 ×{{ insights.event_details.dispatch_funnel.dispatch_submit || 0 }}</span>
+              <span class="ins-tag">创建成功 ×{{ insights.event_details.dispatch_funnel.dispatch_created || 0 }}</span>
+              <span v-if="insights.event_details.dispatch_funnel.dispatch_rejected" class="ins-tag">拒绝 ×{{ insights.event_details.dispatch_funnel.dispatch_rejected }}</span>
+              <span v-if="insights.event_details.dispatch_funnel.dispatch_failed" class="ins-tag">失败 ×{{ insights.event_details.dispatch_funnel.dispatch_failed }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.dispatch_results || []).length"
+                 class="ins-row">
+              <span class="ins-k">派发结果</span>
+              <span v-for="e in insights.event_details.dispatch_results" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.route_modes || []).length"
+                 class="ins-row">
+              <span class="ins-k">路由模式</span>
+              <span v-for="e in insights.event_details.route_modes" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.model_groups || []).length"
+                 class="ins-row">
+              <span class="ins-k">模型来源组</span>
+              <span v-for="e in insights.event_details.model_groups.slice(0, 8)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.model_families || []).length"
+                 class="ins-row">
+              <span class="ins-k">模型家族</span>
+              <span v-for="e in insights.event_details.model_families.slice(0, 8)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.task_actions || []).length"
+                 class="ins-row">
+              <span class="ins-k">常用动作</span>
+              <span v-for="e in insights.event_details.task_actions.slice(0, 8)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.thinking_levels || []).length"
+                 class="ins-row">
+              <span class="ins-k">思考档位</span>
+              <span v-for="e in insights.event_details.thinking_levels.slice(0, 8)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.update_funnel || []).length"
+                 class="ins-row">
+              <span class="ins-k">更新检查</span>
+              <span v-for="e in insights.event_details.update_funnel.slice(0, 6)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="insights.events.length" class="ins-row">
+              <span class="ins-k">事件计数</span>
+              <span v-for="e in insights.events.slice(0, 8)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <div v-if="(insights.event_details && insights.event_details.ui_errors || []).length"
+                 class="ins-row">
+              <span class="ins-k">界面错误</span>
+              <span v-for="e in insights.event_details.ui_errors.slice(0, 6)" :key="e.key"
+                    class="ins-tag">{{ e.key }} ×{{ e.count }}</span>
+            </div>
+            <a class="ins-export" href="/api/local_insights/export.csv?days=7" download>
+              导出 CSV（仅聚合计数）
+            </a>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { api } from '../api.js'
 import PageHeader from '../components/PageHeader.vue'
 import KpiCard from '../components/KpiCard.vue'
@@ -397,6 +510,30 @@ function exportCsv() {
   if (!w) toast('浏览器拦截了下载窗口，请允许弹窗后重试', 'warn', 5000)
 }
 
+let quotaTimer = null
+let quotaRetry = 0
+async function loadQuota() {
+  if (quotaTimer) { clearTimeout(quotaTimer); quotaTimer = null }
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), 12000)
+  try {
+    const r = await fetch('/api/quota-windows', { signal: ctl.signal })
+    if (r.ok) {
+      qw.value = await r.json()
+      const accounts = (qw.value && qw.value.accounts) || []
+      const refreshing = accounts.some(a => a && a.refreshing)
+      if (refreshing && quotaRetry < 10) {
+        quotaRetry += 1
+        quotaTimer = setTimeout(loadQuota, 3000)
+      } else if (!refreshing) {
+        quotaRetry = 0
+      }
+    }
+  } catch { /* 未装/超时/读取失败时保留上次额度卡 */ } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function reload() {
   error.value = ''
   try {
@@ -404,26 +541,96 @@ async function reload() {
   } catch (e) {
     error.value = explainError(e, '用量数据没有加载').message
   }
-  try {
-    const r = await fetch('/api/quota-windows')
-    if (r.ok) qw.value = await r.json()
-  } catch { /* magpie 未装时空态 */ }
+  quotaRetry = 0
+  await loadQuota()
 }
 
-onMounted(reload)
+const insights = ref(null)
+const insightsLoading = ref(false)
+const insightsError = ref('')
+let insightsRequested = false
+async function loadInsights() {
+  if (insightsLoading.value) return
+  insightsRequested = true
+  insightsLoading.value = true
+  insightsError.value = ''
+  try {
+    const r = await api.localInsights(7)
+    if (!r || r.ok === false) throw new Error((r && r.message) || '加载失败')
+    insights.value = r
+  } catch (e) {
+    insightsError.value = (e && e.message) || '本地统计加载失败'
+  } finally {
+    insightsLoading.value = false
+  }
+}
+
+onMounted(() => {
+  reload()
+  loadInsights()
+})
+onUnmounted(() => { if (quotaTimer) clearTimeout(quotaTimer) })
 </script>
 
 <style scoped>
 .usage-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
   align-items: start;
 }
 .filter-panel,
-.quota-panel {
+.quota-panel,
+.insights-panel {
   grid-column: 1 / -1;
 }
+@media (min-width: 1380px) {
+  .usage-table {
+    grid-column: 1;
+  }
+}
+@media (max-width: 980px) {
+  .usage-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.ins-body { display: flex; flex-direction: column; gap: 8px; }
+.ins-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.ins-grid > div { display: flex; flex-direction: column; gap: 1px; }
+.ins-grid span { font-size: 10px; color: var(--fg-faint); }
+.ins-grid b { font-size: 15px; color: var(--fg-dim); font-weight: 600; }
+.ins-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.ins-k { font-size: 11px; color: var(--fg-faint); margin-right: 2px; }
+.ins-tag {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-card);
+  color: var(--fg-dim);
+}
+.ins-export {
+  align-self: flex-start;
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 12px;
+}
+.ins-export:hover { text-decoration: underline; }
+.ins-err { color: var(--warn); }
+.ins-retry {
+  margin-left: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ins-muted { color: var(--fg-faint); }
 
 /* 列宽:名称弹性,数值列固定,模型列吃掉剩余 */
 .usage-tbl {
@@ -477,8 +684,7 @@ onMounted(reload)
 
 /* ---- 模型排行 ---- */
 .models-panel {
-  position: sticky;
-  top: 8px;
+  position: static;
 }
 .model-row {
   padding: 9px 0 10px;

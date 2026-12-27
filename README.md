@@ -4,8 +4,8 @@
   <img src="assets/mark-128.png" width="132" alt="BotCabin">
 </p>
 
-<p align="center"><strong>Your local AI plugboard. One crew, one cabin.</strong><br>
-Turn the desktop AI apps you already use into one coordinated team.</p>
+<p align="center"><strong>Your local AI fleet, one cabin.</strong><br>
+Turn the AI apps and CLI agents already on your device into one local fleet you control.</p>
 
 <p align="center">
   <a href="README.zh-CN.md">中文说明</a> ·
@@ -21,21 +21,21 @@ Turn the desktop AI apps you already use into one coordinated team.</p>
 
 ## Download
 
-**BotCabin v1.0.0-beta.3** — Windows 10/11 · about 24 MB · public beta
+**BotCabin v1.0.0-beta.4** — Windows 10/11 · about 24 MB · public beta
 
-- [Download BotCabin-1.0.0-beta.3.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/BotCabin-1.0.0-beta.3.exe)
-- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.3/SHA256SUMS.txt)
-- [Release notes](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.3) · [Website](https://botcabin.si/)
+- [Download BotCabin-1.0.0-beta.4.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/BotCabin-1.0.0-beta.4.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/SHA256SUMS.txt)
+- [Release notes](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.4) · [Website](https://botcabin.si/)
 
 The build is unsigned; verify the SHA-256 before running. The website provides the primary download and automatic updates; GitHub Releases keeps a mirror of the same file.
 
 ## What BotCabin is
 
-BotCabin is a **local-first, open-source AI agent control desk for Windows**.
+BotCabin is a **local-first, open-source AI agent fleet control desk for Windows**.
 It connects the AI apps and CLI agents already installed and signed in on your
-device — WorkBuddy, CodeBuddy, Trae CN, QwenWork, Doubao, DoubaoWork,
-DeepSeek Harness, OpenCode and others — into one local team that you can
-direct from voice, a web console, MCP, or a schedule.
+device — WorkBuddy, WorkBuddy AI, CodeBuddy, Trae CN, QwenWork, Doubao,
+DoubaoWork, DeepSeek Harness, OpenCode and others — into one local fleet you
+can direct from voice, a web console, MCP, or a schedule.
 
 It is not another chat app, not a hosted SaaS, and not a hardware product.
 Your task content, files and accounts stay on your machine: BotCabin does not
@@ -69,7 +69,9 @@ their own.
 
 ## Executors
 
-WorkBuddy, CodeBuddy, Trae CN, QwenWork, Doubao, DoubaoWork (豆包工作), DeepSeek Harness and OpenCode; plugins and OpenAI-compatible endpoints are extension options.
+Desktop apps: WorkBuddy, WorkBuddy AI, CodeBuddy, Trae CN, QwenWork, Doubao, DoubaoWork (豆包工作).  
+CLI agents: DeepSeek Harness, OpenCode.  
+Plugins and OpenAI-compatible endpoints are extension options.
 
 The exact list available on a machine is shown in the local console after
 installation. BotCabin does not bundle or redistribute third-party apps; you

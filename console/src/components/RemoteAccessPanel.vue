@@ -201,7 +201,8 @@ async function copyPlain() {
 
 onMounted(() => {
   load()
-  timer = setInterval(() => { if (!document.hidden) load() }, 8000)
+  // beta.4 G3: 远程接入状态变化低频；避免设置页空闲被 8s 轮询抬高请求数
+  timer = setInterval(() => { if (!document.hidden) load() }, 60000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
@@ -313,12 +314,12 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   margin-top: 10px;
   padding: 10px;
   border-radius: 8px;
-  border: 1px solid var(--warn, #b7791f);
-  background: var(--bg-elev);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
 }
 .plain-warn {
   font-size: 11px;
-  color: var(--warn, #b7791f);
+  color: var(--warn);
   margin-bottom: 6px;
 }
 .plain-row {

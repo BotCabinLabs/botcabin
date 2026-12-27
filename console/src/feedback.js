@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import { track, pageKind, errorCode, inferErrorMeta } from './analytics.js'
 
 export const feedback = reactive({
   toasts: [],
@@ -23,6 +24,23 @@ export function dismissToast(id) {
 }
 
 export function showError(opts = {}) {
+  try {
+    const inferred = inferErrorMeta(opts.details || opts.message || '', opts.error_code || opts.code)
+    const ec = (opts.error_code || opts.code) ? errorCode(opts.error_code || opts.code) : inferred.error_code
+    const cat = (opts.category && opts.category !== 'unknown')
+      ? opts.category
+      : (inferred.category !== 'unknown' ? inferred.category : (opts.category || 'unknown'))
+    track('ui_error', {
+      error_code: ec,
+      category: cat,
+      ui_state: 'dialog',
+      screen: typeof location !== 'undefined'
+        ? pageKind(location.hash ? location.hash.replace(/^#/, '') : location.pathname)
+        : 'other',
+      retryable: typeof opts.retry === 'function',
+      action: opts.action || undefined,
+    })
+  } catch { /* 统计失败不影响弹窗 */ }
   feedback.dialog = {
     title: opts.title || '操作失败',
     message: opts.message || '请稍后重试。',

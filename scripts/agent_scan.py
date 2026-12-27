@@ -19,6 +19,9 @@ from pathlib import Path
 
 # 内置执行体(扫描到 = 已接入,不用再导)
 BUILTIN = {
+    # 国际版放前面：_match_builtin 按插入顺序做子串匹配，"WorkBuddy AI"
+    # 不能被泛化的 "workbuddy" 抢走。
+    "workbuddy-ai": ["workbuddy-ai", "workbuddy ai", "workbuddyai"],
     "workbuddy": ["workbuddy"],
     "codebuddy": ["codebuddy", "code buddy"],
     "trae": ["trae"],

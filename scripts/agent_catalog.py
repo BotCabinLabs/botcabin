@@ -286,12 +286,18 @@ def _match_reg(item: dict, entries: list[dict]) -> tuple[bool, str]:
             + list(item.get("aliases") or [])
             + list(item.get("registry_keywords") or [])
             if x]
+    item_id = str(item.get("id") or "").lower()
     for e in entries:
         disp = str(e.get("display") or "").lower()
         if not disp:
             continue
         hay = " ".join(str(e.get(k) or "") for k in
                        ("display", "location", "exe", "icon")).lower()
+        is_ai = ("workbuddy ai" in hay or "workbuddyai" in hay)
+        if item_id == "workbuddy" and is_ai:
+            continue
+        if item_id == "workbuddy-ai" and not is_ai:
+            continue
         if any(k and (k in disp or k in hay) for k in keys):
             path = str(e.get("exe") or e.get("location") or "")
             if not path:

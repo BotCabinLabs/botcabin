@@ -17,8 +17,10 @@ configure_token.Handler(几行分发), 实现全部在本模块, 可独立测试
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import threading
 import time
 import uuid
@@ -37,10 +39,156 @@ _compare_inflight: set[str] = set()
 # 多 Agent 复核 v1: 任务完成后由另一个执行体只读复核，后台线程执行
 _review_lock = threading.Lock()
 _review_inflight: set[str] = set()
+# B4-40 / M2: 同一任务的接力/复核/对比跨进程互斥（进程内 set 只防同进程）。
+# 用原子独占创建的 marker 文件（O_CREAT|O_EXCL）而不是保持打开句柄：
+# API 层即可返回 OP_IN_FLIGHT，进程崩溃后按 pid/TTL 判 stale 自动回收，
+# 也不会因测试临时目录清理时文件句柄未关而锁住文件。
+_task_op_lock = threading.Lock()
+_task_op_handles: dict[str, Path] = {}
+_OP_LOCK_TTL_S = 6 * 3600
+
+
+def _task_op_path(tid: str) -> Path:
+    try:
+        import task_state as ts
+        base = Path(ts.STATE_FILE).parent / "op_locks"
+    except Exception:
+        base = DATA / "op_locks"
+    base.mkdir(parents=True, exist_ok=True)
+    raw = str(tid or "task")
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in raw)[:60]
+    digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:10]
+    return base / (safe + "-" + digest + ".op")
+
+
+def _task_op_stale(p: Path) -> bool:
+    try:
+        info = json.loads(p.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        ts = float(info.get("ts") or 0)
+    except Exception:
+        # 崩溃在 O_EXCL 与写内容之间会留下 0 字节/坏 JSON 锁；给短暂写入宽限后视为过期
+        try:
+            return (time.time() - p.stat().st_mtime) > 5.0
+        except Exception:
+            return True
+    if not pid or not ts:
+        try:
+            return (time.time() - p.stat().st_mtime) > 5.0
+        except Exception:
+            return True
+    if ts and (time.time() - ts) > _OP_LOCK_TTL_S:
+        return True
+    if pid and pid != os.getpid():
+        try:
+            import task_state as _ts
+            if not _ts.pid_alive(pid):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _acquire_task_op(tid: str):
+    p = _task_op_path(tid)
+    for _ in range(2):
+        try:
+            fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if _task_op_stale(p):
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+                continue
+            return None
+        except Exception:
+            return None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"pid": os.getpid(), "ts": time.time()}, f)
+        except Exception:
+            try:
+                p.unlink()
+            except Exception:
+                pass
+            return None
+        with _task_op_lock:
+            _task_op_handles[tid] = p
+        return p
+    return None
+
+
+def _release_task_op(tid: str) -> None:
+    with _task_op_lock:
+        p = _task_op_handles.pop(tid, None)
+    if p is not None:
+        try:
+            p.unlink()
+        except Exception:
+            pass
+
+
+def _ensure_worker_lock(tid: str) -> bool:
+    """API 已抢到锁则复用；直接调用 worker 时补抢一次。"""
+    with _task_op_lock:
+        if tid in _task_op_handles:
+            return True
+    return _acquire_task_op(tid) is not None
+
+
+def _op_inflight_result(tid: str) -> str:
+    """跨进程锁冲突时按 pending 元数据返回最贴近的 code/文案。"""
+    try:
+        import task_state as ts
+        cur = ts.get_task(tid) or {}
+        if cur.get("handoff_pending"):
+            return _j(False, code="HANDOFF_INFLIGHT",
+                      message="这个任务正在接力中，等它完成后再操作。")
+        if cur.get("compare_pending"):
+            return _j(False, code="COMPARE_INFLIGHT",
+                      message="这个任务正在对比中，等它完成后再操作。")
+        if cur.get("review_pending"):
+            return _j(False, code="REVIEW_INFLIGHT",
+                      message="这个任务正在复核中，等它完成后再操作。")
+    except Exception:
+        pass
+    return _j(False, code="OP_IN_FLIGHT",
+              message="这个任务已有接力/复核/对比在执行，请稍后再操作。")
+
 
 
 def _j(ok: bool, **kw) -> str:
     return json.dumps(dict(ok=ok, **kw), ensure_ascii=False)
+
+
+def _parse_op_tiers(payload: dict) -> dict | None:
+    """M2-B: 复核/接力/对比的显式档位参数（payload.tiers 或顶层键）。"""
+    if not isinstance(payload, dict):
+        return None
+    out: dict = {}
+    raw = payload.get("tiers")
+    if isinstance(raw, dict):
+        for k in ("context_tier", "thinking_level", "max_mode"):
+            if raw.get(k) not in (None, ""):
+                out[k] = raw.get(k)
+    for k in ("context_tier", "thinking_level", "max_mode"):
+        if payload.get(k) not in (None, "") and k not in out:
+            out[k] = payload.get(k)
+    if "max_mode" in out and not isinstance(out["max_mode"], bool):
+        out["max_mode"] = str(out["max_mode"]).lower() in ("1", "true", "on", "yes")
+    return out or None
+
+
+def _agent_label_for_view(agent: str) -> str:
+    try:
+        import model_catalog
+        lbl = (getattr(model_catalog, "AGENT_LABELS", None) or {}).get(agent)
+        if lbl:
+            return str(lbl)
+    except Exception:
+        pass
+    return str(agent or "执行体")
 
 
 def _new_task_id() -> str:
@@ -224,6 +372,38 @@ def _auto_free_model(agent: str, text: str = "") -> str | None:
         return None
 
 
+def _privacy_preflight(text: str = "", task_id: str = "", agent: str | None = None,
+                       op: str = "dispatch",
+                       attachments: list[str] | None = None) -> tuple[bool, str, dict]:
+    """beta.5 B5-P2/P3/P4 API 受理前隐私闸门（默认关闭；开启后严格 fail-closed，异常绝不放行原文）。"""
+    try:
+        import privacy_firewall as _pf
+    except Exception as e:
+        return False, "", {"code": "SECRET_BLOCKED",
+                           "message": f"隐私防火墙模块不可用，已阻断外发（fail-closed）：{str(e)[:80]}",
+                           "sensitivity": "secret", "rule_hits": {"module_error": 1}}
+    try:
+        active = _pf.is_active()
+    except Exception as e:
+        return False, "", {"code": "SECRET_BLOCKED",
+                           "message": f"隐私防火墙状态读取异常，已阻断外发（fail-closed）：{str(e)[:80]}",
+                           "sensitivity": "secret", "rule_hits": {"prefs_error": 1}}
+    if not active:
+        return True, text, {}
+    try:
+        res = _pf.guard_outbound(
+            text, task_id=task_id, agent=agent or "", op=op, attachments=attachments
+        )
+    except Exception as e:
+        return False, "", {"code": "SECRET_BLOCKED",
+                           "message": f"隐私防火墙检查异常，已阻断外发（fail-closed）：{str(e)[:80]}",
+                           "sensitivity": "secret", "rule_hits": {"firewall_error": 1}}
+    if res.get("blocked"):
+        return False, "", res
+    out = str(res.get("redacted_text") if res.get("redacted_text") is not None else text)
+    return True, out, res
+
+
 def dispatch(payload: dict) -> str:
     """新建任务投递(console「新建任务」入口, 2026-12-02)。
 
@@ -249,6 +429,8 @@ def dispatch(payload: dict) -> str:
         max_mode = payload.get("max_mode")
         if max_mode is not None and not isinstance(max_mode, bool):
             max_mode = str(max_mode).lower() in ("1", "true", "on", "yes")
+        route_mode_raw = str(payload.get("route_mode") or "").strip().lower()
+        route_meta = None
         # 逐模型收敛推理档：如豆包 Lite 只有低/中/高，请求 max 收敛到 high
         if effort and agent and model:
             try:
@@ -275,6 +457,18 @@ def dispatch(payload: dict) -> str:
             return _j(False, message="附件最多 20 个")
         if not text:
             return _j(False, message="任务文本不能为空")
+        # 提前生成 tid，确保隐私防火墙占位符映射直接归属本任务（B5-P6 可准确回填）
+        tid = _new_task_id()
+        # beta.5 B5-P2/P3/P4: 出站隐私防火墙（默认关闭；开启时在落盘前拦截 secret/local_only/敏感附件 或脱敏）
+        _pf_ok, text, _pf_meta = _privacy_preflight(
+            text, task_id=tid, agent=agent, op="dispatch", attachments=attachments
+        )
+        if not _pf_ok:
+            return _j(False,
+                      code=_pf_meta.get("code") or "SECRET_BLOCKED",
+                      message=_pf_meta.get("message") or "隐私防火墙已阻止外发",
+                      sensitivity=_pf_meta.get("sensitivity") or "secret",
+                      rule_hits=_pf_meta.get("rule_hits") or {})
         # 入口级安全闸(2026-12-05): 控制台入口在受理前即拒(此前此处无闸,
         # 同一句话语音被拒而控制台直执行); 策略 core=系统级/资金级不可逆操作。
         try:
@@ -284,6 +478,102 @@ def dispatch(payload: dict) -> str:
             _v, _n = "pass", ""
         if _v == "deny":
             return _j(False, message="任务被安全闸拒绝:" + _n)
+        _force = payload.get("force")
+        if isinstance(_force, str):
+            _force = _force.strip().lower() in ("1", "true", "yes", "on")
+        _force = bool(_force)
+        # 动态多信号智能调度（P0-2，2026-12-26）：
+        # 仅在未显式指定执行体/模型且未走模型优先时触发；显式点名（含正文 @执行体）永不覆盖。
+        _sched_meta = None
+        _strategy_req = str(payload.get("strategy") or "").strip().lower()
+        _smart_route_req = bool(payload.get("smart_route"))
+        if not agent and route_mode_raw != "model" and (_strategy_req or _smart_route_req):
+            try:
+                import smart_scheduler as _ss
+                _sp = _ss.get_prefs()
+            except Exception:
+                _ss = None
+                _sp = {"auto_route": False, "default_strategy": "balanced"}
+            _want_smart = bool(_strategy_req or _smart_route_req or (_sp and _sp.get("auto_route")))
+            if _want_smart and _ss is not None:
+                _text_named = None
+                try:
+                    import agent_router as _ar_s
+                    _inf_s = _ar_s._infer_agent(text)
+                    if _inf_s and _inf_s != _ar_s.default_agent():
+                        _text_named = _inf_s
+                except Exception:
+                    _text_named = None
+                if _text_named:
+                    agent = _text_named
+                else:
+                    _pf_local = bool(payload.get("local_only"))
+                    if not _pf_local:
+                        try:
+                            import privacy_firewall as _pf_s
+                            _pf_local = bool((_pf_s.get_prefs() or {}).get("local_only"))
+                        except Exception:
+                            _pf_local = False
+                    _sres = _ss.pick_agent(
+                        text,
+                        strategy=_strategy_req or (_sp.get("default_strategy") if _sp else "balanced"),
+                        local_only=_pf_local,
+                        force=_force,
+                    )
+                    if not _sres.get("ok") or not _sres.get("selected"):
+                        return _j(False,
+                                  code="NO_HEALTHY_AGENT",
+                                  message="当前没有满足健康/额度/长度条件的可用执行体",
+                                  strategy=_sres.get("strategy") or "",
+                                  rejected=_sres.get("rejected") or [])
+                    agent = _sres["selected"]
+                    _sched_meta = {
+                        "strategy": _sres.get("strategy") or "balanced",
+                        "task_type": _sres.get("task_type") or "general",
+                        "selected": agent,
+                        "score": _sres.get("score"),
+                        "reasons": _sres.get("reasons") or [],
+                        "decision_ms": _sres.get("decision_ms"),
+                        "candidate_count": len(_sres.get("ranked") or []),
+                    }
+        # beta.4 E6/B4-29: 模型优先实验（默认关闭；仅 route_mode=model 生效；
+        # 显式执行体优先；只选同一 canonical 模型的可用绑定，不跨模型 fallback）
+        if route_mode_raw == "model":
+            _mr_payload = payload
+            if not agent:
+                try:
+                    # 普通派发由 deliver 解析正文点名的执行体；模型优先在路由前先解析，
+                    # 显式点名（非默认执行体）作为显式 agent 传入，避免被自动模型路由忽略。
+                    import agent_router as _ar_m
+                    _inf = _ar_m._infer_agent(text)
+                    if _inf and _inf != _ar_m.default_agent():
+                        _mr_payload = dict(payload)
+                        _mr_payload["agent"] = _inf
+                except Exception:
+                    pass
+            try:
+                import model_router as _mrt
+                _mrl = _mrt.resolve(_mr_payload)
+            except Exception as e:
+                return _j(False, code="MODEL_ROUTE_FAILED",
+                          message="模型优先路由失败:" + str(e)[:120])
+            if not _mrl.get("ok"):
+                return _j(False, code=_mrl.get("code") or "MODEL_ROUTE_FAILED",
+                          message=_mrl.get("message") or "模型优先路由失败",
+                          requested_model=_mrl.get("requested_model") or "",
+                          rejected=_mrl.get("rejected") or [])
+            agent = _mrl.get("resolved_agent") or agent
+            model = _mrl.get("resolved_model") or model
+            route_meta = {
+                "requested_model": str(_mrl.get("requested_model") or ""),
+                "canonical_id": str(_mrl.get("canonical_id") or ""),
+                "model_family": str(_mrl.get("model_family") or "unknown"),
+                "resolved_agent": agent or "",
+                "resolved_model": model or "",
+                "decision_reason": str(_mrl.get("decision_reason") or ""),
+                "candidate_count": int(_mrl.get("candidate_count") or 0),
+                "fallback": False,
+            }
         # 2026-12-19 修正: 控制台受理前即做输入长度闸预检，避免 100,008 字超长文本
         # 先返回 ok=True 创建垃圾任务再在后台线程里失败。
         if agent:
@@ -296,12 +586,32 @@ def dispatch(payload: dict) -> str:
                               message="输入过长未发出:" + _why)
             except Exception:
                 pass
+        # P0-4: 解析 worktree 隔离意图（真正创建延后至所有前置门禁通过之后，避免早退泄露）
+        _wt_meta = None
+        _isolation = str(payload.get("isolation") or "").strip().lower()
+        _repo_path = str(payload.get("repo_path") or "").strip()
+        if _isolation == "worktree":
+            if not _repo_path:
+                return _j(False, code="INVALID_REPO_PATH",
+                          message="启用 worktree 隔离必须提供本机 Git 仓库路径 (repo_path)")
+            # 仅允许支持 cwd 隔离的无头 CLI 执行体（绝不放行会改用户真实目录的 GUI 执行体）
+            _wt_agents = {"opencode", "deepseek-harness"}
+            _wt_drvs = {"module:opencode_driver", "module:dsh_driver", "cli"}
+            if agent:
+                _ag_drv = ""
+                try:
+                    import agent_router as _ar_wt
+                    _ag_drv = str((_ar_wt._registry().get(agent) or {}).get("driver") or "")
+                except Exception:
+                    _ag_drv = ""
+                if agent not in _wt_agents and _ag_drv not in _wt_drvs:
+                    return _j(False, code="WORKTREE_UNSUPPORTED",
+                              agent=agent,
+                              message=f"执行体 {agent} 不支持独立 Git Worktree 隔离，请改用支持本机目录的执行体（OpenCode / DeepSeek Harness）。")
         # 2026-12-19: 额度耗尽/限流/登录墙等账号级阻塞态派发前止损。
         # 10 分钟 TTL 内直接返回真实错误码，避免空等超时；用户处理后可用 force=true 立即重试。
-        _force = payload.get("force")
-        if isinstance(_force, str):
-            _force = _force.strip().lower() in ("1", "true", "yes", "on")
         _auto_switched_from = None
+        _model_explicit = bool(model)
         if agent and not _force:
             try:
                 import agent_errors as _ae
@@ -351,7 +661,7 @@ def dispatch(payload: dict) -> str:
         _unit = _org_unit_meta(payload.get("program"))
         _continuation_extras = bool(
             attachments or skill or mode or context_tier or model or effort
-            or thinking_level or max_mode is not None or _unit)
+            or thinking_level or max_mode is not None or _unit or _isolation == "worktree")
         if not _continuation_extras:
             _cont = None
             try:
@@ -375,11 +685,77 @@ def dispatch(payload: dict) -> str:
                     _jr.setdefault("status", _cont.get("status"))
                     _jr.setdefault("message", "已接到原任务继续")
                 return json.dumps(_jr, ensure_ascii=False)
-        tid = _new_task_id()
+        # 全部前置门禁通过后再创建 Git Worktree，避免账号阻塞/延续短路早退造成工作树泄露
+        if _isolation == "worktree":
+            if not agent:
+                try:
+                    import agent_router as _ar_wt2
+                    agent = _ar_wt2.default_agent()
+                except Exception:
+                    agent = ""
+            _wt_agents = {"opencode", "deepseek-harness"}
+            _wt_drvs = {"module:opencode_driver", "module:dsh_driver", "cli"}
+            _ag_drv2 = ""
+            if agent:
+                try:
+                    import agent_router as _ar_wt3
+                    _ag_drv2 = str((_ar_wt3._registry().get(agent) or {}).get("driver") or "")
+                except Exception:
+                    _ag_drv2 = ""
+            if agent and agent not in _wt_agents and _ag_drv2 not in _wt_drvs:
+                return _j(False, code="WORKTREE_UNSUPPORTED", agent=agent,
+                          message=f"执行体 {agent} 不支持独立 Git Worktree 隔离，请改用支持本机目录的执行体（OpenCode / DeepSeek Harness）。")
+            try:
+                import worktree_manager as _wm
+                _wt_res = _wm.create_worktree(tid, _repo_path,
+                                              base_ref=str(payload.get("base_ref") or "HEAD"))
+            except Exception as _we:
+                _wt_res = {"ok": False, "code": "WORKTREE_CREATE_FAILED",
+                           "message": str(_we)[:160]}
+            if not _wt_res.get("ok"):
+                return _j(False,
+                          code=_wt_res.get("code") or "WORKTREE_CREATE_FAILED",
+                          message=_wt_res.get("message") or "创建隔离工作树失败")
+            _wt_meta = {
+                "repo_root": _wt_res.get("repo_root") or "",
+                "worktree_path": _wt_res.get("worktree_path") or "",
+                "branch": _wt_res.get("branch") or "",
+                "base_ref": _wt_res.get("base_ref") or "HEAD",
+            }
         # 立即登记(任务中心可见 pending), deliver 会接管状态机
-        ts.create_task(tid, agent or "", text, model)
+        try:
+            ts.create_task(tid, agent or "", text, model)
+        except Exception:
+            if _wt_meta:
+                try:
+                    import worktree_manager as _wm_rb
+                    _wm_rb.remove_worktree(tid, delete_branch=True)
+                except Exception:
+                    pass
+            raise
         ts.set_status(tid, "pending")
         ts.set_meta(tid, "source", "console")
+        if _pf_meta and _pf_meta.get("action") == "redacted":
+            try:
+                ts.set_meta(tid, "privacy", {
+                    "redacted": True,
+                    "sensitivity": _pf_meta.get("sensitivity") or "confidential",
+                    "rule_hits": _pf_meta.get("rule_hits") or {},
+                    "placeholder_count": int(_pf_meta.get("placeholder_count") or 0),
+                })
+            except Exception:
+                pass
+        if route_meta is not None:
+            try:
+                ts.set_meta(tid, "route_mode", "model")
+                ts.set_meta(tid, "model_first", route_meta)
+            except Exception:
+                pass
+        if _sched_meta is not None:
+            try:
+                ts.set_meta(tid, "route_decision", _sched_meta)
+            except Exception:
+                pass
         if _auto_switched_from is not None:
             try:
                 ts.set_meta(tid, "model_fallback", {
@@ -400,6 +776,10 @@ def dispatch(payload: dict) -> str:
             ts.set_meta(tid, "mode", mode)
         if attachments:
             ts.set_meta(tid, "attachments", attachments)
+        if _wt_meta:
+            ts.set_meta(tid, "worktree", _wt_meta)
+            ts.set_meta(tid, "worktree_path", _wt_meta.get("worktree_path") or "")
+            ts.set_meta(tid, "worktree_branch", _wt_meta.get("branch") or "")
         # 注意: 这里不写 tiers_requested —— deliver 的 create_task 会重置任务记录,
         # 实际生效的档位由 deliver 写到 meta["tiers"](2026-12-13)
         th = threading.Thread(target=_dispatch_worker,
@@ -407,7 +787,8 @@ def dispatch(payload: dict) -> str:
                                     attachments, skill, mode),
                               kwargs={"context_tier": context_tier,
                                       "thinking_level": thinking_level,
-                                      "max_mode": max_mode},
+                                      "max_mode": max_mode,
+                                      "model_explicit": _model_explicit},
                               daemon=True)
         th.start()
         return _j(True, task_id=tid, status="pending",
@@ -416,6 +797,17 @@ def dispatch(payload: dict) -> str:
                   skill=skill or "", mode=mode or "",
                   context_tier=context_tier or "", thinking_level=thinking_level or "",
                   max_mode=max_mode, unit=_unit,
+                  **({"model_fallback": True} if _auto_switched_from is not None else {}),
+                  **({"worktree": _wt_meta} if _wt_meta else {}),
+                  **({"route_decision": _sched_meta} if _sched_meta else {}),
+                  **({"route_mode": "model",
+                      "resolved_agent": route_meta["resolved_agent"],
+                      "resolved_model": route_meta["resolved_model"],
+                      "decision_reason": route_meta["decision_reason"],
+                      "model_family": route_meta.get("model_family") or "",
+                      "candidate_count": int(route_meta.get("candidate_count") or 0),
+                      "fallback": bool(route_meta.get("fallback"))}
+                     if route_meta else {}),
                   message="已受理, 执行进度可在任务中心跟踪")
     except Exception as e:
         return _j(False, message=str(e)[:160])
@@ -429,7 +821,8 @@ def _dispatch_worker(tid: str, text: str, agent: str | None,
                      mode: str | None = None,
                      context_tier: str | None = None,
                      thinking_level: str | None = None,
-                     max_mode: bool | None = None) -> None:
+                     max_mode: bool | None = None,
+                     model_explicit: bool = True) -> None:
     """后台执行派发(与 relay 任务线程同模式; 异常落任务态, 不抛出)。"""
     try:
         import agent_router as ar
@@ -437,7 +830,7 @@ def _dispatch_worker(tid: str, text: str, agent: str | None,
                    source="console", attachments=attachments, skill=skill,
                    mode=mode, context_tier=context_tier,
                    thinking_level=thinking_level, max_mode=max_mode,
-                   auto_continue=False)
+                   auto_continue=False, model_explicit=model_explicit)
     except Exception as e:
         try:
             import agent_errors
@@ -526,8 +919,8 @@ def _continue_preflight(t: dict) -> str:
         return ("这个任务没有可恢复的会话记录（可能当时没发出去或客户端已重装）。"
                 "可以用「接力」换一个执行体继续，或复制为新任务。")
     agent = t.get("active_agent") or t.get("agent") or ""
-    # WorkBuddy 靠会话标题定向; 标题为空时驱动会拒绝盲发
-    if agent == "workbuddy" and not title:
+    # WorkBuddy(国内版/国际版)靠会话标题定向; 标题为空时驱动会拒绝盲发
+    if agent in ("workbuddy", "workbuddy-ai") and not title:
         return ("这个任务没有可恢复的会话标题（WorkBuddy 换会话后无法定位原对话）。"
                 "可以用「接力」换一个执行体继续，或复制为新任务。")
     return ""
@@ -546,6 +939,16 @@ def follow_up(payload: dict) -> str:
         if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
             return _j(False, code="TASK_CLOSED",
                       message="任务已归档，不能继续；可复制为新任务。")
+        _pf_ok, text, _pf_meta = _privacy_preflight(
+            text, task_id=tid, agent=t.get("active_agent") or t.get("agent") or "",
+            op="follow_up"
+        )
+        if not _pf_ok:
+            return _j(False,
+                      code=_pf_meta.get("code") or "SECRET_BLOCKED",
+                      message=_pf_meta.get("message") or "隐私防火墙已阻止外发",
+                      sensitivity=_pf_meta.get("sensitivity") or "secret",
+                      rule_hits=_pf_meta.get("rule_hits") or {})
         st = t.get("status")
         if st == "paused":
             return _j(False, code="TASK_PAUSED",
@@ -604,11 +1007,16 @@ def follow_up(payload: dict) -> str:
 
 
 def _handoff_worker(tid: str, agent: str, text: str,
-                    model: str | None = None) -> None:
+                    model: str | None = None,
+                    tiers: dict | None = None) -> None:
     """后台执行接力; 失败由 handoff_task 自己落到任务状态/错误里。"""
+    if not _ensure_worker_lock(tid):
+        with _handoff_lock:
+            _handoff_inflight.discard(tid)
+        return
     try:
         import agent_router as ar
-        res = ar.handoff_task(tid, agent, text, model=model)
+        res = ar.handoff_task(tid, agent, text, model=model, tiers=tiers)
         if isinstance(res, dict) and res.get("ok") is False:
             try:
                 import task_state as ts
@@ -658,6 +1066,7 @@ def _handoff_worker(tid: str, agent: str, text: str,
             pass
         with _handoff_lock:
             _handoff_inflight.discard(tid)
+        _release_task_op(tid)
 
 
 def handoff(payload: dict) -> str:
@@ -701,9 +1110,29 @@ def handoff(payload: dict) -> str:
         if st == "paused":
             return _j(False, code="TASK_PAUSED",
                       message="任务已暂停，请先恢复后再接力。")
-        if not bool(payload.get("confirm_context")):
+        if payload.get("confirm_context") is not True:
             return _j(False, code="NEED_CONFIRM",
                       message="接力会把任务上下文发送给 %s，请先确认。" % agent)
+        # P0-4: 若传入结构化交接单 brief，先组装成标准工程交接单，再统一过隐私防火墙
+        if isinstance(payload.get("brief"), dict):
+            try:
+                import orchestrator_chains as _oc
+                text = _oc.build_handoff_brief(
+                    payload["brief"],
+                    fallback_text=text,
+                    next_instruction=str(payload.get("next_instruction") or text or ""),
+                )
+            except Exception:
+                pass
+        _pf_ok, text, _pf_meta = _privacy_preflight(
+            text, task_id=tid, agent=agent, op="handoff"
+        )
+        if not _pf_ok:
+            return _j(False,
+                      code=_pf_meta.get("code") or "SECRET_BLOCKED",
+                      message=_pf_meta.get("message") or "隐私防火墙已阻止外发",
+                      sensitivity=_pf_meta.get("sensitivity") or "secret",
+                      rule_hits=_pf_meta.get("rule_hits") or {})
         why_budget = ts.budget_exceeded(tid)
         if why_budget:
             try:
@@ -714,6 +1143,7 @@ def handoff(payload: dict) -> str:
             return _j(False, code="BUDGET_EXCEEDED",
                       message="任务已达到预算上限，已暂停：" + why_budget)
         model_req = str(payload.get("model") or "").strip() or None
+        tiers_req = _parse_op_tiers(payload)
         try:
             import agent_router as ar
             if ar.agent_busy(agent):
@@ -734,16 +1164,29 @@ def handoff(payload: dict) -> str:
                         return _j(False, code="REVIEW_INFLIGHT",
                                   message="这个任务正在独立复核中，等它完成后再接力。")
                 _handoff_inflight.add(tid)
+        if _acquire_task_op(tid) is None:
+            with _handoff_lock:
+                _handoff_inflight.discard(tid)
+            return _op_inflight_result(tid)
         try:
-            ts.set_meta(tid, "handoff_pending", {"agent": agent, "ts": time.time()})
+            ts.set_meta(tid, "handoff_pending", {
+                "agent": agent, "ts": time.time(),
+                "model": model_req or "",
+                "tiers": tiers_req or {}})
         except Exception:
             pass
         try:
-            threading.Thread(target=_handoff_worker, args=(tid, agent, text, model_req),
+            threading.Thread(target=_handoff_worker,
+                             args=(tid, agent, text, model_req, tiers_req),
                              kwargs={}, daemon=True, name="handoff").start()
         except Exception as te:
             with _handoff_lock:
                 _handoff_inflight.discard(tid)
+            try:
+                ts.set_meta(tid, "handoff_pending", None)
+            except Exception:
+                pass
+            _release_task_op(tid)
             return _j(False, message="启动接力线程失败:%s" % str(te)[:120])
         return _j(True, accepted=True, agent=agent,
                   message="已开始接力给 %s" % agent)
@@ -751,11 +1194,16 @@ def handoff(payload: dict) -> str:
         return _j(False, message=str(e)[:160])
 
 
-def _review_worker(tid: str, agent: str) -> None:
+def _review_worker(tid: str, agent: str, model: str | None = None,
+                   tiers: dict | None = None) -> None:
     """后台执行独立复核；失败落在 review 元数据里，不改写原作者结果状态。"""
+    if not _ensure_worker_lock(tid):
+        with _review_lock:
+            _review_inflight.discard(tid)
+        return
     try:
         import agent_router as ar
-        res = ar.review_task(tid, agent)
+        res = ar.review_task(tid, agent, model=model, tiers=tiers)
         if isinstance(res, dict) and res.get("ok") is False:
             try:
                 import task_state as ts
@@ -791,6 +1239,7 @@ def _review_worker(tid: str, agent: str) -> None:
             pass
         with _review_lock:
             _review_inflight.discard(tid)
+        _release_task_op(tid)
 
 
 def review(payload: dict) -> str:
@@ -803,6 +1252,8 @@ def review(payload: dict) -> str:
         import task_state as ts
         tid = str(payload.get("task_id") or "").strip()
         agent = str(payload.get("agent") or "").strip()
+        model_req = str(payload.get("model") or "").strip() or None
+        tiers_req = _parse_op_tiers(payload)
         if not tid or not agent:
             return _j(False, message="缺少 task_id 或 agent")
         t = ts.get_task(tid)
@@ -835,6 +1286,15 @@ def review(payload: dict) -> str:
         if payload.get("confirm_context") is not True:
             return _j(False, code="NEED_CONFIRM",
                       message="复核会把原任务和当前回复发给另一个执行体，请先确认。")
+        _pf_ok, _, _pf_meta = _privacy_preflight(
+            str(t.get("last_reply") or ""), task_id=tid, agent=agent, op="review"
+        )
+        if not _pf_ok:
+            return _j(False,
+                      code=_pf_meta.get("code") or "SECRET_BLOCKED",
+                      message=_pf_meta.get("message") or "隐私防火墙已阻止外发",
+                      sensitivity=_pf_meta.get("sensitivity") or "secret",
+                      rule_hits=_pf_meta.get("rule_hits") or {})
         with _handoff_lock:
             if tid in _handoff_inflight:
                 return _j(False, code="HANDOFF_INFLIGHT",
@@ -848,17 +1308,29 @@ def review(payload: dict) -> str:
                         return _j(False, code="REVIEW_INFLIGHT",
                                   message="这个任务已经在复核中，等它完成。")
                     _review_inflight.add(tid)
+        if _acquire_task_op(tid) is None:
+            with _review_lock:
+                _review_inflight.discard(tid)
+            return _op_inflight_result(tid)
         try:
             ts.set_meta(tid, "review_pending", {
-                "reviewer": agent, "ts": time.time()})
+                "reviewer": agent, "ts": time.time(),
+                "model": model_req or "",
+                "tiers": tiers_req or {}})
         except Exception:
             pass
         try:
-            threading.Thread(target=_review_worker, args=(tid, agent),
+            threading.Thread(target=_review_worker,
+                             args=(tid, agent, model_req, tiers_req),
                              daemon=True, name="review").start()
         except Exception as te:
             with _review_lock:
                 _review_inflight.discard(tid)
+            try:
+                ts.set_meta(tid, "review_pending", None)
+            except Exception:
+                pass
+            _release_task_op(tid)
             return _j(False, message="启动复核线程失败:%s" % str(te)[:120])
         return _j(True, accepted=True, task_id=tid, agent=agent,
                   message="已开始独立复核：%s 只读检查 %s 的结果"
@@ -868,11 +1340,18 @@ def review(payload: dict) -> str:
 
 
 def _compare_worker(tid: str, agent: str, text: str,
-                    include_context: bool = True) -> None:
+                    include_context: bool = True,
+                    model: str | None = None,
+                    tiers: dict | None = None) -> None:
     """后台执行对比轮；失败落在任务 compare/error 元数据里，不抛出。"""
+    if not _ensure_worker_lock(tid):
+        with _compare_lock:
+            _compare_inflight.discard(tid)
+        return
     try:
         import agent_router as ar
-        res = ar.compare_task(tid, agent, text, include_context=include_context)
+        res = ar.compare_task(tid, agent, text, include_context=include_context,
+                              model=model, tiers=tiers)
         if isinstance(res, dict) and res.get("ok") is False:
             try:
                 import task_state as ts
@@ -919,6 +1398,7 @@ def _compare_worker(tid: str, agent: str, text: str,
             pass
         with _compare_lock:
             _compare_inflight.discard(tid)
+        _release_task_op(tid)
 
 
 def compare(payload: dict) -> str:
@@ -933,6 +1413,8 @@ def compare(payload: dict) -> str:
         tid = str(payload.get("task_id") or "").strip()
         agent = str(payload.get("agent") or "").strip()
         text = str(payload.get("text") or "").strip()
+        model_req = str(payload.get("model") or "").strip() or None
+        tiers_req = _parse_op_tiers(payload)
         if not tid or not agent:
             return _j(False, message="缺少 task_id 或 agent")
         t = ts.get_task(tid)
@@ -966,6 +1448,26 @@ def compare(payload: dict) -> str:
         if not include_context and not text:
             return _j(False, code="NEED_QUESTION",
                       message="不附带上下文时请先输入要对比的问题。")
+        # 对比轮会同时发给主执行体 cur_agent 和目标执行体 agent，两者都必须过 local_only/secret 闸门
+        if cur_agent:
+            _pf_ok0, _, _pf_meta0 = _privacy_preflight(
+                "", task_id=tid, agent=cur_agent, op="compare"
+            )
+            if not _pf_ok0:
+                return _j(False,
+                          code=_pf_meta0.get("code") or "SECRET_BLOCKED",
+                          message=_pf_meta0.get("message") or "隐私防火墙已阻止外发",
+                          sensitivity=_pf_meta0.get("sensitivity") or "secret",
+                          rule_hits=_pf_meta0.get("rule_hits") or {})
+        _pf_ok, text, _pf_meta = _privacy_preflight(
+            text, task_id=tid, agent=agent, op="compare"
+        )
+        if not _pf_ok:
+            return _j(False,
+                      code=_pf_meta.get("code") or "SECRET_BLOCKED",
+                      message=_pf_meta.get("message") or "隐私防火墙已阻止外发",
+                      sensitivity=_pf_meta.get("sensitivity") or "secret",
+                      rule_hits=_pf_meta.get("rule_hits") or {})
         with _handoff_lock:
             if tid in _handoff_inflight:
                 return _j(False, code="HANDOFF_INFLIGHT",
@@ -979,19 +1481,31 @@ def compare(payload: dict) -> str:
                         return _j(False, code="REVIEW_INFLIGHT",
                                   message="这个任务正在独立复核中，等它完成后再对比。")
                 _compare_inflight.add(tid)
+        if _acquire_task_op(tid) is None:
+            with _compare_lock:
+                _compare_inflight.discard(tid)
+            return _op_inflight_result(tid)
         try:
             ts.set_meta(tid, "compare_pending", {
                 "agents": [cur_agent, agent], "include_context": include_context,
+                "model": model_req or "",
+                "tiers": tiers_req or {},
                 "ts": time.time()})
         except Exception:
             pass
         try:
             threading.Thread(target=_compare_worker,
-                             args=(tid, agent, text, include_context),
+                             args=(tid, agent, text, include_context, model_req,
+                                   tiers_req),
                              daemon=True, name="compare").start()
         except Exception as te:
             with _compare_lock:
                 _compare_inflight.discard(tid)
+            try:
+                ts.set_meta(tid, "compare_pending", None)
+            except Exception:
+                pass
+            _release_task_op(tid)
             return _j(False, message="启动对比线程失败:%s" % str(te)[:120])
         return _j(True, accepted=True, task_id=tid, agent=agent,
                   include_context=include_context,
@@ -1042,6 +1556,21 @@ def choose_compare(payload: dict) -> str:
                 ts.set_status(tid, t.get("status") or ts.DONE, reply)
             ts.add_event(tid, "compare", "采用对比结果",
                          "%s · 第 %d 轮" % (agent, turn))
+        except Exception:
+            pass
+        # P1-B 自适应学习闭环：把对比采纳结果写入零正文质量信号（胜者 +win，同轮未选执行体 +loss）
+        try:
+            import smart_scheduler as _ss
+            _ss.record_quality_signal(agent, outcome="win", source="compare")
+            _peers = set()
+            for _r in (cm.get("results") or []):
+                if isinstance(_r, dict) and _r.get("agent"):
+                    _peers.add(str(_r["agent"]).strip().lower())
+            if cur_agent:
+                _peers.add(str(cur_agent).strip().lower())
+            _peers.discard(str(agent).strip().lower())
+            for _p_ag in _peers:
+                _ss.record_quality_signal(_p_ag, outcome="loss", source="compare")
         except Exception:
             pass
         return _j(True, adopted=True, task_id=tid, agent=agent, turn=turn,
@@ -1095,10 +1624,34 @@ def set_task_budget(payload: dict) -> str:
         return _j(False, message=str(e)[:160])
 
 
+def _schedule_max_runs(raw_max_runs) -> tuple[int | None, str | None]:
+    """校验最多次数；返回 (value, error_message)。"""
+    if raw_max_runs in (None, ""):
+        return None, None
+    if isinstance(raw_max_runs, bool):
+        return None, "最多次数必须是 >= 1 的整数"
+    try:
+        if isinstance(raw_max_runs, float) and not raw_max_runs.is_integer():
+            raise ValueError("bad")
+        n = int(raw_max_runs)
+    except (TypeError, ValueError):
+        return None, "最多次数必须是 >= 1 的整数"
+    if n < 1:
+        return None, "最多次数必须 >= 1"
+    if n > 1000:
+        return None, "最多次数不能超过 1000"
+    return n, None
+
+
 def set_task_schedule(payload: dict) -> str:
-    """设置定时持续任务: 按间隔自动续跑, 可选最多次数/指令/预算。"""
+    """设置定时持续任务: 按间隔/每天/工作日/每周几自动续跑, 可选最多次数/指令。
+
+    B4-42: payload.natural_text 支持自然语言（如「每天 09:30 检查构建」），
+    无法解析时明确拒绝，不猜测、不设置。默认静默：仍只排队 follow-up。
+    """
     try:
         import task_state as ts
+        import schedule_text as st
         tid = str(payload.get("task_id") or "").strip()
         if not tid:
             return _j(False, message="缺少 task_id")
@@ -1108,41 +1661,83 @@ def set_task_schedule(payload: dict) -> str:
         if t.get("lifecycle") == ts.LIFECYCLE_CLOSED:
             return _j(False, code="TASK_CLOSED",
                       message="任务已归档，不能设置定时续跑。")
-        enabled = bool(payload.get("enabled"))
         old = t.get("schedule") or {}
-        raw_interval = payload.get("interval_min")
-        if raw_interval in (None, ""):
-            raw_interval = old.get("interval_min") or 0
-        if isinstance(raw_interval, bool):
-            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
-        try:
-            interval = float(raw_interval)
-        except (TypeError, ValueError):
-            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
-        if not math.isfinite(interval) or interval < 0 or \
-                (enabled and interval <= 0):
-            return _j(False, message="间隔分钟必须是大于 0 的有限数字")
-        raw_max_runs = payload.get("max_runs")
-        if raw_max_runs in (None, ""):
-            raw_max_runs = old.get("max_runs")
-        if raw_max_runs not in (None, ""):
-            if isinstance(raw_max_runs, bool):
-                return _j(False, message="最多次数必须是 >= 1 的整数")
-            try:
-                if isinstance(raw_max_runs, float) and not raw_max_runs.is_integer():
-                    raise ValueError("bad")
-                max_runs = int(raw_max_runs)
-            except (TypeError, ValueError):
-                return _j(False, message="最多次数必须是 >= 1 的整数")
-            if max_runs < 1:
-                return _j(False, message="最多次数必须 >= 1")
-        else:
-            max_runs = None
-        text = str(payload.get("text") or old.get("text")
-                   or "继续完成剩余部分。").strip()[:500]
         now = time.time()
+        natural_raw = str(payload.get("natural_text") or "").strip()
+        if natural_raw:
+            parsed = st.parse_schedule_text(natural_raw)
+            if not parsed.get("ok"):
+                return _j(False, message=str(parsed.get("message") or "无法识别定时表达"))
+            enabled = bool(payload.get("enabled")) if "enabled" in payload else True
+            kind = str(parsed.get("kind") or "interval")
+            interval = float(parsed.get("interval_min") or 0)
+            time_str = str(parsed.get("time") or "")
+            weekday = parsed.get("weekday")
+            # 自然语言内“最多 N 次”优先；显式 payload.max_runs 可覆盖
+            if payload.get("max_runs") not in (None, ""):
+                max_runs, err = _schedule_max_runs(payload.get("max_runs"))
+                if err:
+                    return _j(False, message=err)
+            else:
+                max_runs = parsed.get("max_runs")
+            parsed_text = str(parsed.get("text") or "").strip()
+            if parsed_text and parsed_text != st.DEFAULT_TEXT:
+                text = parsed_text[:500]
+            else:
+                text = str(payload.get("text") or old.get("text")
+                           or st.DEFAULT_TEXT).strip()[:500]
+            natural_label = str(parsed.get("natural_text") or natural_raw)[:200]
+            summary = str(parsed.get("summary") or st.describe_fields(
+                kind, time_str, weekday, interval))
+        else:
+            enabled = bool(payload.get("enabled"))
+            explicit_interval = payload.get("interval_min") not in (None, "")
+            raw_interval = payload.get("interval_min")
+            if not explicit_interval:
+                raw_interval = old.get("interval_min") or 0
+            if isinstance(raw_interval, bool):
+                return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+            try:
+                interval = float(raw_interval)
+            except (TypeError, ValueError):
+                return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+            if not math.isfinite(interval) or interval < 0 or \
+                    (enabled and interval <= 0):
+                return _j(False, message="间隔分钟必须是大于 0 的有限数字")
+            raw_max_runs = payload.get("max_runs")
+            if raw_max_runs in (None, ""):
+                raw_max_runs = old.get("max_runs")
+            max_runs, err = _schedule_max_runs(raw_max_runs)
+            if err:
+                return _j(False, message=err)
+            old_kind = str(old.get("kind") or "interval")
+            if not explicit_interval and old_kind in ("daily", "weekdays", "weekly"):
+                kind = old_kind
+                time_str = str(old.get("time") or "09:00")
+                weekday = old.get("weekday")
+                interval = float(old.get("interval_min") or (10080 if kind == "weekly" else 1440))
+            else:
+                kind = "interval"
+                time_str = ""
+                weekday = None
+            text = str(payload.get("text") or old.get("text")
+                       or st.DEFAULT_TEXT).strip()[:500]
+            natural_label = str(old.get("natural_text") or "")[:200]
+            summary = st.describe_schedule({
+                "kind": kind, "time": time_str, "weekday": weekday,
+                "interval_min": interval,
+            })
+        if kind == "weekly":
+            try:
+                weekday_i = int(weekday)
+            except (TypeError, ValueError):
+                return _j(False, message="每周计划缺少星期（周一=0 到周日=6）")
+            if weekday_i < 0 or weekday_i > 6:
+                return _j(False, message="星期必须在 0（周一）到 6（周日）之间")
+            weekday = weekday_i
         schedule = {
             "enabled": enabled,
+            "kind": kind,
             "interval_min": interval,
             "max_runs": max_runs,
             "text": text,
@@ -1151,20 +1746,40 @@ def set_task_schedule(payload: dict) -> str:
             "next_run_ts": 0,
             "updated_ts": now,
         }
+        if kind in ("daily", "weekdays", "weekly"):
+            schedule["time"] = time_str
+        if kind == "weekly":
+            schedule["weekday"] = weekday
+        if natural_label:
+            schedule["natural_text"] = natural_label
         if enabled:
-            # 重新启用或修改间隔时从现在起算; 仅改指令/次数则保留原计划时间
-            if (not old.get("enabled") or old.get("interval_min") != interval
+            same_plan = (
+                str(old.get("kind") or "interval") == kind
+                and old.get("interval_min") == interval
+                and (kind == "interval" or (
+                    old.get("time") == time_str
+                    and (kind != "weekly" or old.get("weekday") == weekday)
+                ))
+            )
+            if (not old.get("enabled") or not same_plan
                     or not old.get("next_run_ts")):
-                schedule["next_run_ts"] = now + interval * 60
+                if kind == "interval":
+                    schedule["next_run_ts"] = now + interval * 60
+                else:
+                    schedule["next_run_ts"] = st.next_run_ts(schedule, now)
             else:
                 _next = float(old.get("next_run_ts") or 0)
                 if math.isfinite(_next) and _next > 0:
                     schedule["next_run_ts"] = _next
-                else:
+                elif kind == "interval":
                     schedule["next_run_ts"] = now + interval * 60
+                else:
+                    schedule["next_run_ts"] = st.next_run_ts(schedule, now)
         ts.set_schedule(tid, schedule)
-        return _j(True, message="定时续跑已启用" if enabled else "定时续跑已暂停",
-                  schedule=schedule)
+        msg = "定时续跑已启用" if enabled else "定时续跑已暂停"
+        if enabled and summary:
+            msg = "%s（%s）" % (msg, summary)
+        return _j(True, message=msg, schedule=schedule, summary=summary)
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -1274,10 +1889,32 @@ def redeliver(payload: dict) -> str:
         if not text:
             return _j(False, message="原任务无文本, 无法重派")
         agent = agent or t.get("agent")
-        new_id = "rd-%s-%s" % (old_id.rsplit("-", 1)[-1][:8],
-                               time.strftime("%m%d-%H%M%S"))
+        new_id = "rd-%s-%s-%s" % (
+            old_id.rsplit("-", 1)[-1][:8], time.strftime("%m%d-%H%M%S"),
+            uuid.uuid4().hex[:6])
+        # beta.4 M3: 重派保留原任务参数（模型/档位/附件/技能/模式）
+        _tiers = t.get("tiers") if isinstance(t.get("tiers"), list) else []
+        _ct = next((str(x.get("level") or "") for x in _tiers
+                    if isinstance(x, dict) and x.get("kind") == "context"), "")
+        _tl = next((str(x.get("level") or "") for x in _tiers
+                    if isinstance(x, dict) and x.get("kind") == "thinking"), "")
+        _mx = next((bool(x.get("on")) for x in _tiers
+                    if isinstance(x, dict) and x.get("kind") == "max"), None)
+        _att = [str(x) for x in (t.get("attachments") or [])
+                if isinstance(x, str) and x]
+        if bool(payload.get("drop_tiers")):
+            _ct, _tl, _mx = "", "", None
         r = ar.deliver(new_id, text, agent=agent,
+                       model_override=(t.get("model") or None),
+                       model_explicit=bool(t.get("model_explicit")),
+                       effort=(t.get("effort") or None),
                        source=(t.get("source") or "console"),
+                       attachments=_att or None,
+                       skill=(t.get("skill") or None),
+                       mode=(t.get("mode") or None),
+                       context_tier=_ct or None,
+                       thinking_level=_tl or None,
+                       max_mode=_mx,
                        auto_continue=False)
         if not r.get("ok"):
             return _j(False, new_task_id=new_id, agent=agent,
@@ -1403,7 +2040,9 @@ def _agent_entry(name: str) -> dict | None:
         return None
 
 
-def _agent_driver_module(r: dict) -> str:
+def _agent_driver_module(r: dict, name: str = "") -> str:
+    if str(name or "").lower() == "workbuddy-ai":
+        return "workbuddy_ai_driver"
     drv = str(r.get("driver") or "")
     if drv.startswith("module:"):
         return drv[7:]
@@ -1418,7 +2057,7 @@ def agent_start(name: str) -> str:
         r = _agent_entry(name)
         if not r:
             return _j(False, message="未知执行体: %s" % name)
-        mod_name = _agent_driver_module(r)
+        mod_name = _agent_driver_module(r, name)
         if not mod_name:
             return _j(False, message="驱动 %s 不支持启停" % r.get("driver"))
         mod = importlib.import_module(mod_name)
@@ -1446,7 +2085,8 @@ def agent_start(name: str) -> str:
             recurring.clear_checkin_retry(name)
         except Exception:
             pass
-        labels = {"workbuddy": "WorkBuddy", "codebuddy": "CodeBuddy",
+        labels = {"workbuddy": "WorkBuddy", "workbuddy-ai": "WorkBuddy AI",
+                  "codebuddy": "CodeBuddy",
                   "trae": "Trae CN", "qwenwork": "千问办公", "doubao": "豆包",
                   "doubaowork": "豆包工作",
                   "deepseek-harness": "DeepSeek Harness", "opencode": "OpenCode"}
@@ -1463,7 +2103,7 @@ def agent_stop(name: str) -> str:
         r = _agent_entry(name)
         if not r:
             return _j(False, message="未知执行体: %s" % name)
-        mod_name = _agent_driver_module(r)
+        mod_name = _agent_driver_module(r, name)
         if not mod_name:
             return _j(False, message="驱动 %s 不支持" % r.get("driver"))
         mod = importlib.import_module(mod_name)
@@ -1481,15 +2121,244 @@ def agent_stop(name: str) -> str:
         return _j(False, message=str(e)[:160])
 
 
-def tasks_view() -> str:
+# summary 下仅在有实际值时附带的可选轻量字段（空值省略；前端均以 v-if / (t.x || []) 守卫）
+_SUMMARY_OPT_KEYS = ("tiers", "effort", "mode", "chain_id", "session_title",
+                     "budget_blocked", "forked_from", "model_fallback", "size_gate")
+
+
+def _summary_last_event(evs) -> dict | None:
+    le = evs[-1] if isinstance(evs, list) and evs and isinstance(evs[-1], dict) else None
+    if not le:
+        return None
+    return {"kind": le.get("kind") or "",
+            "label": str(le.get("label") or "")[:80],
+            "ts": le.get("ts") or 0}
+
+
+def _tasks_summary_rows(tasks, chains, task_queue_mod, ts_mod) -> list:
+    """beta.4 E7: summary 直接构造轻量行（不再先全量构造 detail 行再 _light 裁剪）。
+
+    保持 M4/M7/M10 契约：last_event / error_action(s) / route_reason / needs_action* /
+    turn_result(status,reason,error_code) / schedule(text<=80) / chain 简版 /
+    credits_used=None / 各清空占位字段 / model_source / state_rev 等全部保留。
+    为满足 E7 500 任务 <=1MB 体积预算，prompt/reply 预览分别截 120/80 字
+    （覆盖 summary 消费方 Home 标题 60/正文 70、App 标题 48、attention 标题 100 字）；
+    详情模式 tasks_view(summary=False) 字段与截断完全不变。
+    """
+    import agent_errors as _ae
+    now_ts = time.time()   # 本轮共用一个时钟基准，减少逐任务 time.time() 调用与抖动
+    lc_closed = getattr(ts_mod, "LIFECYCLE_CLOSED", "closed")
+    closed_label = getattr(ts_mod, "LIFECYCLE_OPEN", "open")
+    out = []
+    for tid, t in (tasks or {}).items():
+        if not isinstance(t, dict):
+            continue
+        meta = t.get("meta") if isinstance(t.get("meta"), dict) else {}
+        _err = t.get("error") if isinstance(t.get("error"), dict) else {}
+        _err_code = _err.get("code")
+        _cid = t.get("chain_id") or ""
+        _fp = t.get("fork_pending") if isinstance(t.get("fork_pending"), dict) else None
+        _fork = _fp or (meta.get("fork_pending")
+                        if isinstance(meta.get("fork_pending"), dict) else None) or {}
+        _na = t.get("needs_action") if isinstance(t.get("needs_action"), dict) else {}
+        _tr = t.get("turn_result") if isinstance(t.get("turn_result"), dict) \
+            else (meta.get("turn_result")
+                  if isinstance(meta.get("turn_result"), dict) else {})
+        _uncertain = bool(_tr.get("status") == "uncertain" or _err_code == "UNCERTAIN")
+        _waiting_user = bool(_tr.get("status") == "waiting_user")
+        _need_kind = _na.get("kind") or (
+            "uncertain" if _uncertain else
+            ("answer" if _waiting_user else
+             ("choice" if _fork else
+              ("confirm" if _err_code == "CONFIRM_REQUIRED" else
+               ("permission" if _err_code == "SEND_FAIL" else
+                ("info" if _err_code == "MISSING_INFO" else ""))))))
+        _need_reason = (_na.get("reason") or _tr.get("reason")
+                        or _fork.get("question") or _err.get("hint") or "")
+        _closed = t.get("lifecycle") == lc_closed
+        _st = t.get("status") or ""
+        _phase = t.get("phase") or ""
+        _rr = t.get("route_reason") if isinstance(t.get("route_reason"), dict) else {}
+        _route_text = str(_rr.get("text") or "")
+        _route_kind = str(_rr.get("kind") or "")
+        _is_rl = str(_err_code or "").upper() == "RATE_LIMITED"
+        _wait_s = None
+        if not _closed:
+            if _phase == "waiting_desk" and _st in ("running", "dispatching"):
+                _route_text = "排队中：等待另一个执行体释放桌面输入"
+                _route_kind = "wait_desktop"
+            elif not _route_text and _st in ("pending", "queued", "dispatching"):
+                _route_text = "排队中：等待派发"
+                _route_kind = "waiting"
+            if _is_rl:
+                _rl = t.get("rate_limit") if isinstance(t.get("rate_limit"), dict) else {}
+                if _rl:
+                    try:
+                        _ra = _rl.get("retry_after")
+                        if _ra is not None:
+                            _left = float(_rl.get("ts") or 0) + float(_ra) - now_ts
+                            _wait_s = int(round(_left)) if _left > 0 else None
+                    except Exception:
+                        _wait_s = None
+                if _route_text and _wait_s:
+                    _route_text = "限流冷却中：约 %d 秒后可重试 %s" % (
+                        _wait_s, _agent_label_for_view(t.get("agent") or ""))
+                    _route_kind = "rate_limited"
+            _err_action = _ae.action_for(_err) if _err_code else {}
+            _err_actions = _ae.actions_for(
+                _err, retry_after=_wait_s if _is_rl else None) if _err_code else []
+            _needs_action = bool(_na) or _st == "awaiting_input" or bool(_need_kind)
+        else:
+            # 归档任务只读：不暴露待处理动作/继续入口（与详情一致）
+            _uncertain = False
+            _waiting_user = False
+            _need_kind = ""
+            _need_reason = ""
+            _err_action = {}
+            _err_actions = []
+            _needs_action = False
+        _sch_src = t.get("schedule") if isinstance(t.get("schedule"), dict) else {}
+        if _sch_src:
+            _sch = dict(_sch_src)
+            if "text" in _sch:
+                _sch["text"] = str(_sch.get("text") or "")[:80]
+        else:
+            _sch = {}
+        _ch = chains.get(_cid) if (_cid and isinstance(chains, dict)) else None
+        _fprompt = str(t.get("first_prompt") or "").strip()
+        _lreply = str(t.get("last_reply") or "")
+        try:
+            _rchars = int(t.get("reply_chars") or len(_lreply))
+        except (TypeError, ValueError):
+            _rchars = len(_lreply)
+        try:
+            _turns = int(t.get("turns") or 0)
+        except (TypeError, ValueError):
+            _turns = 0
+        r = {
+            "task_id": tid,
+            "prompt": _fprompt[:120],
+            "reply": _lreply.strip()[:80],
+            "reply_chars": _rchars,
+            "status": _st,
+            "phase": _phase,
+            "events": [],
+            "last_event": _summary_last_event(t.get("events")),
+            "agent": t.get("agent") or "",
+            "model": t.get("model") or "",
+            "model_source": t.get("model_source") or "",
+            "created_ts": t.get("created_ts") or t.get("updated_ts") or 0,
+            "ts": t.get("updated_ts") or t.get("created_ts") or 0,
+            "fork_pending": bool(_fork),
+            "needs_action": _needs_action,
+            "needs_action_kind": _need_kind,
+            "needs_action_reason": str(_need_reason or "")[:200],
+            "error_code": _err_code,
+            "error_label": _err.get("label") or "",
+            "error_hint": _err.get("hint") or "",
+            "error_action": _err_action,
+            "error_actions": _err_actions,
+            "error_wait_s": _wait_s,
+            "route_reason": _route_text,
+            "route_reason_kind": _route_kind,
+            "turn_result": ({
+                "status": _tr.get("status"),
+                "reason": str(_tr.get("reason") or "")[:120],
+                "error_code": _tr.get("error_code"),
+            } if _tr else {}),
+            "uncertain": _uncertain,
+            "waiting_user": _waiting_user,
+            "keep_partial": "",
+            "compare": None,
+            "compare_pending": None,
+            "compare_choice": None,
+            "review": None,
+            "turns": _turns,
+            "turns_detail": [],
+            "conversation": [],
+            "chain": ({
+                "chain_id": _ch.get("chain_id") or _cid,
+                "title": _ch.get("title") or "",
+                "turns": len(_ch.get("members") or []),
+                "status": _ch.get("status") or "",
+                "program_id": _ch.get("program_id") or "",
+            } if isinstance(_ch, dict) else None),
+            "unit": None,
+            "memory": {},
+            "followups_queued": len(t.get("follow_ups_queued") or []),
+            "follow_ups": [],
+            "lifecycle": t.get("lifecycle") or closed_label,
+            "active_agent": t.get("active_agent") or t.get("agent") or "",
+            "agent_runs": [],
+            "decisions": [],
+            "schedule": _sch,
+            "credits_used": None,
+        }
+        for _ok in _SUMMARY_OPT_KEYS:
+            _v = t.get(_ok)
+            if _v:
+                r[_ok] = _v
+        _bud = t.get("budget")
+        if isinstance(_bud, dict) and _bud:
+            r["budget"] = dict(_bud)
+        _vu = t.get("version_untested")
+        if isinstance(_vu, dict) and _vu:
+            r["version_untested"] = _vu
+        if _fp:
+            _opts = [str(o)[:80] for o in (_fp.get("options") or [])][:6]
+            if _opts:
+                r["fork_options"] = _opts
+        _ra = t.get("reply_artifact") if isinstance(t.get("reply_artifact"), dict) else None
+        if _ra and _ra.get("path"):
+            r["reply_artifact"] = _ra.get("path")
+            r["reply_artifact_turn"] = _ra.get("turn")
+        out.append(r)
+    if task_queue_mod is not None:
+        try:
+            for q in task_queue_mod.list_tasks():
+                if not isinstance(q, dict):
+                    continue
+                st = q.get("status") or ""
+                if st in ("pending", "confirm"):
+                    _is_confirm = (st == "confirm")
+                    out.append({
+                        "task_id": q.get("id") or "",
+                        "prompt": str(q.get("text") or "").strip()[:120],
+                        "reply": "", "status": st,
+                        "agent": q.get("agent") or "",
+                        "model": "", "ts": q.get("ts") or q.get("created_ts") or 0,
+                        "fork_pending": False, "error_code": None,
+                        "needs_action": _is_confirm,
+                        "needs_action_kind": "confirm" if _is_confirm else "",
+                        "needs_action_reason": (
+                            (q.get("gate_note") or "任务需要你确认后执行")
+                            if _is_confirm else ""),
+                        "turn_result": {}, "keep_partial": "", "follow_ups": [],
+                        "credits_used": None, "events": [], "turns_detail": [],
+                        "conversation": [], "decisions": [], "agent_runs": [],
+                        "memory": {}, "unit": None, "compare": None,
+                        "compare_pending": None, "compare_choice": None,
+                        "review": None,
+                    })
+        except Exception:
+            pass
+    return out
+
+
+def tasks_view(summary: bool = False, task_id: str | None = None) -> str:
     """D1: GET /api/tasks 合并视图(console Tasks.vue 契约字段)。
-    task_state 为主 + task_queue 确认区合并; fork_pending 从 meta 读。"""
+    task_state 为主 + task_queue 确认区合并; fork_pending 从 meta 读。
+    summary=True 为列表/首页轻量模式：跳过 sessions 全量扫描与大字段，
+    直接构造轻量行（E7）。
+    task_id 非空时仅返回该任务（B4-43 单任务轮询，避免 3s 轮询全量扫描/
+    返回所有任务；找不到返回 ok=True tasks=[]）。"""
     try:
         import task_state as ts
         try:
             import task_queue
         except Exception:
             task_queue = None
+        target_tid = str(task_id or "").strip()[:128]
         # 优先走 task_state 内存快照(自动校验 mtime)，避免浏览器轮询直接打开
         # task_state.json 与原子 os.replace 在 Windows 下产生 WinError 5 竞争。
         if getattr(ts, "STATE_FILE", None) and Path(ts.STATE_FILE).parent == Path(DATA):
@@ -1500,6 +2369,17 @@ def tasks_view() -> str:
                 .exists() else {}
         tasks = data.get("tasks", {}) if isinstance(data, dict) else {}
         chains = data.get("chains", {}) if isinstance(data, dict) else {}
+        _state_rev = 0
+        if isinstance(data, dict):
+            try:
+                _state_rev = max(0, int(data.get("state_rev") or 0))
+            except (TypeError, ValueError):
+                _state_rev = 0
+        if summary:
+            out = _tasks_summary_rows(tasks, chains, task_queue, ts)
+            if target_tid:
+                out = [r for r in out if r.get("task_id") == target_tid]
+            return _j(True, tasks=out, state_rev=_state_rev, summary=True)
         # 对话记录(beta.2 Round1): 从 sessions 一次分组读出每单全部轮次,
         # 供任务详情展示「对话流」; 字段均来自本机已有记录, 不新增采集。
         _conv: dict = {}
@@ -1509,6 +2389,8 @@ def tasks_view() -> str:
             for _r in _obs_conv._read_all():
                 _tid0 = str(_r.get("task_id") or "")
                 if not _tid0:
+                    continue
+                if target_tid and _tid0 != target_tid:
                     continue
                 _u = _r.get("usage") or {}
                 if _u.get("kind") == "credit" and isinstance(_u.get("amount"), (int, float)):
@@ -1539,7 +2421,12 @@ def tasks_view() -> str:
         except Exception:
             _conv = {}
         out = []
-        for tid, t in tasks.items():
+        if target_tid:
+            _one = tasks.get(target_tid) if isinstance(tasks, dict) else None
+            items = [(target_tid, _one)] if isinstance(_one, dict) else []
+        else:
+            items = tasks.items() if isinstance(tasks, dict) else []
+        for tid, t in items:
             if not isinstance(t, dict):
                 continue
             meta = t.get("meta") or {}
@@ -1572,6 +2459,40 @@ def tasks_view() -> str:
                 except Exception:
                     _err_action = {}
             _closed = t.get("lifecycle") == ts.LIFECYCLE_CLOSED
+            _rl = t.get("rate_limit") if isinstance(t.get("rate_limit"), dict) else {}
+            _is_rl = str(_err.get("code") or "").upper() == "RATE_LIMITED"
+            _wait_s = None
+            if _rl and _is_rl and not _closed:
+                try:
+                    _ra = _rl.get("retry_after")
+                    if _ra is not None:
+                        _left = float(_rl.get("ts") or 0) + float(_ra) - time.time()
+                        _wait_s = int(round(_left)) if _left > 0 else None
+                except Exception:
+                    _wait_s = None
+            _err_actions = []
+            if not _closed and _err.get("code"):
+                try:
+                    import agent_errors as _ae_acts
+                    _err_actions = _ae_acts.actions_for(
+                        _err, retry_after=_wait_s if _is_rl else None)
+                except Exception:
+                    _err_actions = []
+            _rr = t.get("route_reason") if isinstance(t.get("route_reason"), dict) else {}
+            _route_text = str(_rr.get("text") or "")
+            _route_kind = str(_rr.get("kind") or "")
+            if t.get("phase") == "waiting_desk" and not _closed \
+                    and t.get("status") in ("running", "dispatching"):
+                _route_text = "排队中：等待另一个执行体释放桌面输入"
+                _route_kind = "wait_desktop"
+            elif not _route_text and not _closed \
+                    and t.get("status") in ("pending", "queued", "dispatching"):
+                _route_text = "排队中：等待派发"
+                _route_kind = "waiting"
+            if _route_text and _is_rl and _wait_s and not _closed:
+                _route_text = "限流冷却中：约 %d 秒后可重试 %s" % (
+                    _wait_s, _agent_label_for_view(t.get("agent") or ""))
+                _route_kind = "rate_limited"
             if _closed:
                 # 归档任务只读：不再向控制台暴露待处理动作/继续入口（历史与回复保留）
                 _uncertain = False
@@ -1579,11 +2500,24 @@ def tasks_view() -> str:
                 _need_kind = ""
                 _need_reason = ""
                 _err_action = {}
+                _err_actions = []
             _credits_used = round(_credits_by_tid.get(tid, 0.0), 2)
+            _evs = t.get("events") if isinstance(t.get("events"), list) else []
+            _le = _evs[-1] if _evs and isinstance(_evs[-1], dict) else None
+            _pv_meta = (meta.get("privacy") if isinstance(meta.get("privacy"), dict)
+                        else (t.get("privacy") if isinstance(t.get("privacy"), dict) else None))
+            _reply_text = (t.get("last_reply") or "").strip()
+            if _pv_meta and _pv_meta.get("redacted") and _reply_text and "{{" in _reply_text:
+                try:
+                    import privacy_firewall as _pf_re
+                    _reply_text, _ = _pf_re.reidentify(_reply_text, tid)
+                except Exception:
+                    pass
             out.append({
                 "task_id": tid,
                 "prompt": (t.get("first_prompt") or "").strip(),
-                "reply": (t.get("last_reply") or "").strip(),
+                "reply": _reply_text,
+                "privacy": _pv_meta,
                 # KI-01(2026-12-20): 超长回复全文工件(摘要仍为 2000 字符)
                 "reply_chars": int(t.get("reply_chars") or len(t.get("last_reply") or "")),
                 "reply_artifact": ((t.get("reply_artifact") or {}).get("path")
@@ -1594,10 +2528,17 @@ def tasks_view() -> str:
                 # 运行态(2026-12-14): 当前阶段 + 过程事件时间线
                 "phase": t.get("phase") or "",
                 "events": (t.get("events") or [])[-20:],
+                # summary 模式清空 events 后仍保留最后一条轻量事件（Home 运行态用）
+                "last_event": ({"kind": _le.get("kind") or "",
+                                "label": str(_le.get("label") or "")[:80],
+                                "ts": _le.get("ts") or 0}
+                               if _le else None),
                 "agent": t.get("agent") or "",
                 "model": t.get("model") or "",
                 # 额度耗尽自动降级记录(2026-12-21): {from,to,reason,ts} 或 None
                 "model_fallback": t.get("model_fallback") or None,
+                # beta.4 M10: 模型来源类型（explicit/auto/auto_fallback），本地可观测
+                "model_source": t.get("model_source") or "",
                 "mode": t.get("mode") or "",
                 "effort": t.get("effort") or "",
                 "created_ts": t.get("created_ts") or t.get("updated_ts") or 0,
@@ -1615,6 +2556,11 @@ def tasks_view() -> str:
                 "error_hint": _err.get("hint") or "",
                 # B3-03: 统一错误动作映射 {code, action, label}
                 "error_action": _err_action,
+                # beta.4 M3: 多动作 + Retry-After 倒计时 + 调度/排队理由 + 诊断
+                "error_actions": _err_actions,
+                "error_wait_s": _wait_s,
+                "route_reason": _route_text,
+                "route_reason_kind": _route_kind,
                 # beta.3 B3-01 T4: TurnJudge 终态（waiting_user / uncertain）
                 "turn_result": _tr,
                 "uncertain": _uncertain,
@@ -1695,7 +2641,7 @@ def tasks_view() -> str:
                             "prompt": (q.get("text") or "").strip(),
                             "reply": "", "status": st,
                             "agent": q.get("agent") or "",
-                            "model": "", "ts": q.get("created_ts") or 0,
+                            "model": "", "ts": q.get("ts") or q.get("created_ts") or 0,
                             "fork_pending": False, "error_code": None,
                             "needs_action": _is_confirm,
                             "needs_action_kind": "confirm" if _is_confirm else "",
@@ -1705,9 +2651,10 @@ def tasks_view() -> str:
                         })
             except Exception:
                 pass
-        return _j(True, tasks=out)
+        return _j(True, tasks=out, state_rev=_state_rev, summary=bool(summary))
     except Exception as e:
-        return _j(False, tasks=[], message=str(e)[:160])
+        return _j(False, tasks=[], state_rev=0, summary=bool(summary),
+                  message=str(e)[:160])
 
 
 def task_artifact(task_id: str) -> str:
@@ -1777,6 +2724,90 @@ def tasks_status() -> str:
         return _j(False, tasks=[], message=str(e)[:160])
 
 
+def stats_brief(days: int = 1, now: float | None = None) -> str:
+    """beta.4 M7: 三数字最小统计（成功率 / 平均耗时 / 失败原因 Top1）。
+
+    纯本地按需从 task_state 快照计算：不扫描 sessions、不返回正文/路径/hint。
+    口径：窗口按 created_ts；完成率分母只含 done+failed；平均耗时为
+    finished 任务 max(0, updated_ts - created_ts) 的均值。
+    """
+    try:
+        import task_state as ts
+        try:
+            dnum = int(days)
+        except (TypeError, ValueError):
+            dnum = 1
+        dnum = max(1, min(30, dnum))
+        now_ts = float(now if now is not None else time.time())
+        win_start = now_ts - dnum * 86400.0
+        if getattr(ts, "STATE_FILE", None) and Path(ts.STATE_FILE).parent == Path(DATA):
+            data = ts.load_snapshot()
+        else:
+            sf = DATA / "task_state.json"
+            data = json.loads(sf.read_text(encoding="utf-8-sig", errors="replace")) \
+                if sf.exists() else {}
+        tasks = data.get("tasks", {}) if isinstance(data, dict) else {}
+        total = done = failed = 0
+        dur_sum = 0.0
+        dur_n = 0
+        fail_counts: dict[str, int] = {}
+        fail_labels: dict[str, str] = {}
+        for t in tasks.values():
+            if not isinstance(t, dict):
+                continue
+            try:
+                created = float(t.get("created_ts") or t.get("updated_ts") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            if created < win_start:
+                continue
+            total += 1
+            st = str(t.get("status") or "")
+            if st == "done":
+                done += 1
+            elif st == "failed":
+                failed += 1
+            else:
+                continue
+            try:
+                updated = float(t.get("updated_ts") or created)
+            except (TypeError, ValueError):
+                updated = created
+            dur_sum += max(0.0, updated - created)
+            dur_n += 1
+            if st == "failed":
+                err = t.get("error") if isinstance(t.get("error"), dict) else {}
+                code = str(err.get("code") or "UNKNOWN").strip() or "UNKNOWN"
+                fail_counts[code] = fail_counts.get(code, 0) + 1
+                if code not in fail_labels:
+                    lbl = str(err.get("label") or "").strip()
+                    if not lbl:
+                        try:
+                            import agent_errors as _ae_sb
+                            row = (_ae_sb.CODES or {}).get(code)
+                            lbl = str(row[1]) if isinstance(row, (tuple, list)) and len(row) > 1 else ""
+                        except Exception:
+                            lbl = ""
+                    fail_labels[code] = lbl or "未分类错误"
+        finished = done + failed
+        success_rate = round(done * 100.0 / finished, 1) if finished else None
+        avg_wait = int(round(dur_sum / dur_n)) if dur_n else None
+        failure_top = None
+        if fail_counts:
+            top_code = sorted(fail_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            failure_top = {
+                "code": top_code,
+                "label": fail_labels.get(top_code, "未分类错误"),
+                "count": int(fail_counts[top_code]),
+            }
+        return _j(True, days=dnum, total=total, done=done, failed=failed,
+                  finished=finished, success_rate=success_rate,
+                  avg_wait_s=avg_wait, failure_top=failure_top,
+                  generated_ts=now_ts)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
 def attention_view() -> str:
     """需要用户处理的事项(2026-12-14): 任务分叉/确认/权限失败 + 执行体异常。
 
@@ -1784,7 +2815,8 @@ def attention_view() -> str:
     """
     try:
         now = time.time()
-        data = json.loads(tasks_view())
+        # beta.4 M4/M5: 需处理事项只依赖轻量字段，走 summary 避免每次全量扫描/大字段
+        data = json.loads(tasks_view(summary=True))
         tasks = []
         for t in data.get("tasks", []):
             if not t.get("needs_action"):
@@ -1794,6 +2826,11 @@ def attention_view() -> str:
             # 权限/发送失败可能是旧噪声: 只看最近 2 小时; 明确等人/等确认不设上限
             if code == "SEND_FAIL" and age > 2 * 3600:
                 continue
+            _acts = t.get("error_actions") if isinstance(t.get("error_actions"), list) else []
+            _primary = next((a for a in _acts if isinstance(a, dict) and a.get("primary")),
+                            _acts[0] if _acts and isinstance(_acts[0], dict) else {})
+            if not _primary and isinstance(t.get("error_action"), dict):
+                _primary = t.get("error_action") or {}
             tasks.append({
                 "task_id": t.get("task_id") or "",
                 "title": (t.get("prompt") or t.get("task_id") or "")[:100],
@@ -1802,6 +2839,14 @@ def attention_view() -> str:
                 "kind": t.get("needs_action_kind") or "",
                 "reason": (t.get("needs_action_reason") or "")[:200],
                 "error_code": code or None,
+                "error_label": t.get("error_label") or "",
+                "error_hint": (t.get("error_hint") or "")[:200],
+                "error_action": t.get("error_action") or {},
+                "error_actions": _acts,
+                "primary_action": _primary,
+                "uncertain": bool(t.get("uncertain")),
+                "waiting_user": bool(t.get("waiting_user")),
+                "route_reason": (t.get("route_reason") or "")[:120],
                 "ts": t.get("ts") or 0,
                 "age_s": round(age, 1),
             })
@@ -1909,8 +2954,14 @@ def agent_ops_overview() -> str:
             _rtmap = (_av.runtime_snapshot(force=False).get("agents") or {})
         except Exception:
             _rtmap = {}
+        try:
+            import credit_profiles as _cp
+        except Exception:
+            _cp = None
         for a in agents:
             name = a.get("name")
+            if _cp is not None:
+                a["credit_profile"] = _cp.profile_for(name)
             a["latest_task"] = tasks.get(name)
             _rtrow = _rtmap.get(name)
             if isinstance(_rtrow, dict):

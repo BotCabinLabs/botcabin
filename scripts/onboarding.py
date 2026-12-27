@@ -515,7 +515,8 @@ def update_state(payload: dict) -> str:
     payload = payload if isinstance(payload, dict) else {}
     action = str(payload.get("action") or "").strip()
     if action not in ("start", "step", "skip", "complete", "reset", "choose",
-                      "dismiss_checklist", "mark_login", "checkin_prefs"):
+                      "dismiss_checklist", "mark_login", "checkin_prefs",
+                      "quick_start"):
         return _j(False, message="未知操作: %s" % (action or "(空)"))
     with _lock:
         state = load_state()
@@ -588,6 +589,39 @@ def update_state(payload: dict) -> str:
             state["skipped_ts"] = now
             st = _save_state(state)
             return _j(True, message="已跳过新手引导", state=st)
+        if action == "quick_start":
+            # beta.4 M5: 合并 onboarding POST —— 一次提交默认执行体 + 签到偏好 + 完成引导。
+            agent = str(payload.get("agent") or "").strip()
+            if not agent:
+                return _j(False, message="缺少执行体名称")
+            try:
+                import agent_router
+                r = agent_router.set_default(agent)
+            except Exception as e:
+                r = {"ok": False, "message": str(e)[:160]}
+            if not r.get("ok"):
+                return _j(False, message=r.get("message") or "设置默认执行体失败")
+            checkin = None
+            prefs = payload.get("checkin_prefs")
+            if isinstance(prefs, dict) and prefs:
+                try:
+                    import recurring
+                    checkin = recurring.set_checkin_prefs(prefs)
+                except Exception as e:
+                    return _j(False, message=str(e)[:160])
+            state["default_agent"] = agent
+            if "entry" in payload:
+                state["entry"] = str(payload.get("entry") or "")[:40]
+            state["status"] = "done"
+            state["step"] = STEPS
+            state["completed_ts"] = now
+            state["seen_version"] = _version()
+            if state.get("started_ts") == 0:
+                state["started_ts"] = now
+            state["updated_ts"] = now
+            st = _save_state(state)
+            return _j(True, message="准备完成", agent=agent,
+                      checkin=checkin, state=st)
         # complete
         state["status"] = "done"
         state["step"] = STEPS

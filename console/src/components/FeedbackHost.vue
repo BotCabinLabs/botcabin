@@ -66,9 +66,9 @@ function runAction(t) {
   pointer-events: auto;
 }
 
-.toast.is-success { border-color: oklch(67% 0.055 155 / 0.36); }
-.toast.is-warn { border-color: oklch(76% 0.15 75 / 0.36); }
-.toast.is-error { border-color: oklch(63% 0.2 25 / 0.36); }
+.toast.is-success { border-color: var(--ok-line); }
+.toast.is-warn { border-color: var(--warn-line); }
+.toast.is-error { border-color: var(--bad-line); }
 
 .toast-icon {
   flex: none;

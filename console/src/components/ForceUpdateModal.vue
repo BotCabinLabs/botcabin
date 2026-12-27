@@ -34,6 +34,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import { api } from '../api.js'
 import { explainError } from '../utils/errors.js'
+import { track } from '../analytics.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -108,9 +109,11 @@ async function doInstall() {
   try {
     const r = await api.updateInstall()
     if (r && r.ok === false) throw new Error(r.message || '安装没有开始')
+    track('update_check', { phase: 'install', result: 'ok' })
     state.value = { ...(state.value || {}), state: 'applying' }
     stopPoll()
   } catch (e) {
+    track('update_check', { phase: 'install', result: 'failed' })
     error.value = explainError(e, '安装更新失败').message
     busy.value = false
     await poll()
@@ -138,6 +141,7 @@ async function start() {
     }
     const r = await api.updateDownload({})
     if (r && r.ok === false) throw new Error(r.message || '没有开始下载更新')
+    track('update_check', { phase: 'download', result: 'ok' })
     state.value = r && r.state ? r : { state: 'downloading', received: 0 }
     autoRun.value = true
     if (state.value.state === 'ready') {
@@ -147,6 +151,7 @@ async function start() {
     }
     startPoll()
   } catch (e) {
+    track('update_check', { phase: 'download', result: 'failed' })
     error.value = explainError(e, '强制更新失败').message
   } finally {
     busy.value = false

@@ -13,7 +13,7 @@
 
 ## 厂商名称与标识
 
-项目说明与界面中使用 WorkBuddy、CodeBuddy、Trae CN、QwenWork、豆包（Doubao）、豆包工作（DoubaoWork）、DeepSeek Harness、OpenCode 等名称和标识，仅用于说明兼容或可接入的执行体。相关商标和标识归其所有者所有，不表示任何厂商对本项目的背书或隶属关系。
+项目说明与界面中使用 WorkBuddy、WorkBuddy AI、CodeBuddy、Trae CN、QwenWork、豆包（Doubao）、豆包工作（DoubaoWork）、DeepSeek Harness、OpenCode 等名称和标识，仅用于说明兼容或可接入的执行体。相关商标和标识归其所有者所有，不表示任何厂商对本项目的背书或隶属关系。
 
 ## 说明
 

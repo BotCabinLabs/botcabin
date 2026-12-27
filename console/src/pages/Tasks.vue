@@ -2,7 +2,7 @@
   <div class="page">
     <PageHeader icon="tasks" eyebrow="Operations · 任务" title="任务中心" subtitle="全生命周期可见 · 控制面 · 分叉待选" />
     <div class="flex gap-2 mb-5 flex-wrap">
-      <button v-for="t in tabs" :key="t.key" @click="cur = t.key"
+      <button v-for="t in tabs" :key="t.key" @click="pickTab(t.key)"
               class="px-3 py-1.5 rounded-lg text-sm transition-all"
               :class="cur === t.key ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'
                       : 'text-white/50 hover:text-white/80 border border-transparent'">
@@ -12,6 +12,10 @@
                    class="px-3 py-1.5 rounded-lg text-sm text-white/40 hover:text-white/70 transition-all">
         ＋ 新建
       </router-link>
+      <button type="button" @click="openPipelines"
+              class="px-3 py-1.5 rounded-lg text-sm text-cyan-400/85 hover:text-cyan-300 border border-cyan-500/25 bg-cyan-500/10 transition-all">
+        ⚡ 编排流水线
+      </button>
       <button @click="load()" class="ml-auto px-3 py-1.5 rounded-lg text-sm
               text-white/40 hover:text-white/70 transition-all">↻ 刷新</button>
     </div>
@@ -19,13 +23,13 @@
       <div class="tc-search">
         <input v-model="search" type="search"
                placeholder="搜索任务：标题 / 编号 / 执行体 / 模型 / 回复…"
+               aria-describedby="tc-search-meta"
                aria-label="搜索任务" @keydown.esc="search = ''" />
         <button v-if="search" type="button" class="tc-search-x"
                 aria-label="清空搜索" @click="search = ''">×</button>
       </div>
-      <span v-if="search.trim()" class="tc-search-meta">
-        当前页匹配 {{ filtered.length }} 条
-      </span>
+      <span id="tc-search-meta" class="tc-search-meta">{{ search.trim()
+        ? `当前页匹配 ${filtered.length} 条` : '' }}</span>
       <span class="tc-kb-hint">j / k 选择 · Enter 打开 · ? 快捷键</span>
     </div>
 
@@ -125,20 +129,24 @@
         </div>
         <!-- 次要行: 最近回复预览(单行) / 错误码 + 人话指引 -->
         <div v-if="t.error_code" class="tc-sub">
-          <span class="text-red-400">{{ t.error_label || t.error_code }}</span>
+          <span class="text-red-400">{{ t.error_code }}<template v-if="t.error_label"> · {{ t.error_label }}</template></span>
           <span class="text-white/30">·</span>
           <span class="truncate" :title="maskPaths(t.error_hint || t.reply)">
             {{ maskPaths(t.error_hint) || maskPaths(t.reply).slice(0, 100) }}</span>
         </div>
-        <div v-if="showErrorAction(t)" class="tc-need-ops" @click.stop>
-          <button type="button" class="tc-btn"
-                  @click="doErrorAction(t)">{{ t.error_action.label }}</button>
+        <div v-if="!isUncertain(t) && errorActions(t).length" class="tc-need-ops" @click.stop>
+          <button v-for="(act, ai) in errorActions(t)" :key="act.action + ai"
+                  type="button" class="tc-btn" :class="{ ok: act.primary }"
+                  @click="doErrorAction(t, act)">{{ act.label }}</button>
         </div>
         <div v-else-if="t.reply" class="tc-sub"
              @click.stop="expanded[t.task_id] = !expanded[t.task_id]">
           {{ maskPaths(t.reply).slice(0, 110) }}
           <span v-if="t.reply.length > 110 && !expanded[t.task_id]"
                 class="text-cyan-400/50">…</span>
+        </div>
+        <div v-if="t.route_reason" class="tc-sub tc-route" :title="maskPaths(t.route_reason)">
+          <span>{{ maskPaths(t.route_reason) }}</span>
         </div>
         <!-- 次要行: task_id + 模型(最弱化) -->
         <div class="tc-id" :title="t.task_id">
@@ -312,6 +320,15 @@
               <span class="plan-meta">已用 {{ Number(t.credits_used || 0).toFixed(2) }} 积分 · {{ t.turns || 1 }} 轮</span>
               <span v-if="t.budget_blocked" class="plan-warn">{{ t.budget_blocked }}</span>
             </div>
+            <div class="plan-row plan-nl-row">
+              <input type="text" v-model="scheduleForms[t.task_id].natural"
+                     aria-label="自然语言定时"
+                     class="plan-input plan-text"
+                     placeholder="一句话定时：每天 9:30 检查构建 / 每 2 小时 / 每周一 09:30"
+                     @keyup.enter.stop="saveNaturalSchedule(t)" />
+              <button type="button" class="tc-btn" :disabled="planBusy[t.task_id]"
+                      @click.stop="saveNaturalSchedule(t)">设置定时</button>
+            </div>
             <div class="plan-row">
               <label>每隔(分钟)
                 <input type="number" min="1" v-model="scheduleForms[t.task_id].interval_min"
@@ -322,6 +339,7 @@
                        placeholder="不限" class="plan-input plan-num" />
               </label>
               <input type="text" v-model="scheduleForms[t.task_id].text"
+                     aria-label="定时续跑指令"
                      class="plan-input plan-text" placeholder="续跑指令" />
               <button type="button" class="tc-btn" :disabled="planBusy[t.task_id]"
                       @click.stop="saveSchedule(t, true)">
@@ -358,6 +376,67 @@
         </div>
       </div>
     </div>
+    <!-- P1-D: 有界两阶段编排流水线弹窗（最多 2 步，人工拍板，绝不死循环） -->
+    <Teleport to="body">
+    <div v-if="pipeOpen" class="pipe-mask" @click.self="pipeOpen = false">
+      <div class="pipe-modal" role="dialog" aria-modal="true" aria-label="多执行体编排流水线">
+        <div class="pipe-head">
+          <div>
+            <b>多执行体有界编排流水线</b>
+            <p class="pipe-sub">严格最多 2 步，执行完自动停在「待你拍板」，绝不死循环或静默改代码。</p>
+          </div>
+          <button type="button" class="pipe-x" aria-label="关闭流水线弹窗" @click="pipeOpen = false">×</button>
+        </div>
+        <InlineNotice v-if="pipeErr" type="warn" title="流水线暂不可用" :message="pipeErr" />
+        <div v-else class="pipe-body">
+          <div class="pipe-presets">
+            <button v-for="p in pipeList" :key="p.id" type="button"
+                    class="pipe-preset" :class="{ on: pipeForm.preset_id === p.id }"
+                    @click="pipeForm.preset_id = p.id">
+              <b>{{ p.name }}</b>
+              <small>{{ p.description }}</small>
+            </button>
+          </div>
+          <textarea v-model="pipeForm.text" rows="3" class="pipe-input"
+                    placeholder="描述你要交给多执行体协作完成的任务（例如：重构某模块并做异构代码审查）…"></textarea>
+          <div class="pipe-row">
+            <div class="pipe-field">
+              <label>主执行体</label>
+              <MenuPicker v-model="pipeForm.primary_agent" :options="pipeAgentOptions"
+                          label="自动择优" searchable align="left" width="260px" />
+            </div>
+            <div class="pipe-field">
+              <label>复核/对比执行体</label>
+              <MenuPicker v-model="pipeForm.reviewer_agent" :options="pipeAgentOptions"
+                          label="自动避开主执行体" searchable align="left" width="260px" />
+            </div>
+          </div>
+          <div class="pipe-row">
+            <input v-model="pipeForm.repo_path" type="text" class="pipe-repo"
+                   placeholder="可选：本机 Git 仓库路径（填写后仅无头 CLI 自动启用独立 Worktree 隔离）" />
+          </div>
+          <div class="pipe-foot">
+            <span class="pipe-hint">确认启动即同意将必要上下文交由两个执行体依次或并行处理（仍经隐私防火墙）。</span>
+            <button type="button" class="pipe-go" :disabled="pipeBusy || !pipeForm.text.trim()"
+                    @click="runPipeline">
+              {{ pipeBusy ? '启动中…' : '启动流水线' }}
+            </button>
+          </div>
+          <div v-if="pipeRuns.length" class="pipe-runs">
+            <div class="pipe-runs-title">最近运行（{{ pipeRuns.length }}）</div>
+            <div v-for="r in pipeRuns.slice(0, 6)" :key="r.run_id" class="pipe-run-row">
+              <span class="pipe-badge" :class="r.status">{{ pipeStatusText(r.status) }}</span>
+              <b>{{ r.pipeline_name || r.pipeline_id }}</b>
+              <span class="pipe-meta">{{ agentLabel(r.primary_agent) }} → {{ agentLabel(r.secondary_agent) }}</span>
+              <span v-if="r.verdict && r.verdict.verdict" class="pipe-verdict" :class="r.verdict.verdict">
+                {{ r.verdict.verdict }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -367,11 +446,14 @@ import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import InlineNotice from '../components/InlineNotice.vue'
 import SkeletonBlock from '../components/SkeletonBlock.vue'
+import MenuPicker from '../components/MenuPicker.vue'
 import { api } from '../api.js'
 import { toast, showError, confirmAction } from '../feedback.js'
+import { track, errorCode } from '../analytics.js'
 import { explainError, serverError } from '../utils/errors.js'
 import { relTime, dur, fmtClock } from '../utils/fmt.js'
 import { agentLabel } from '../utils/agents.js'
+import { agentPhase } from '../utils/agentStatus.js'
 import { statusLabel, phaseLabel } from '../utils/taskStatus.js'
 import { maskPaths } from '../utils/text.js'
 
@@ -383,6 +465,11 @@ const tabs = [
   { key: 'done', label: '历史' },
 ]
 const cur = ref('confirm')
+let userPickedTab = false
+function pickTab(key) {
+  userPickedTab = true
+  cur.value = key
+}
 const tasks = ref([])
 const router = useRouter()
 const route = useRoute()
@@ -404,6 +491,80 @@ const planBusy = ref({})
 const budgetForms = ref({})
 const scheduleForms = ref({})
 const kbIndex = ref(-1)
+
+// P1-D: 编排流水线弹窗状态
+const pipeOpen = ref(false)
+const pipeBusy = ref(false)
+const pipeErr = ref('')
+const pipeList = ref([])
+const pipeRuns = ref([])
+const pipeForm = ref({
+  preset_id: 'implement_and_review',
+  text: '',
+  primary_agent: '',
+  reviewer_agent: '',
+  repo_path: '',
+})
+function pipeStatusText(st) {
+  return ({ running: '执行中', waiting_human: '待拍板', completed: '已完成',
+            timeout_pending: '仍在执行', failed: '失败' })[st] || st
+}
+const pipeAgentOptions = computed(() => (agents.value || [])
+  .filter(a => a && a.name && a.name !== 'doubaox')
+  .map(a => ({
+    value: a.name,
+    label: agentLabel(a.name),
+    desc: a.phase === 'ready' ? '就绪' : (a.notes || ''),
+  })))
+async function openPipelines() {
+  pipeOpen.value = true
+  pipeErr.value = ''
+  try {
+    const r = await api.pipelines(15)
+    if (!r || r.ok === false) {
+      pipeErr.value = (r && r.message) || '当前本机服务版本尚未加载编排流水线接口（重启本地桥后生效）'
+      return
+    }
+    pipeList.value = r.pipelines || []
+    pipeRuns.value = r.runs || []
+    if (pipeList.value.length && !pipeList.value.some(x => x.id === pipeForm.value.preset_id)) {
+      pipeForm.value.preset_id = pipeList.value[0].id
+    }
+  } catch (e) {
+    pipeErr.value = '当前本机服务尚未加载编排流水线接口（重启本地桥后生效）'
+  }
+}
+async function runPipeline() {
+  if (!pipeForm.value.text.trim() || pipeBusy.value) return
+  pipeBusy.value = true
+  pipeErr.value = ''
+  try {
+    const r = await api.pipelineRun({
+      preset_id: pipeForm.value.preset_id,
+      text: pipeForm.value.text.trim(),
+      primary_agent: pipeForm.value.primary_agent || undefined,
+      reviewer_agent: pipeForm.value.reviewer_agent || undefined,
+      repo_path: pipeForm.value.repo_path.trim() || undefined,
+      isolation: pipeForm.value.repo_path.trim() ? 'worktree' : undefined,
+      confirm_context: true,
+    })
+    if (!r || r.ok === false) {
+      showError({
+        ...serverError('启动流水线失败', (r && r.message) || '启动失败', JSON.stringify(r, null, 2)),
+        retry: runPipeline,
+      })
+      return
+    }
+    toast('已启动编排流水线，完成后将停在待拍板状态', 'success')
+    pipeForm.value.text = ''
+    await openPipelines()
+    load(true)
+  } catch (e) {
+    showError({ ...explainError(e, '启动流水线失败'), retry: runPipeline })
+  } finally {
+    pipeBusy.value = false
+  }
+}
 
 // C3 自动刷新(5s, 页面不可见时暂停 — 照 EXECUTION-PLAN M2-C3)
 let pollTimer = null
@@ -442,6 +603,11 @@ function moveKb(step) {
 }
 // 非输入态键盘导航: j/k 逐条选择任务, Enter 打开(聚焦在卡上时由卡片自身 keydown 处理)。
 function onKbKey(e) {
+  if (e.key === 'Escape' && pipeOpen.value) {
+    e.preventDefault()
+    pipeOpen.value = false
+    return
+  }
   if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
   if (isTypingOrControl(e.target)) return
   const key = String(e.key || '')
@@ -462,7 +628,10 @@ function onKbKey(e) {
 watch([cur, search], () => { kbIndex.value = -1 })
 onMounted(() => {
   const tab = String(route.query.tab || '')
-  if (tabs.some(t => t.key === tab)) cur.value = tab
+  if (tabs.some(t => t.key === tab)) {
+    userPickedTab = true
+    cur.value = tab
+  }
   pendingOpen.value = String(route.query.open || '')
   load()
   loadAgents()
@@ -512,6 +681,7 @@ function ensureForm(t) {
       interval_min: s.interval_min || 60,
       max_runs: s.max_runs != null ? s.max_runs : '',
       text: s.text || '继续完成剩余部分。',
+      natural: '',
     }
   }
 }
@@ -534,15 +704,26 @@ function budgetTitle(t) {
   return '任务预算：最大轮次 ' + ((t.budget || {}).max_turns || '不限')
     + ' · 积分上限 ' + ((t.budget || {}).max_credits != null ? t.budget.max_credits : '不限')
 }
+const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日']
+function scheduleBase(s) {
+  if (!s) return '每 60 分'
+  if (s.kind === 'daily') return '每天 ' + (s.time || '09:00')
+  if (s.kind === 'weekdays') return '工作日 ' + (s.time || '09:00')
+  if (s.kind === 'weekly') {
+    const w = Number(s.weekday)
+    return '每周' + (WEEKDAY_LABELS[w] || '一') + ' ' + (s.time || '09:00')
+  }
+  return '每' + (s.interval_min != null ? s.interval_min : 60) + '分'
+}
 function scheduleLabel(t) {
   const s = t.schedule || {}
-  const bits = ['每' + s.interval_min + '分']
+  const bits = [scheduleBase(s)]
   if (s.max_runs) bits.push((s.runs || 0) + '/' + s.max_runs + '次')
   return bits.join(' · ')
 }
 function scheduleTitle(t) {
   const s = t.schedule || {}
-  return '定时续跑：每 ' + s.interval_min + ' 分钟'
+  return '定时续跑：' + scheduleBase(s)
     + (s.max_runs ? '，最多 ' + s.max_runs + ' 次' : '')
     + (s.enabled ? '（已启用）' : '（已暂停）')
 }
@@ -628,18 +809,54 @@ async function saveBudget(t) {
   }
 }
 
+async function saveNaturalSchedule(t) {
+  const id = t.task_id
+  const f = scheduleForms.value[id] || {}
+  const raw = String(f.natural || '').trim()
+  if (!id || planBusy.value[id]) return
+  if (!raw) {
+    showError({
+      ...serverError('定时未设置', '请先写一句定时，例如：每天 09:30 检查构建', ''),
+    })
+    return
+  }
+  planBusy.value[id] = true
+  try {
+    const r = await api.setTaskSchedule(id, { enabled: true, natural_text: raw })
+    if (r && r.ok === false) {
+      showError({
+        ...serverError('定时未设置', r.message || '无法识别这个定时表达',
+                       JSON.stringify(r, null, 2)),
+      })
+      return
+    }
+    const s = r.schedule || {}
+    if (s.interval_min != null) f.interval_min = s.interval_min
+    f.max_runs = s.max_runs != null ? s.max_runs : ''
+    if (s.text) f.text = s.text
+    f.natural = ''
+    toast('定时续跑已启用：' + (r.summary || scheduleBase(s)), 'success')
+    setTimeout(() => load(true), 300)
+  } catch (e) {
+    showError({ ...explainError(e, '定时未设置') })
+  } finally {
+    planBusy.value[id] = false
+  }
+}
+
 async function saveSchedule(t, enabled) {
   const id = t.task_id
   const f = scheduleForms.value[id] || {}
   if (!id || planBusy.value[id]) return
   planBusy.value[id] = true
   try {
-    const r = await api.setTaskSchedule(id, {
+    const payload = enabled ? {
       enabled,
       interval_min: f.interval_min,
       max_runs: f.max_runs === '' ? null : f.max_runs,
       text: f.text,
-    })
+    } : { enabled: false }
+    const r = await api.setTaskSchedule(id, payload)
     if (r && r.ok === false) {
       showError({ ...serverError('定时续跑失败', r.message || '计划没有保存', JSON.stringify(r, null, 2)) })
       return
@@ -725,39 +942,106 @@ function showErrorAction(t) {
   return !!(t && t.error_action && t.error_action.label
     && !isUncertain(t) && t.error_code !== 'UNCERTAIN')
 }
-function doErrorAction(t) {
-  const a = (t && t.error_action && t.error_action.action) || 'retry'
+function errorActions(t) {
+  if (!t || !t.error_code) return []
+  if ((t.lifecycle || 'open') === 'closed') return []
+  if (Array.isArray(t.error_actions) && t.error_actions.length) return t.error_actions
+  if (t.error_action && t.error_action.label) {
+    return [{ action: t.error_action.action || 'retry',
+              label: t.error_action.label, primary: true }]
+  }
+  return [{ action: 'copy_diag', label: '复制诊断', primary: true }]
+}
+async function doCopyDiagnostic(t) {
+  try {
+    const r = await api.taskDiagnostic(t.task_id)
+    const text = (r && r.text) || ''
+    if (!text) throw new Error('诊断摘要为空')
+    const ok = await copyText(text)
+    if (!ok) { toast('复制失败，请手动选择诊断文本', 'error'); return false }
+    toast('诊断摘要已复制（不含提示词/路径/令牌）', 'success')
+    return true
+  } catch (e) {
+    showError({ ...explainError(e, '复制诊断失败'),
+                retry: () => doCopyDiagnostic(t) })
+    return false
+  }
+}
+async function doErrorAction(t, act) {
+  const a = (act && act.action) || (t && t.error_action && t.error_action.action) || 'retry'
+  const ec = errorCode(t && t.error_code)
+  if (a === 'copy_diag') {
+    const ok = await doCopyDiagnostic(t)
+    track('error_action_click', { error_code: ec, action: a, result: ok ? 'ok' : 'failed' })
+    return
+  }
+  if (a === 'wait_retry') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
+    const sec = Number(t.error_wait_s || 0)
+    toast(sec > 0 ? `请求被限流，请约 ${sec} 秒后再试` : '请稍后重试', 'info')
+    return
+  }
   if (a === 'login' || a === 'check_app' || a === 'check_quota') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
     router.push('/agents')
     return
   }
-  if (a === 'handoff' || a === 'answer') {
-    if (a === 'answer') router.push('/tasks/' + t.task_id)
-    else openConv(t)
+  if (a === 'answer') {
+    track('error_action_click', { error_code: ec, action: a, result: 'ok' })
+    router.push('/tasks/' + t.task_id)
     return
   }
-  doRedeliver(t)
+  if (a === 'handoff') {
+    const cands = handoffCandidates(t).filter(
+      x => !['missing', 'disabled'].includes(agentPhase(x)))
+    const cand = cands.find(x => agentPhase(x) === 'ready') || cands[0]
+    if (!cand) {
+      track('error_action_click', { error_code: ec, action: a, result: 'cancelled' })
+      toast('暂无可换执行体', 'info')
+      return
+    }
+    const ok = await doHandoff(t, cand.name)
+    track('error_action_click', { error_code: ec, action: a, result: ok === false ? 'failed' : (ok === true ? 'ok' : 'cancelled') })
+    return
+  }
+  if (a === 'none') return
+  const yes = await confirmAction({
+    title: (act && act.label) || '重试任务',
+    message: '按原任务文本和执行体创建一个新任务重试。',
+    details: '原任务记录会保留；可能再次消耗执行体额度。',
+    confirmLabel: '重试',
+  })
+  if (!yes) {
+    track('error_action_click', { error_code: ec, action: a, result: 'cancelled' })
+    return
+  }
+  const ok = await doRedeliver(t, { drop_tiers: !!(act && act.drop_tiers) })
+  track('error_action_click', { error_code: ec, action: a, result: ok ? 'ok' : 'failed' })
 }
 
 // A13 失败重派
-async function doRedeliver(t) {
+async function doRedeliver(t, extra) {
   try {
-    const r = await api.redeliver(t.task_id, t.agent || undefined)
+    const r = await api.redeliver(t.task_id, t.agent || undefined, extra)
     if (r && r.ok === false) {
       showError({
         ...serverError('重派失败', r.message || '没有创建新任务', JSON.stringify(r, null, 2)),
-        retry: () => doRedeliver(t),
+        retry: () => doRedeliver(t, extra),
       })
+      return false
     } else {
       toast('已重派: ' + (r.new_task_id || ''), 'success')
+      return true
     }
   } catch (e) {
     showError({
       ...explainError(e, '重派失败'),
-      retry: () => doRedeliver(t),
+      retry: () => doRedeliver(t, extra),
     })
+    return false
+  } finally {
+    setTimeout(() => load(true), 1500)
   }
-  setTimeout(() => load(true), 1500)
 }
 
 const openOnly = t => (t.lifecycle || 'open') !== 'closed'
@@ -1072,7 +1356,7 @@ async function doHandoff(t, agent) {
     details: '上下文包含原任务、上一轮回复和当时在等的问题；发送后这些内容会进入该执行体的模型服务。',
     confirmLabel: '确认接力',
   })
-  if (!ok) return
+  if (!ok) return null
   hoBusy.value[id] = true
   try {
     const r = await api.handoffTask(id, agent, text, true)
@@ -1081,12 +1365,14 @@ async function doHandoff(t, agent) {
         ...serverError('接力失败', r.message || '接力没有生效', JSON.stringify(r, null, 2)),
         retry: () => doHandoff(t, agent),
       })
-      return
+      return false
     }
     fuText.value[id] = ''
     toast('已接力给 ' + agentLabel(agent), 'success')
+    return true
   } catch (e) {
     showError({ ...explainError(e, '接力失败'), retry: () => doHandoff(t, agent) })
+    return false
   } finally {
     hoBusy.value[id] = false
     setTimeout(() => load(true), 1200)
@@ -1118,13 +1404,34 @@ async function doControl(taskId, op) {
   setTimeout(() => load(true), 1500)
 }
 
+let tasksLoadBusy = false
+let tasksLoadPending = null
+let tasksLoadWaiters = []
 async function load(silent = false) {
+  // 单飞 + 排队：动作后的 load(true) 不被在飞轮询丢弃
+  if (tasksLoadBusy) {
+    if (silent) { if (!tasksLoadPending) tasksLoadPending = 'silent' }
+    else tasksLoadPending = 'full'
+    return new Promise(resolve => tasksLoadWaiters.push(resolve))
+  }
+  tasksLoadBusy = true
   if (!silent) { loading.value = true; error.value = '' }
   try {
     const r = await api.tasks()
+    if (r && r.ok === false) throw new Error(r.message || '无法加载任务')
     tasks.value = (r.tasks || []).sort((a, b) => (b.ts || 0) - (a.ts || 0))
     tasks.value.forEach(ensureForm)
     error.value = ''
+    // 首次打开且未指定 ?tab= 时，自动落到第一个非空优先级 Tab（需处理 → 进行中 → 待确认 → 历史），
+    // 避免顶栏亮着「需处理」点进来却满屏空白「待确认 0」。
+    if (!userPickedTab && !pendingOpen.value) {
+      const openList = tasks.value.filter(openOnly)
+      if (openList.some(needsAction)) cur.value = 'action'
+      else if (openList.some(t => ['running', 'dispatching', 'awaiting_input'].includes(t.status))) cur.value = 'running'
+      else if (openList.some(t => ['confirm', 'pending'].includes(t.status))) cur.value = 'confirm'
+      else if (openList.some(t => t.status === 'paused')) cur.value = 'paused'
+      else if (tasks.value.length) cur.value = 'done'
+    }
     if (pendingOpen.value) {
       const t = tasks.value.find(x => x.task_id === pendingOpen.value)
       if (t) {
@@ -1138,7 +1445,18 @@ async function load(silent = false) {
       }
     }
   } catch(e) { if (!silent) error.value = explainError(e, '无法加载任务').message }
-  finally { if (!silent) loading.value = false }
+  finally {
+    tasksLoadBusy = false
+    if (!silent) loading.value = false
+    const next = tasksLoadPending
+    tasksLoadPending = null
+    const waiters = tasksLoadWaiters
+    tasksLoadWaiters = []
+    if (next) {
+      try { await load(next === 'silent') } catch { /* 已由 load 内处理 */ }
+    }
+    for (const r of waiters) r()
+  }
 }
 </script>
 
@@ -1172,10 +1490,10 @@ async function load(silent = false) {
   gap: 8px;
   margin-top: 8px;
   padding: 7px 10px;
-  border: 1px solid oklch(76% 0.15 75 / 0.4);
+  border: 1px solid var(--warn-line);
   border-left: 3px solid var(--warn);
   border-radius: 8px;
-  background: oklch(76% 0.15 75 / 0.10);
+  background: var(--warn-soft);
   font-size: 11px;
   color: var(--fg-muted);
 }
@@ -1207,7 +1525,7 @@ async function load(silent = false) {
 .tc-partial pre {
   margin: 5px 0 0; padding: 7px 9px; max-height: 180px; overflow: auto;
   white-space: pre-wrap; word-break: break-word;
-  background: rgba(0, 0, 0, .2); border: 1px solid rgba(255, 255, 255, .1);
+  background: var(--bg-elev); border: 1px solid var(--border);
   border-radius: 8px;
 }
 .tc-opts {
@@ -1959,4 +2277,67 @@ async function load(silent = false) {
   color: var(--fg);
   border-color: var(--border-strong);
 }
+
+/* P1-D: 有界编排流水线弹窗（自动适配亮/暗主题） */
+.pipe-mask {
+  position: fixed; inset: 0; z-index: 1200;
+  background: rgb(0 0 0 / .48);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px;
+}
+.pipe-modal {
+  width: 640px; max-width: 100%; max-height: 88vh; overflow: auto;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  border-radius: 14px; padding: 16px 18px;
+  box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.pipe-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.pipe-head b { font-size: 15px; color: var(--fg); }
+.pipe-sub { margin: 3px 0 0; font-size: 12px; color: var(--fg-dim); }
+.pipe-x {
+  border: 0; background: transparent; color: var(--fg-dim);
+  font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px;
+}
+.pipe-x:hover { color: var(--fg); }
+.pipe-body { display: flex; flex-direction: column; gap: 10px; }
+.pipe-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.pipe-preset {
+  text-align: left; padding: 10px 11px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--fg); cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+}
+.pipe-preset.on { border-color: var(--accent); background: var(--accent-soft, rgb(var(--ink) / .05)); }
+.pipe-preset b { font-size: 12.5px; }
+.pipe-preset small { font-size: 11px; color: var(--fg-dim); line-height: 1.45; }
+.pipe-input, .pipe-repo {
+  width: 100%; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--fg); font: inherit; font-size: 12.5px;
+}
+.pipe-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.pipe-field { flex: 1 1 220px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.pipe-field label { font-size: 11.5px; color: var(--fg-dim); }
+.pipe-field :deep(.mp), .pipe-field :deep(.mp-btn) { width: 100%; justify-content: space-between; }
+.pipe-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pipe-hint { font-size: 11px; color: var(--fg-faint); }
+.pipe-go {
+  border: 1px solid var(--accent-line); background: var(--accent); color: var(--on-accent);
+  font-weight: 600; font-size: 12.5px; padding: 7px 14px; border-radius: 9px; cursor: pointer;
+}
+.pipe-go:disabled { opacity: .45; cursor: default; }
+.pipe-runs { border-top: 1px solid var(--border-faint); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.pipe-runs-title { font-size: 11.5px; color: var(--fg-dim); font-weight: 600; }
+.pipe-run-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 9px; border-radius: 8px; background: var(--bg-card);
+  border: 1px solid var(--border-faint); font-size: 12px;
+}
+.pipe-meta { color: var(--fg-dim); font-size: 11px; }
+.pipe-badge, .pipe-verdict {
+  font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--border); font-family: var(--mono);
+}
+.pipe-verdict.APPROVE { color: var(--ok); border-color: var(--ok); }
+.pipe-verdict.REVISE { color: var(--warn); border-color: var(--warn); }
 </style>
