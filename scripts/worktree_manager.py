@@ -72,14 +72,30 @@ def _git_exe() -> str:
     found = shutil.which("git")
     if found:
         return found
-    for cand in (
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "cmd" / "git.exe",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "git.exe",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Git" / "cmd" / "git.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Git" / "cmd" / "git.exe",
-        Path(r"D:\tools\Git\cmd\git.exe"),
-        Path(r"D:\Git\cmd\git.exe"),
-    ):
+    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    lad = Path(os.environ.get("LOCALAPPDATA", ""))
+    cands = [
+        pf / "Git" / "cmd" / "git.exe",
+        pf / "Git" / "bin" / "git.exe",
+        pf86 / "Git" / "cmd" / "git.exe",
+        lad / "Programs" / "Git" / "cmd" / "git.exe",
+    ]
+    choco = os.environ.get("ChocolateyInstall", "").strip()
+    if choco:
+        cands.append(Path(choco) / "bin" / "git.exe")
+    # 便携/工具目录安装（不写死盘符）：依次看各固定盘的常见 \tools\Git 与 \Git
+    try:
+        import ctypes
+        mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+        drives = [chr(65 + i) for i in range(26) if mask & (1 << i)]
+    except Exception:
+        drives = [str(os.environ.get("SystemDrive", "C")).rstrip(":\\")[:1] or "C"]
+    for d in drives:
+        cands.append(Path("%s:\\tools\\Git\\cmd\\git.exe" % d))
+        cands.append(Path("%s:\\tools\\Git\\bin\\git.exe" % d))
+        cands.append(Path("%s:\\Git\\cmd\\git.exe" % d))
+    for cand in cands:
         if cand.is_file():
             return str(cand)
     return "git"

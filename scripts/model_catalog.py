@@ -866,7 +866,11 @@ def _enrich_from_magpie(agent: str, rows: list[dict]) -> list[dict]:
         # 仅保留旁证字段供诊断。
         if mm.get("context"):
             r["magpie_context"] = mm["context"]
-        if r.get("vision") is None and mm.get("vision") is not None:
+        # 自动档位（快速/均衡/极致等）不是固定具体模型，Magpie 缓存里可能有同名第三方
+        # 条目带 vision=True，但产品口径「档位没有厂商口径 → 不猜模态」，不覆盖 None。
+        _is_auto_tier = "自动档位" in str(r.get("product_note") or "") or str(
+            r.get("id") or "") in ("快速", "均衡", "极致", "自动", "Auto")
+        if r.get("vision") is None and mm.get("vision") is not None and not _is_auto_tier:
             r["vision"] = mm["vision"]
         if not r.get("free") and mm.get("free"):
             r["free"] = True

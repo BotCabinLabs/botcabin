@@ -41,6 +41,8 @@ def _load_cdp_driver():
     mod.CDP_PORT = _configured_port()
     mod.AGENT_NAME = "workbuddy-ai"
     mod.DISCOVERY_KEY = "workbuddy-ai"
+    # JSONL 旁路观测目录隔离：国际版使用独立目录，绝不读国内版 ~/.workbuddy
+    mod.JSONL_ROOT_DIR = str(pathlib.Path.home() / ".workbuddy-ai" / "projects")
     mod.LAUNCH_ENV_PORT = True
     mod.WB_EXE_NAMES = ("WorkBuddyAI-app.exe", "WorkBuddyAI.exe",
                         "WorkBuddy AI.exe")

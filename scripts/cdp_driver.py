@@ -59,6 +59,11 @@ WB_EXE_CANDIDATES = [
     Path.home() / "AppData/Local/Programs/WorkBuddyAI" / "WorkBuddyAI.exe",
 ]
 POLL_TIMEOUT = 180  # 单任务回复等待上限(秒)
+# JSONL 旁路观测配置（turn_observer）：默认读取 ~/.workbuddy/projects；
+# 独立模块实例（如 WorkBuddy AI 国际版）可覆写为各自目录或设 False 禁用。
+JSONL_OBSERVER_ENABLED = True
+JSONL_ROOT_DIR = ""  # 空字符串表示用 turn_observer 默认推断
+_LAST_TURN_EVIDENCE: dict = {}  # 最近一次采集的证据等级元数据（供上层审计）
 _cdp_lock = threading.Lock()  # 同一时刻只允许一个 CDP 操作
 # 停止信号: stop_wb 点停止后置位，正在等待回复的 _poll_* 线程立即退出并释放
 # desk_lock；下一次 deliver_and_collect 开始时清空（2026-12-19 实机：停止后旧
@@ -100,7 +105,11 @@ def _is_transient_reply(text: str) -> bool:
     return False
 
 
-LOG_FILE = Path(__file__).resolve().parent.parent / "data" / "bridge.log"
+# 隔离测试/预览环境通过 XIAOZHI_BRIDGE_ROOT 指定独立根目录时，日志写到隔离目录，
+# 避免门禁/测试进程污染仓库真实 data/bridge.log。
+_LOG_BASE = os.environ.get("XIAOZHI_BRIDGE_ROOT", "").strip()
+LOG_FILE = (Path(_LOG_BASE) / "data" / "bridge.log") if _LOG_BASE \
+    else (Path(__file__).resolve().parent.parent / "data" / "bridge.log")
 
 
 def _dbg(msg: str) -> None:
@@ -501,14 +510,22 @@ _REPLY_BODY_ARRAY_JS = """
 
 def _reply_query(marker_json: str = '""', snapshot_json: str = "") -> str:
     """回复查询双形态:
-    deliver(不带 snapshot_json)→ 返回全部回复体数组(发送前快照);
-    poll(带 marker+snapshot_json)→ 返回首个不在快照里的新回复(字符串)。"""
+    deliver(不带 snapshot_json)→ 返回全部回复体数组(发送前快照, 底部在前);
+    poll(带 marker+snapshot_json)→ 返回快照外的新回复块(自上而下拼接)。
+
+    2026-12-29 实测 WorkBuddy 5.13.2: 一轮 agent 执行会拆成多个 markdown 块
+    (如先输出「我先探索仓库结构…」, 再输出工具结果和最终总结)。旧实现只取
+    第一条不在 OLD 里的块(即最旧的一块), 导致最终回复永远停在开头进度句,
+    2 次稳定后就被当成 done。这里收集本轮全部新块并去掉被后续块包含的前缀。
+    """
     inner = _REPLY_BODY_ARRAY_JS.replace("__SENT__", marker_json)
     if not snapshot_json:
         return inner
     return ("((arr) => { const OLD = " + snapshot_json + ";"
-            " for (const b of arr) { if (OLD.indexOf(b) === -1) return b; }"
-            " return ''; })(" + inner + ")")
+            " const fresh = []; for (const b of arr) { if (OLD.indexOf(b) === -1) fresh.unshift(b); }"
+            " const keep = []; for (const b of fresh) { if (!keep.some(k => k.includes(b))) keep.push(b); }"
+            " return keep.filter(b => !keep.some(o => o !== b && b.includes(o))).join('\\n\\n'); })("
+            + inner + ")")
 
 
 _WB_RATE_RE = re.compile(r"\d+(?:\.\d+)?\s*[x×]", re.I)
@@ -1077,7 +1094,9 @@ def _wb_turn_snapshot(val: str, working: bool, *, waiting: bool = False,
 
 
 async def _poll_reply_async(sent_marker: str, timeout: float,
-                            snapshot: list | None = None) -> str:
+                            snapshot: list | None = None,
+                            require_marker: bool = False,
+                            prompt_text: str = "") -> str:
     import websockets
     url = await _page()
     async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
@@ -1086,6 +1105,26 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
         marker_json = json.dumps(sent_marker)
         # 排除:任务原文行(用户气泡)+ 发送前快照内的旧回复
         expr = _reply_query(marker_json, json.dumps(snapshot or []))
+        marker_check_js = (
+            "(() => document.body.innerText.includes(" + marker_json + "))()"
+        )
+        # beta.5 地基：只读 JSONL 会话事件旁路观测（E2 级证据），DOM 降级为 E4 兜底。
+        # 仅当显式传入完整 prompt_text 且模块开启时启用；单测/禁用时不影响原行为。
+        obs = None
+        last_jo: dict = {}
+        obs_last_tick = 0.0
+        if JSONL_OBSERVER_ENABLED and prompt_text and not os.environ.get("BOTCABIN_OFFLINE_TEST"):
+            try:
+                import pathlib as _pl
+                import turn_observer as _to
+                root_arg = _pl.Path(JSONL_ROOT_DIR) if JSONL_ROOT_DIR else None
+                obs = _to.JsonlTurnObserver(
+                    prompt_text, root_dir=root_arg,
+                    started_ts_ms=int((time.time() - 2) * 1000))
+            except Exception:
+                obs = None
+        _dbg("jsonl observer active=%s" % bool(obs))
+        marker_seen_once = False
         prev = ""   # 上一次候选(稳定性判定:连续两次一致才采纳)
         stable_since = 0.0  # 候选文本连续一致的起点
         card_prev, card_since = "", 0.0
@@ -1103,6 +1142,21 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
             r = await _cdp_call(ws, eid, "Runtime.evaluate", {
                 "expression": expr, "returnByValue": True})
             val = (r.get("result") or {}).get("value") or ""
+
+            if require_marker:
+                eid += 1
+                rm = await _cdp_call(ws, eid, "Runtime.evaluate", {
+                    "expression": marker_check_js, "returnByValue": True})
+                has_marker = bool((rm.get("result") or {}).get("value"))
+                if has_marker:
+                    marker_seen_once = True
+                elif not marker_seen_once:
+                    # 当前视图不是本轮任务会话（例如还停在旧会话或新卡片未进侧栏）：
+                    # 绝不采旧会话回复冒充本任务完成，继续等正确会话可见。
+                    prev = ""
+                    stable_since = 0.0
+                    await asyncio.sleep(3)
+                    continue
 
             # 2026-12-18 实机: WorkBuddy 的 AskUserQuestion 选项卡是浮层,
             # 不会作为 markdown 回复出现；旧实现一直等到 900s 超时。
@@ -1140,9 +1194,38 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
             except Exception:
                 working = False
 
+            # JSONL 旁路证据每 2 秒读一次（只读本地文件，0 token）。
+            # 高等级终态（E2 stopReason=end_turn / cancelled）一旦落定立即裁决返回；
+            # 若 JSONL 显示仍有未核销工具在跑，否决 DOM 文本稳定的猜测。
+            if obs is not None and time.time() - obs_last_tick >= 2.0:
+                obs_last_tick = time.time()
+                try:
+                    last_jo = obs.poll()
+                except Exception:
+                    last_jo = {}
+                j_status = last_jo.get("status")
+                if j_status == "done" and last_jo.get("text"):
+                    _dbg("poll: JSONL E2 terminal done (%d chars, session=%s)" % (
+                        len(last_jo["text"]), (last_jo.get("session_id") or "")[:8]))
+                    global _LAST_TURN_EVIDENCE
+                    _LAST_TURN_EVIDENCE = {
+                        "evidence": last_jo.get("evidence") or "E2_session_jsonl_terminal",
+                        "confidence": last_jo.get("confidence") or "high",
+                        "stop_reason": last_jo.get("stop_reason") or "end_turn",
+                        "session_id": last_jo.get("session_id") or "",
+                    }
+                    return last_jo["text"]
+                if j_status == "cancelled":
+                    _dbg("poll: JSONL terminal cancelled -> raise stopped")
+                    raise RuntimeError("用户已停止当前回合")
+
             # 快照外的候选(即本任务新回复):文本需连续稳定(默认 2 次),
             # 且代理不在工作中,才采纳;否则继续等真结论。
             candidate_ok = bool(val and not _is_transient_reply(val))
+            # JSONL 证明仍有工具未跑完，或刚发生过文件事件尚未静止：DOM 再稳也不提前收
+            if obs is not None and last_jo.get("status") == "running" \
+                    and int(last_jo.get("pending_tools") or 0) > 0:
+                working = True
             jr = judge.observe(_wb_turn_snapshot(
                 val if candidate_ok else "", working))
             if candidate_ok:
@@ -1168,10 +1251,10 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
                 if val == prev:
                     if not stable_since:
                         stable_since = time.time()
-                    # 中途叙述已稳定 90s 且仍无结论 → 视为代理挂起,如实返回
-                    if time.time() - stable_since > 90:
-                        _dbg("poll: stable-but-working >90s, accept interim")
-                        return val
+                    # 2026-12-29 根因修复: 代理仍在工作(working=True)时即使文本稳定
+                    # 超过 90s 也绝不返回中间叙述(旧逻辑导致任务在「我先探索…」就被
+                    # 标成 done)。继续轮询到 working=False 或超时; 超时走下方
+                    # PartialTimeout/uncertain, 由任务层如实标记待确认, 不冒充完成。
                 else:
                     stable_since = time.time()
                 prev = val
@@ -1183,6 +1266,21 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
             # 此前把空值当重置,稳定性永远清零,后台窗口的回复永远采不到)
             # → 保持 prev 与 stable计时,等下次唤醒(约 30s 一次 bringToFront)再读。
             await asyncio.sleep(5)
+        # 超时兜底前最后查一次 JSONL：若 App 已写入 end_turn 只是前端尚未渲染，用 E2 正文。
+        if obs is not None:
+            try:
+                last_jo = obs.poll()
+                if last_jo.get("status") == "done" and last_jo.get("text"):
+                    _dbg("timeout rescue via JSONL E2 terminal (%d chars)" % len(last_jo["text"]))
+                    _LAST_TURN_EVIDENCE = {
+                        "evidence": last_jo.get("evidence") or "E2_session_jsonl_terminal",
+                        "confidence": last_jo.get("confidence") or "high",
+                        "stop_reason": last_jo.get("stop_reason") or "end_turn",
+                        "session_id": last_jo.get("session_id") or "",
+                    }
+                    return last_jo["text"]
+            except Exception:
+                pass
         # 超时兜底:有新鲜部分正文则进入 uncertain（由任务层确认），不再当普通成功回复。
         jr = result_judge.timeout_result(prev)
         if jr.get("status") == "uncertain" and jr.get("text"):
@@ -1193,6 +1291,8 @@ async def _poll_reply_async(sent_marker: str, timeout: float,
                 uncertain=True)
         fresh_val = ""
         try:
+            if require_marker and not marker_seen_once:
+                return ""
             async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws2:
                 r = await _cdp_call(ws2, 1, "Runtime.evaluate", {
                     "expression": expr, "returnByValue": True})
@@ -2044,9 +2144,16 @@ _NEW_CHAT_JS = """
       return LABELS.some(x => t === x || t.includes(x));
     };
     const btns = [...document.querySelectorAll('button')]
-      .filter(b => { const r = b.getBoundingClientRect();
-                     return isNewTask(b.innerText)
-                         && r.x < 400 && r.width > 5 && r.y < 200; })
+      .filter(b => {
+        const r = b.getBoundingClientRect();
+        const label = (b.innerText || '').trim()
+                      || (b.getAttribute('aria-label') || '').trim();
+        // 5.13.2: 侧栏左侧「新建任务」是会话列表 tab(role=tab, 宽 255)，
+        // 真正的动作按钮是分组栏的 24px 图标按钮(aria-label=新建任务)；
+        // 旧选择器只读 innerText 会误点 tab，导致 new_chat 校验失败拒投。
+        return isNewTask(label) && b.getAttribute('role') !== 'tab'
+               && r.x < 400 && r.width > 5 && r.y < 720;
+      })
       .sort((a, b) => a.getBoundingClientRect().width
                     - b.getBoundingClientRect().width);
     // 取最窄的(按钮本身, 非容器)
@@ -2066,6 +2173,8 @@ def new_chat() -> bool:
          ②测试任务每条独立会话。返回是否成功点击。
     v2.7: 点击后**验证**活动会话标题确已清空(新会话无标题) —— 点击
     无效(遮挡/焦点丢失)时返回 False, 调用方必须拒投。"""
+
+    global _LAST_ACTIVE_TITLE, _TITLE_BEFORE_NEW_CHAT, _IDS_BEFORE_NEW_CHAT
 
     async def _go():
         import websockets
@@ -2096,7 +2205,6 @@ def new_chat() -> bool:
                             "button": "left", "clickCount": 1})
             return True
 
-    global _LAST_ACTIVE_TITLE, _TITLE_BEFORE_NEW_CHAT, _IDS_BEFORE_NEW_CHAT
     # 新建会话前的侧栏快照: 稍后按 id 差集认出"这次新建的那个会话"(读失败 = 无快照)
     _IDS_BEFORE_NEW_CHAT = set()
     try:
@@ -2288,7 +2396,8 @@ async def _home_view_async() -> bool:
             r = await _cdp_call(ws, 1, "Runtime.evaluate",
                                 {"expression": _HOME_VIEW_JS, "returnByValue": True})
             v = json.loads(str(r.get("result", {}).get("value") or "{}"))
-        return bool(v.get("welcome")) and int(v.get("bubbles") or 99) <= 2
+        bubbles = v.get("bubbles")
+        return bool(v.get("welcome")) and int(99 if bubbles is None else bubbles) <= 2
     except Exception:
         return False
 
@@ -3087,6 +3196,8 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
     resume_id: 侧栏会话项的稳定 id(data-conversation-id), 定向时优先于标题
       (2026-12-20: 标题会被自动改名、不同任务可能重名)。
     """
+    global _LAST_TURN_EVIDENCE
+    _LAST_TURN_EVIDENCE = {}
     marker = text.strip()[:24]
     last_err = None
     max_retry = 0 if follow_up else _MAX_RETRY  # follow_up 禁重试:重发会造成重复跟进
@@ -3103,22 +3214,47 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                                                       skip_new_task=skip_new_task))
             _dbg("snapshot size=%d" % len(snapshot))
             if not follow_up:
-                # v2.8 会话定向采集(源码指导, 2026-12-01 二次串扰修复):
-                # WB 投递后在后台创建新任务会话(auto-switch 条件不满足时
-                # 视图留在用户会话); 采集若读活动会话尾部, 会采到用户
-                # 会话上下文(v2 实锤 3 轮)。投递后读侧栏最新卡片标题
-                # (=新任务会话), open_session_by_title 定向切换, 与
-                # 用户会话完全隔离。
-                # 2026-12-20: 最新卡片若仍是新建前的那个会话, 说明新会话卡还没进
-                # 侧栏; 这时切过去等于离开刚投递的新会话(随后采集超时还会重投)。
-                # 等它出现(最多 8s), 等不到就不切、按当前视图采集。
-                latest = asyncio.run(_latest_session_title_async())
-                if latest and latest == _TITLE_BEFORE_NEW_CHAT:
-                    latest = _wait_new_card_title(8.0)
-                if latest:
-                    _dbg("latest session card: %s" % latest[:24])
-                    if open_session_by_title(latest):
-                        _dbg("switched to task session for collection")
+                # 2026-12-29 会话误定向根因修复（WB 5.13.2）:
+                # WB 侧栏同时有「最近」组与「分组」组，querySelector('cb-agent-card')
+                # 取到的第一个卡片可能是「最近」组 2 天前的旧会话（例如「仅回复OK」），
+                # 导致切去旧会话采回旧回复 "OK" 并在 30s 内误标 done。
+                # 新规则：
+                #  ① 若当前视图已经包含本轮 marker 用户气泡，直接在当前会话采集，不切换；
+                #  ② 否则只按「新建前后侧栏 id 差集」认新会话，并验证打开后的聊天列含 marker；
+                #  ③ 认不出就不切（_poll_reply_async(require_marker=True) 会拒绝采无 marker 的会话）。
+                switched = False
+                try:
+                    cur_tail = str(asyncio.run(_chat_tail_async()) or "")
+                    if text.strip()[:18] in cur_tail or marker in cur_tail:
+                        switched = True
+                        _dbg("current view already has sent marker; collect in place")
+                except Exception:
+                    pass
+                if not switched:
+                    try:
+                        items = asyncio.run(_conv_list_async()) or []
+                        ids = {i for i, _t in items if i}
+                        new_ids = list(ids - (_IDS_BEFORE_NEW_CHAT or set()))
+                        candidates = [(i, t) for i, t in items if i in new_ids]
+                    except Exception:
+                        candidates = []
+                    mkey = text.strip()[:16]
+                    for cid, ttitle in candidates[:3]:
+                        if open_session_by_title(ttitle, cid):
+                            tail_now = ""
+                            try:
+                                tail_now = str(asyncio.run(_chat_tail_async()) or "")
+                            except Exception:
+                                tail_now = ""
+                            if mkey in tail_now or marker in tail_now:
+                                _dbg("switched to NEW session by id diff: %s (%s)" % (ttitle[:24], cid[:8]))
+                                switched = True
+                                break
+                    if not switched:
+                        # 兼容旧结构：仅在标题与新建前不同才尝试按标题打开，且必须含 marker 才采集
+                        latest = asyncio.run(_latest_session_title_async())
+                        if latest and latest != _TITLE_BEFORE_NEW_CHAT:
+                            open_session_by_title(latest)
             try:
                 import desk_lock as _dl_w
                 _wait_cm = _dl_w.wait_scope()
@@ -3130,7 +3266,9 @@ def deliver_and_collect(text: str, timeout: float = POLL_TIMEOUT,
                     # Run-to-Done(v1.1.0):聊天列文本增量收集(虚拟化免疫+侧栏隔离)
                     reply = asyncio.run(_poll_tail_async(snapshot, timeout, text))
                 else:
-                    reply = asyncio.run(_poll_reply_async(marker, timeout, snapshot))
+                    reply = asyncio.run(_poll_reply_async(
+                        marker, timeout, snapshot, require_marker=True,
+                        prompt_text=text))
             if follow_up:
                 if reply:
                     _dbg("reply(tail) (%d chars)" % len(reply))

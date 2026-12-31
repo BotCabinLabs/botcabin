@@ -228,21 +228,23 @@ _CDP_COMPOSER_TEXT_JS = r"""
 _CDP_CLICK_NEW_TASK_JS = r"""
 (() => {
   const vis = e => e.offsetParent !== null;
+  // 2026-12-29 QwenWork 2.7.1: 页面同时有左上角 24px 图标(aria-label=新任务)
+  // 与侧栏「新任务」按钮(约 262x36, y≈62)；旧实现选最小按钮且用 .click()，
+  // 会点到图标并切回旧任务，_cdp_new_task 永远失败。这里只取侧栏主按钮，
+  // 返回坐标由 Python 用 CDP 真鼠标事件点击。
   const cand = [...document.querySelectorAll('button,[role=button]')].filter(e => {
     if (!vis(e)) return false;
     const r = e.getBoundingClientRect();
-    if (r.x > 350 || r.width < 30 || r.width > 400 || r.height < 16 || r.height > 60)
-      return false;
+    if (r.x > 350 || r.y > 200 || r.width < 100 || r.width > 400
+        || r.height < 24 || r.height > 60) return false;
     const t = (e.innerText || '').trim();
     return (e.getAttribute('aria-label') || '') === '新任务' || t === '新任务';
   });
-  if (!cand.length) return 'not-found';
-  cand.sort((a, b) => {
-    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-    return ra.width * ra.height - rb.width * rb.height;
-  });
-  cand[0].click();
-  return 'clicked';
+  if (!cand.length) return '';
+  cand.sort((a, b) => a.getBoundingClientRect().y - b.getBoundingClientRect().y);
+  const r = cand[0].getBoundingClientRect();
+  return JSON.stringify({x: Math.round(r.x + r.width / 2),
+                         y: Math.round(r.y + r.height / 2)});
 })()
 """
 
@@ -295,10 +297,15 @@ def _cdp_read_chat() -> str:
 
 
 def _cdp_new_task() -> bool:
-    r = _cdp_eval(_CDP_CLICK_NEW_TASK_JS)
-    if r != "clicked":
+    raw = _cdp_eval(_CDP_CLICK_NEW_TASK_JS)
+    try:
+        pt = json.loads(raw) if raw else {}
+    except Exception:
+        pt = {}
+    if not pt.get("x"):
         return False
-    for _ in range(8):
+    _cdp_mouse_click(pt["x"], pt["y"])
+    for _ in range(10):
         time.sleep(0.6)
         try:
             txt = _cdp_read_chat().strip()

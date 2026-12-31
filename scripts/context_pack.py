@@ -74,3 +74,12 @@ def inject(pack: str, message: str) -> str:
     if not pack:
         return message
     return "[上下文交接]\n" + pack + "\n[/上下文交接]\n\n" + message
+
+
+def build_project_pack(project_key, message: str = "", budget_chars: int = 1200) -> str:
+    """拼接 NF-08 项目记忆上下文块；任何失败均返回空串，不影响现有交接行为。"""
+    try:
+        import project_memory_store
+        return project_memory_store.build_context_block(project_key, budget_chars=budget_chars)
+    except Exception:
+        return ""

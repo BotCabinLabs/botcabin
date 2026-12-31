@@ -18,10 +18,7 @@
       <div class="pf-row">
         <div class="pf-text">
           <b>启用出站脱敏与凭据阻断（实验）</b>
-          <p>
-            开启后，密码/密钥/令牌/银行卡会自动阻断外发；邮箱、手机号、路径、金额和自定义敏感词会替换为稳定占位符再发送，
-            执行体回复后仅在本机界面还原，磁盘日志与遥测不留原文。
-          </p>
+          <p>密码/密钥/令牌自动阻断外发；邮箱、路径等替换为占位符，回复后仅在本机还原。</p>
         </div>
         <button type="button" class="set-switch" role="switch"
                 :aria-checked="prefs.enabled" aria-label="启用出站隐私防火墙"
@@ -33,7 +30,7 @@
       <div class="pf-row">
         <div class="pf-text">
           <b>仅本地模式（禁止外发云端执行体）</b>
-          <p>开启后只放行明确登记的本机执行体，阻止将任务发送到云端 AI 应用。</p>
+          <p>只放行已登记的本机执行体，不向云端 AI 应用发任务。</p>
         </div>
         <button type="button" class="set-switch" role="switch"
                 :aria-checked="prefs.local_only" aria-label="仅本地模式"

@@ -19,7 +19,8 @@ const FORBIDDEN = new Set(['prompt', 'text', 'reply', 'message', 'path', 'task_i
   'url', 'token', 'cookie', 'authorization', 'model', 'model_id', 'provider', 'email'])
 const ENUMS = {
   source: ['console', 'web', 'voice', 'mcp', 'recurring'],
-  kind: ['home', 'tasks', 'focus', 'agents', 'usage', 'settings', 'welcome', 'other'],
+  kind: ['home', 'tasks', 'needs', 'focus', 'automations', 'templates', 'memory',
+    'decisions', 'agents', 'usage', 'settings', 'diag', 'help', 'plugins', 'welcome', 'other'],
   source_group: ['product_catalog', 'opencode_config', 'opencode_cli',
     'opencode_cache', 'opencode_builtin', 'dsh_config', 'magpie_cache',
     'dsh_builtin', 'mixed', 'other'],
@@ -31,13 +32,16 @@ const ENUMS = {
     'none', 'fork', 'budget', 'schedule',
     'template_apply', 'template_save', 'template_delete',
     'example_fill', 'view_failures', 'view_needs',
+    'automation_toggle', 'plan_create', 'plan_reassign',
+    'memory_save', 'memory_delete', 'workspace_save', 'workspace_delete', 'a2a_toggle',
     'onboarding_start', 'onboarding_complete', 'onboarding_skip'],
   phase: ['check', 'download', 'install', 'done', 'failed'],
   level: ['low', 'medium', 'high', 'xhigh', 'max', 'auto', 'off'],
   category: ['network', 'http', 'auth', 'validation', 'server', 'unknown',
     'bug', 'feature', 'ux', 'other'],
   ui_state: ['inline', 'dialog', 'toast'],
-  screen: ['home', 'tasks', 'focus', 'agents', 'usage', 'settings', 'welcome', 'other']
+  screen: ['home', 'tasks', 'needs', 'focus', 'automations', 'templates', 'memory',
+    'decisions', 'agents', 'usage', 'settings', 'diag', 'help', 'plugins', 'welcome', 'other']
 }
 const CODE_RE = /^[A-Z][A-Z0-9_]{1,48}$/
 const BOOL_FIELDS = new Set(['first_run', 'is_custom_model', 'free',
@@ -199,12 +203,22 @@ export function inferErrorMeta(rawError, codeHint = '') {
 
 export function pageKind(path) {
   const p = String(path || '/')
+  const q = p.includes('?') ? p.slice(p.indexOf('?')) : ''
   if (p === '/home' || p === '/') return 'home'
   if (p.startsWith('/tasks/') && p.length > '/tasks/'.length) return 'focus'
-  if (p.startsWith('/tasks')) return 'tasks'
+  // 合并后的页内视图按 query 区分：任务中心→需要你、自动化→模板库、记忆→决策记忆、设置→诊断
+  if (p.startsWith('/tasks')) return q.includes('tab=action') ? 'needs' : 'tasks'
+  if (p.startsWith('/needs')) return 'needs'
+  if (p.startsWith('/automations')) return q.includes('view=templates') ? 'templates' : 'automations'
+  if (p.startsWith('/templates')) return 'templates'
+  if (p.startsWith('/memory')) return q.includes('view=decisions') ? 'decisions' : 'memory'
+  if (p.startsWith('/decisions')) return 'decisions'
   if (p.startsWith('/agents')) return 'agents'
   if (p.startsWith('/usage')) return 'usage'
-  if (p.startsWith('/settings')) return 'settings'
+  if (p.startsWith('/settings')) return q.includes('view=diag') ? 'diag' : 'settings'
+  if (p.startsWith('/diag')) return 'diag'
+  if (p.startsWith('/help')) return 'help'
+  if (p.startsWith('/plugins')) return 'plugins'
   if (p.startsWith('/welcome')) return 'welcome'
   return 'other'
 }

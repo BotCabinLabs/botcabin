@@ -78,7 +78,18 @@ export const api = {
   templates: () => get('/api/templates'),
   saveTemplate: trackedAction('template_save', (payload) => post('/api/templates/save', payload || {})),
   deleteTemplate: trackedAction('template_delete', (id) => post('/api/templates/delete', { id })),
+  // NF-07 统一模板库（任务/计划/流水线模板）
+  templateLibrary: () => get('/api/template-library'),
+  saveTemplateLibrary: (payload) => post('/api/template-library/save', payload || {}),
+  deleteTemplateLibrary: (id) => post('/api/template-library/delete', { id }),
+  exportTemplateLibrary: (id) => get('/api/template-library/export?id=' + encodeURIComponent(id || '')),
+  importTemplateLibrary: (payload) => post('/api/template-library/import', payload || {}),
+  renderTemplateLibrary: (id, values) => post('/api/template-library/render', { id, values: values || {} }),
   taskDiagnostic: (task_id) => get('/api/tasks/diagnostic?task_id=' + encodeURIComponent(task_id || '')),
+  taskArtifact: (task_id, turn) => get('/api/tasks/artifact?task_id=' + encodeURIComponent(task_id || '')
+    + (turn !== undefined && turn !== null && turn !== '' ? '&turn=' + encodeURIComponent(turn) : '')),
+  taskReport: (task_id, format) => get('/api/tasks/report?task_id=' + encodeURIComponent(task_id || '')
+    + (format ? '&format=' + encodeURIComponent(format) : '')),
   followUp: trackedAction('answer', (task_id, text) => post('/api/follow_up', { task_id, text })),
   handoffTask: trackedAction('handoff', (task_id, agent, text, confirm_context) =>
     post('/api/tasks/handoff', { task_id, agent, text, confirm_context: !!confirm_context })),
@@ -134,6 +145,9 @@ export const api = {
   failureLedgerPrefs: (anonymous_upload) =>
     post('/api/failure-ledger/prefs', { anonymous_upload: !!anonymous_upload }),
   failureLedgerFlush: () => post('/api/failure-ledger/flush', {}),
+  // 首次启动匿名统计明确同意（只读状态 / 保存 accept|decline）
+  privacyConsent: () => get('/api/privacy/consent'),
+  privacyConsentSet: (choice) => post('/api/privacy/consent', { choice }),
   // beta.5 B5-P1/P2/P7: 本地隐私防火墙（默认关闭，仅本机加密仓库）
   privacyStatus: () => get('/api/privacy/status'),
   privacyAudit: (limit = 50) => get('/api/privacy/audit?limit=' + limit),
@@ -167,8 +181,14 @@ export const api = {
   agentStart: (agent) => post(`/api/agents/${agent}/start`),
   agentStop: (agent) => post(`/api/agents/${agent}/stop`),
   checkin: (agent) => post(`/api/checkin/${agent}`, {}),
+  checkinManual: (agent) => post('/api/checkin/manual', { agent }),
+  recurring: () => get('/api/recurring'),
+  recurringToggle: (id, enabled) => post('/api/recurring/toggle', { id, enabled }),
+  recurringSave: (payload) => post('/api/recurring/save', payload || {}),
+  recurringDelete: (id) => post('/api/recurring/delete', { id }),
   checkinPrefs: () => get('/api/checkin-prefs'),
   checkinPrefsSet: (items) => post('/api/checkin-prefs', { items }),
+  checkinPolicySet: (policy) => post('/api/checkin-prefs', { policy }),
   agentHealth: () => get('/api/agent_health'),
   watchdog: () => get('/api/watchdog'),
   models: () => get('/api/models'),
@@ -179,6 +199,7 @@ export const api = {
   updateInstall: () => post('/api/update/install', {}),
   // 会话与用量
   usage: (days = 7) => get(`/api/usage?days=${days}`),
+  insights: (days = 7) => get(`/api/insights?days=${days}`),
   sessions: (params = {}) => {
     const q = new URLSearchParams(params).toString()
     return get('/api/sessions' + (q ? '?' + q : ''))
@@ -200,6 +221,9 @@ export const api = {
   pair: (code) => post('/api/pair', { code }),
   startDaemon: () => post('/api/start', {}),
   autostart: (enabled) => post('/api/autostart', { enabled }),
+  // 桌面壳偏好：关窗驻留托盘（纯本地文件）
+  shellPrefs: () => get('/api/shell-prefs'),
+  shellPrefsSet: (payload) => post('/api/shell-prefs', payload || {}),
   // 手动接入点(ws/wss, 或纯 token): 服务端会做一次真实握手测试
   saveEndpoint: (endpoint) => post('/api/save', { endpoint }),
   // 远程接入(2026-12-14): 监听状态 / 令牌轮换(明文只回一次) / 撤销
@@ -225,8 +249,50 @@ export const api = {
   pipelineRun: (payload) => post('/api/pipelines/run', payload || {}),
   pipelineSave: (payload) => post('/api/pipelines/save', payload || {}),
   pipelineDelete: (id) => post('/api/pipelines/delete', { id }),
+  // beta.5 核心 1: 可接管任务计划（草稿/确认/审批/停止/验收/重跑/模板）
+  plans: () => get('/api/plans'),
+  planGet: (planId) => get('/api/plan?plan_id=' + encodeURIComponent(planId || '')),
+  planDraft: (payload) => post('/api/plans/draft', payload || {}),
+  planConfirm: (payload) => post('/api/plans/confirm', payload || {}),
+  planApprove: (payload) => post('/api/plans/approve', payload || {}),
+  planStop: (planId) => post('/api/plans/stop', { plan_id: planId }),
+  planAccept: (planId) => post('/api/plans/accept', { plan_id: planId }),
+  planRetry: (planId, stepId, agent) => post('/api/plans/retry', {
+    plan_id: planId, step_id: stepId, ...(agent ? { agent } : {})
+  }),
+  planReassign: (planId, stepId, agent, note = '') => post('/api/plans/reassign', { plan_id: planId, step_id: stepId, agent, note }),
+  planSaveTemplate: (payload) => post('/api/plans/templates/save', payload || {}),
+  planDeleteTemplate: (id) => post('/api/plans/templates/delete', { id }),
   // 诊断
   netdiag: () => get('/api/netdiag'),
   installVerify: () => get('/api/install_verify'),
-  logsTail: (n = 200) => get(`/api/logs/tail?n=${n}`)
+  logsTail: (n = 200) => get(`/api/logs/tail?n=${n}`),
+  // beta.5 Pack C: 项目记忆库与异常告警聚合
+  memoryList: (projectKey = '') => {
+    const pk = String(projectKey || '').trim()
+    return get('/api/project-memory' + (pk ? '?project_key=' + encodeURIComponent(pk) : ''))
+  },
+  memorySave: (payload) => post('/api/project-memory/save', payload || {}),
+  memoryDelete: (id, clearProject = false, projectKey = '') => post('/api/project-memory/delete',
+    clearProject ? { clear_project: true, project_key: projectKey } : { id }),
+  memoryContext: (projectKey, budget = 1200) => post('/api/project-memory/context', {
+    project_key: projectKey, budget_chars: budget
+  }),
+  insightsAlerts: (days = 7) => get('/api/insights/alerts?days=' + encodeURIComponent(days)),
+  a2aPrefs: () => get('/api/a2a-prefs'),
+  a2aPrefsSet: (payload) => post('/api/a2a-prefs', payload || {}),
+  a2aRemotes: () => get('/api/a2a-remotes'),
+  a2aRemoteAdd: (payload) => post('/api/a2a-remotes/add', payload || {}),
+  a2aRemoteRemove: (id) => post('/api/a2a-remotes/remove', { id }),
+  a2aRemoteToggle: (id, enabled) => post('/api/a2a-remotes/toggle', { id, enabled }),
+  a2aRemoteSend: (id, text) => post('/api/a2a-remotes/send', { id, text }),
 }
+
+// NF-04 本地项目工作区（路径仅本机保存，不上传外部）
+Object.assign(api, {
+  workspaces: () => get('/api/workspaces'),
+  workspaceSave: (payload) => post('/api/workspaces/save', payload || {}),
+  workspaceDelete: (id) => post('/api/workspaces/delete', { id }),
+  workspaceLink: (taskId, workspaceId) => post('/api/workspaces/link', { task_id: taskId, workspace_id: workspaceId }),
+  workspaceContext: (id) => post('/api/workspaces/context', { id })
+})

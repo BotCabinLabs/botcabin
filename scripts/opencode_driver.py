@@ -165,8 +165,13 @@ def list_models_standalone(timeout: float = 20.0) -> list[str]:
     """
     rc, text, err_text = _run_api_command(["models", "--standalone"], timeout)
     if rc != 0:
-        msg = (err_text or "").strip()[:160]
-        raise RuntimeError("OpenCode models 读取失败: " + (msg or "退出码 %s" % rc))
+        # 兼容旧版 OpenCode CLI（如 1.1.x）：不支持 --standalone，回退到 `models`。
+        # 旧版可能需联网刷新模型目录，给足 30s；成功与否仍按真实退出码判定。
+        rc2, text2, err2 = _run_api_command(["models"], max(float(timeout), 30.0))
+        if rc2 != 0:
+            msg = (err_text or err2 or "").strip()[:160]
+            raise RuntimeError("OpenCode models 读取失败: " + (msg or "退出码 %s" % rc2))
+        rc, text = rc2, text2
     ids = []
     for line in text.splitlines():
         s = line.strip()

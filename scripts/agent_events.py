@@ -2,9 +2,11 @@
 """agent_events.py —— 注意力事件总线(FR-C09, v1.2)。
 
 四类事件: task.done / task.failed / task.needs_confirm / task.stalled
-消费者 = FEEDBACK 插排(windows toast / 云端看板刷新 / TTS v1.3 / webhook v1.3)
-节流: 同类型+同任务 60s 合并; 静默时段(quiet_hours, 用户档案, 默认关)跳过 toast。
-失败静默: 任何消费者异常不影响其他消费者与主流程。
+消费者 = 本地看板标记（last_event.json）等扩展；
+任务终态通知统一由 agent_router._notify_task_status / _notify_needs_user 走
+托盘队列（脱敏模板 + 限频）与 UI 确认面，本总线不再直接弹 Windows 气泡，
+避免重复通知、成功打扰以及把 result.speak/error 原文带进系统通知。
+节流: 同类型+同任务 60s 合并; 失败静默: 任何消费者异常不影响主流程。
 """
 import json
 import threading
@@ -70,22 +72,18 @@ def emit(event_type: str, task_id: str = "", agent: str = "",
 # —— 内置消费者(FEEDBACK 插排实现) ——
 
 def _toast_consumer(ev: dict) -> None:
-    """Windows 桌面通知(FR-F02); 静默时段跳过。"""
-    if ev["type"] in ("task.done", "task.failed", "task.needs_confirm") \
-            and not _quiet_hours_active():
-        try:
-            from telemetry import notify
-            title = {"task.done": "BotCabin · 任务完成",
-                     "task.failed": "BotCabin · 任务失败",
-                     "task.needs_confirm": "BotCabin · 待确认任务"}.get(
-                ev["type"], "BotCabin")
-            notify(title, (ev.get("summary") or "")[:80])
-        except Exception:
-            pass
+    """已停用的旧 Windows 气泡消费者（保留函数名兼容旧导入，不再发通知）。
+
+    2026-12-27 真实事故：旧版仍在注册该消费者，导致每个 task.done/task.failed
+    都再弹一次气泡，且 summary 来自 result.speak，可能带错误原文/任务片段
+    （用户看到「BotCabin · 任务完成」/「CodeBuddy 积分额度不足…」等一堆通知）。
+    现在任务通知只保留脱敏的有界路径，不再从这里弹窗。
+    """
+    return
 
 
 def _dashboard_touch(ev: dict) -> None:
-    """触本地标记文件(UI 轮询感知最近事件)。"""
+    """触本地标记文件(UI 轮询感知最近事件)；只写本机，不发通知。"""
     try:
         LAST_EVENT_FILE.write_text(
             json.dumps(ev, ensure_ascii=False), encoding="utf-8")
@@ -94,7 +92,7 @@ def _dashboard_touch(ev: dict) -> None:
 
 
 def register_defaults() -> None:
-    on(["task.done", "task.failed", "task.needs_confirm"],
-       "windows-toast", _toast_consumer)
+    # 不再注册 windows-toast：统一由 agent_router._notify_task_status /
+    # _notify_needs_user 负责失败/待处理提醒；成功保持安静。
     on(["task.done", "task.failed", "task.stalled", "task.needs_confirm"],
        "dashboard-mark", _dashboard_touch)

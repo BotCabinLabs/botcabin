@@ -482,6 +482,33 @@ def ensure_doubao() -> str:
     raise RuntimeError("豆包调试口未能启动")
 
 
+def restart_minimized() -> str:
+    """重启客户端并以最小化 + 调试口启动（仅用于用户显式允许自动重启的自动签到）。
+
+    先结束当前进程，再 SW_SHOWMINNOACTIVE 拉起 `--remote-debugging-port`；
+    等到 CDP 可用且主窗口存在后返回 cdp-ready。不会替用户点登录/授权弹窗。
+    """
+    import ctypes
+    prof = _pf()
+    _kill_doubao()
+    time.sleep(3.0)
+    exe = _find_doubao_exe()
+    if not exe:
+        raise RuntimeError("未找到豆包可执行文件")
+    params = "--remote-debugging-port=%d" % int(prof.port)
+    rc = ctypes.windll.shell32.ShellExecuteW(
+        None, "open", str(exe), params, None, 7)
+    if rc <= 32:
+        raise RuntimeError("launch_shell_rc=%s" % rc)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        time.sleep(2)
+        if cdp_alive() and _find_main_hwnd():
+            time.sleep(4)
+            return "cdp-ready"
+    raise RuntimeError("豆包调试口未能启动")
+
+
 def _chat_url():
     prof = _pf()
     conn = http.client.HTTPConnection(prof.host, prof.port, timeout=6)
@@ -2101,100 +2128,164 @@ def set_mode(mode: str) -> str:
 
 
 # ---------------- 每日签到(接口型) ----------------
-# 2026-12-01 实测协议:
-#   commonQuery 直接复用 App 自身 /alice/ 请求的 query(msToken/a_bogus 随取随用);
-#   checkin 必须 Content-Type: application/json + body '{}' —— 裸 POST 静默失败({});
-#   已签判据: landing/get 无 daily_signin 卡片(签到后卡片隐藏,按钮法不可靠)。
-# 2026-12-02 重要修正: **a_bogus 签名与 query 绑定** —— entries[0] 的
-# query 复用到 checkin 不一定兼容(服务端校验收紧时报 710010702
-# system error)。改为按 path 分组收集 query, 逐个尝试直到 code=0。
+# 2026-12-29：按 Magpie 豆包工作插件（magpie-community/plugins packages/doubao-work）
+# 的无状态请求策略重写（只借页面内 fetch + 公共 query 逻辑；不建独立 profile、
+# 不读取/保存 cookie 或 token）：
+#   1) 等页面自己发出带 runtime_version 的 /alice/ 请求（最多 15s；冷启动通常 ~6s）；
+#   2) 只复制它的公共 query，删掉 msToken / a_bogus（旧签名与请求绑定，复用易报 710010702）；
+#   3) 先读 /alice/ug/campaign/v3/detail/ 的 daily_signin 任务状态，未签才按一次
+#      /alice/ug/campaign/landing/checkin（body '{}'）；
+#   4) 无 daily_signin 时再走 landing/get + landing/checkin 兜底；
+#   5) 710010702 视为“请求/query 未被识别（可稍后重试）”，不误判为账号无入口。
 _CHECKIN_JS = r"""
   (async () => {
     const sleep = ms => new Promise(r => setTimeout(r, ms));
-    // 按 path 分组收集 query(a_bogus 与 query 绑定, 逐个尝试)
-    const byPath = {};
-    for (const e of performance.getEntriesByType('resource')) {
-      if (!e.name.includes('/alice/') || !e.name.includes('?')) continue;
-      try {
-        const u = new URL(e.name);
-        // 2026-12-06: 保留每个 path 的**最新** query。旧逻辑保留第一条,
-        // App 开机数小时后 a_bogus 已过期, 复用时服务端报 710010702;
-        // 手动点击会生成新 a_bogus 所以能成功。
-        byPath[u.pathname] = u.search;
-      } catch (err) {}
+    const ownQuery = () => {
+      const urls = performance.getEntriesByType('resource').map(e => e.name)
+        .filter(u => u.startsWith('https://www.doubao.com/') && u.includes('?'));
+      const own = u => /[?&]device_id=/.test(u) && /[?&]aid=/.test(u) && /[?&]runtime_version=/.test(u);
+      const found = urls.filter(u => u.includes('/alice/') && own(u)).pop() || urls.filter(own).pop() || '';
+      if (!found) return '';
+      const q = new URL(found).searchParams;
+      q.delete('msToken');
+      q.delete('a_bogus');
+      return String(q);
+    };
+    let query = ownQuery();
+    const waitUntil = Date.now() + 15000;
+    while (!query && Date.now() < waitUntil) {
+      await sleep(300);
+      query = ownQuery();
     }
-    const paths = Object.keys(byPath);
-    if (!paths.length)
-      return JSON.stringify({ok: false, err: 'no_alice_entries'});
-    // v2.11(2026-12-06): 单请求 6s 超时 + 整体 20s 预算 —— 实测上游
-    // 某 query 的 landing/get 可无响应挂死, awaitPromise 会拖到 CDP
-    // 30s 超时(用户侧表现为签到异常且无原因)。宁可快速失败走 UI 兜底。
-    const t0 = Date.now();
-    const left = () => Date.now() - t0 < 20000;
-    const hdrs = {'Content-Type': 'application/json'};
-    const post = (path, q) => {
+    if (!query) {
+      return JSON.stringify({
+        ok: false, err: 'not_checked_all_queries', code: 710010702,
+        msg: 'query_not_ready', own_query_ready: false, tries: [],
+        strategy: 'own_query_detail'
+      });
+    }
+    const post = async (path, body) => {
       const ac = new AbortController();
       const tid = setTimeout(() => ac.abort(), 6000);
-      return fetch('https://www.doubao.com' + path + q,
-        {method: 'POST', credentials: 'include', headers: hdrs,
-         body: '{}', signal: ac.signal})
-        .then(r => r.json())
-        .finally(() => clearTimeout(tid));
-    };
-
-    // ① 查状态(任一 query 可用的 landing/get)
-    let g = null;
-    for (const p of paths) {
-      if (!left()) break;
       try {
-        g = await post('/alice/ug/campaign/landing/get', byPath[p]);
-        if (g && (g.data !== undefined)) break;
-      } catch (err) {}
-      await sleep(500);
-    }
-    if (!g) return JSON.stringify({ok: false, err: 'get_fail_all_queries'});
-    const card = (g?.data?.landing_cards || [])
-      .find(c => c.card_code === 'daily_signin');
-    if (!card)
-      return JSON.stringify({ok: true, already: true, source: 'no_card'});
-    const btn = card.buttons?.[0]?.content || '';
-    if (!/立即签到/.test(btn))
-      return JSON.stringify({ok: true, already: true, source: 'button:' + btn});
-
-    // ② 签到: 遍历 query 直到 code=0(a_bogus 兼容性不可预知)
-    const tries = [];
-    let last = null;
-    for (const p of paths) {
-      if (!left()) break;
-      try {
-        const c = await post('/alice/ug/campaign/landing/checkin', byPath[p]);
-        tries.push({from: p.slice(-30), code: c?.code});
-        if (c?.code === 0 && c?.data?.checked_in === true) {
-          const d = c.data;
-          return JSON.stringify({ok: true, already: false,
-                                 date: d.checkin_date,
-                                 streak: d.continuous_days,
-                                 reward: d.reward_amount,
-                                 via_query: p.slice(-30)});
-        }
-        if (c?.code === 0) {
-          // code=0 但无 checked_in 字段 → 可能已签, 查一次状态确认
-          const g2 = await post('/alice/ug/campaign/landing/get', byPath[p]);
-          const c2 = (g2?.data?.landing_cards || [])
-            .find(x => x.card_code === 'daily_signin');
-          if (!c2)
-            return JSON.stringify({ok: true, already: true,
-                                   source: 'no_card_after_checkin'});
-        }
-        last = c;
-      } catch (err) {
-        tries.push({from: p.slice(-30), err: String(err).slice(0, 50)});
+        const r = await fetch('https://www.doubao.com' + path + '?' + query, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body || {}), signal: ac.signal
+        });
+        const text = await r.text();
+        let j = null;
+        try { j = JSON.parse(text); } catch (e) {}
+        return { status: r.status, body: j };
+      } catch (e) {
+        return { error: String(e && e.message || e).slice(0, 100) };
+      } finally {
+        clearTimeout(tid);
       }
-      await sleep(600);
+    };
+    const okCode = res => {
+      const c = res && res.body ? res.body.code : undefined;
+      return c === 0 || c === '0' || c === 200 || c === '200';
+    };
+    const failure = (res, stage) => {
+      if (!res) return { ok: false, err: 'empty', stage, via: 'api_quiet' };
+      if (res.error)
+        return { ok: false, err: 'network_error:' + res.error, stage, via: 'api_quiet' };
+      if (res.status === 401 || res.status === 403)
+        return { ok: false, err: 'login_required', stage, via: 'api_quiet' };
+      const b = res.body;
+      if (!b || typeof b !== 'object')
+        return { ok: false, err: 'bad_json', http: res.status, stage, via: 'api_quiet' };
+      if (!okCode(res)) {
+        const c = Number(b.code);
+        const msg = String(b.msg || b.message || '').slice(0, 100);
+        if (c === 710010702) return {
+          ok: false, err: 'not_checked_all_queries', code: 710010702,
+          msg: msg || '系统错误', stage, via: 'api_quiet', strategy: 'own_query_detail'
+        };
+        return {
+          ok: false, err: 'server_code_' + c + (msg ? ':' + msg : ''),
+          code: c, msg, stage, via: 'api_quiet', strategy: 'own_query_detail'
+        };
+      }
+      return null;
+    };
+    // 1) App 自己的 每日签到 (daily_signin) 任务状态
+    const detail = await post('/alice/ug/campaign/v3/detail/', {
+      campaign_group_code: 'pc_incentive_task_mvp_v3'
+    });
+    const detailBad = failure(detail, 'detail');
+    if (detailBad) return JSON.stringify(detailBad);
+    const tasks = Array.isArray(detail.body.data && detail.body.data.tasks)
+      ? detail.body.data.tasks : [];
+    const task = tasks.find(t => t && t.campaign_code === 'daily_signin');
+    const signin = task && task.daily_checkin && typeof task.daily_checkin === 'object'
+      ? task.daily_checkin : null;
+    if (signin) {
+      const streak = Number(signin.continuous_days) > 0 ? Number(signin.continuous_days) : 0;
+      const rewObj = signin.reward && typeof signin.reward === 'object' ? signin.reward : {};
+      const reward = Number(rewObj.reward_amount) > 0 ? Number(rewObj.reward_amount) : 0;
+      if (signin.checked_in_today) {
+        const out = {
+          ok: true, already: true, via: 'api_quiet', strategy: 'own_query_detail',
+          stage: 'detail', source: 'daily_signin'
+        };
+        if (streak > 0) out.streak = streak;
+        if (reward > 0) { out.reward = reward; out.credit = reward; }
+        if (signin.last_checkin_date) out.date = signin.last_checkin_date;
+        out.note = '今日已签到';
+        return JSON.stringify(out);
+      }
+      // 2026-12-29 实测：写签到接口必须带 App 现场生成的新鲜 a_bogus/msToken
+      // （页面公共 query 剥掉签名后 detail 可读、但 checkin 会 710010702）。
+      // 这里不自行 POST，返回信号让调用方点 App 自己的「立即签到」按钮，
+      // 由 App 的 JS 生成签名后发请求。
+      return JSON.stringify({
+        ok: false, err: 'need_signed_click', need_signed_click: true,
+        checked_in_today: false,
+        stage: 'detail', source: 'daily_signin', via: 'api_quiet',
+        strategy: 'own_query_detail',
+        ...(streak > 0 ? { streak } : {}),
+        ...(reward > 0 ? { reward, credit: reward } : {})
+      });
     }
-    return JSON.stringify({ok: false, err: 'not_checked_all_queries',
-                           budget: left() ? 0 : 1,
-                           tries: tries.slice(0, 6)});
+
+    // 2) 成长活动落地页兜底 (豆包探索计划)
+    const land = await post('/alice/ug/campaign/landing/get', {});
+    const landBad = failure(land, 'landing_get');
+    if (landBad) return JSON.stringify(landBad);
+    const ld = (land.body.data && typeof land.body.data === 'object') ? land.body.data : {};
+    const chosen = Number(ld.chosen_type);
+    if (chosen === 2) {
+      return JSON.stringify({
+        ok: true, already: true, via: 'api_quiet', strategy: 'own_query_detail',
+        stage: 'landing_get', source: 'landing_done'
+      });
+    }
+    let hasOffer = false;
+    if (chosen === 1) {
+      const btns = (ld.main_page_info && Array.isArray(ld.main_page_info.buttons))
+        ? ld.main_page_info.buttons : [];
+      hasOffer = btns.some(b => b && Number(b.button_type) === 2);
+    } else if (chosen === 3) {
+      const cards = Array.isArray(ld.landing_cards) ? ld.landing_cards : [];
+      hasOffer = cards.some(c => c && Array.isArray(c.buttons)
+        && c.buttons.some(b => b && Number(b.interaction_type) === 2));
+    }
+    if (!hasOffer) {
+      // 旧行为兼容：无签到任务/入口时不当失败反复告警；带 inactive 标记便于排查。
+      return JSON.stringify({
+        ok: true, already: true, inactive: true, source: 'no_card',
+        note: '豆包今天没有给这个账号签到入口', stage: 'landing_get',
+        via: 'api_quiet', strategy: 'own_query_detail'
+      });
+    }
+    return JSON.stringify({
+      ok: false, err: 'need_signed_click', need_signed_click: true,
+      checked_in_today: false,
+      stage: 'landing_get', source: 'landing', via: 'api_quiet',
+      strategy: 'own_query_detail'
+    });
   })()
 """
 
@@ -2233,28 +2324,13 @@ async def _checkin_async() -> dict:
             await ws.send(json.dumps({"id": mid, "method": method,
                                       "params": params or {}}))
             while True:
-                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=30))
+                # JS 最多等 15s 页面自有 query + 2 次 6s 请求，给足 45s 余量。
+                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=45))
                 if m.get("id") == mid:
                     return m
 
-        # 2026-12-06: 等页面/网络就绪。自动签到常在冷启动后立刻执行,
-        # 此时 performance 里还没有 /alice/ 请求(query/a_bogus 未生成),
-        # 旧逻辑直接报 no_alice_entries; 手动签到因页面已加载所以成功。
-        probe = ("JSON.stringify({ready: document.readyState,"
-                 " n: performance.getEntriesByType('resource')"
-                 ".filter(e => e.name.includes('/alice/')).length})")
-        for _ in range(12):
-            try:
-                pr = await call("Runtime.evaluate",
-                                {"expression": probe, "returnByValue": True})
-                pv = (pr.get("result") or {}).get("result", {}).get("value")
-                st = json.loads(pv) if pv else {}
-            except Exception:
-                st = {}
-            if st.get("ready") == "complete" and int(st.get("n") or 0) >= 5:
-                break
-            await asyncio.sleep(2)
-
+        # Magpie 式 own-query 等待在 _CHECKIN_JS 内部完成（performance 里出现带
+        # runtime_version 的 /alice/ 请求后再发请求；不再这里先等 /alice/ 条数）。
         r = await call("Runtime.evaluate", {"expression": _CHECKIN_JS,
                                             "returnByValue": True,
                                             "awaitPromise": True})
@@ -2293,18 +2369,49 @@ def checkin(quiet: bool = False) -> dict:
     """
     with _doubao_lock:
         if quiet:
-            # 定时签到: 客户端没开就不拉起(拉起会弹窗抢焦点), 只记录未运行
-            if not (cdp_alive() and _find_main_hwnd()):
+            # 定时签到: 客户端没开/CDP 不可用就不拉起(拉起会弹窗抢焦点), 只记录未运行。
+            # 2026-12-28: 最小化到托盘但 CDP 仍可用时允许后台接口/无前台签到
+            # （豆包工作隐藏窗口实测 cdp_alive=True、_find_main_hwnd=None 被旧守卫
+            # 误判成 not_running_quiet）；不调 ensure_doubao，也不置前窗口。
+            if not cdp_alive():
                 return {"ok": False, "err": "not_running_quiet", "via": "api_quiet"}
         else:
             ensure_doubao()
         if quiet:
             r = _checkin_api_only()
             err_txt = str(r.get("err") or r.get("error") or "").lower()
+            # 2026-12-29 实测：detail 读取用公共 query（去签名）可通；写签到必须
+            # 由 App 自己生成新鲜 a_bogus/msToken。因此 detail 显示未签时，
+            # 改点 App 自己的「立即签到」按钮（CDP 后台点击，不抢前台），
+            # 由页面 JS 签名并发出 landing/checkin，再解析服务端响应。
+            if (not r.get("ok")) and r.get("need_signed_click"):
+                try:
+                    import doubao_ui_checkin
+                    ui = asyncio.run(doubao_ui_checkin.run_async(
+                        _chat_url(), process_image=_pf().process_image,
+                        allow_foreground=False))
+                    if isinstance(ui, dict):
+                        ui["api_first"] = r
+                        ui["signed_click"] = True
+                        if ui.get("ok") or ui.get("err") or ui.get("code") not in (None, 0):
+                            for _k in ("streak", "reward", "credit", "date"):
+                                if ui.get(_k) is None and r.get(_k) is not None:
+                                    ui[_k] = r[_k]
+                            ui.setdefault("via", "ui_click")
+                            _dbg_doubao("checkin(quiet) need_signed_click -> ui %s" % ui)
+                            return ui
+                        r["ui_fallback"] = ui
+                except Exception as exc:
+                    r["ui_fallback_err"] = str(exc)[:100]
+                _dbg_doubao("checkin(quiet) need_signed_click failed -> %s" % r)
+                return r
             # 2026-12-27: 安静接口复用页面旧 query/a_bogus 失败(710010702/未查到)时，
             # 改用 CDP 后台可信点击走 App 自己的新签名请求（不置前/不抢焦点）。
             # 页面对真请求给出明确服务端 code 时以页面结果为准。
-            if (not r.get("ok")) and any(m in err_txt for m in (
+            # 2026-12-29: Magpie 式 own_query_detail 读取失败后不再追加 UI 点击，
+            # 避免 710010702 时再多打一次请求（控制请求频率/风控面）。
+            legacy_fallback = r.get("strategy") != "own_query_detail"
+            if legacy_fallback and (not r.get("ok")) and any(m in err_txt for m in (
                     "not_checked_all_queries", "get_fail_all_queries",
                     "no_alice_entries", "710010702", "bad_json", "empty")):
                 try:

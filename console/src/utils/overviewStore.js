@@ -7,6 +7,7 @@ export const overview = reactive({
   tasks: [],
   tasksReady: false,
   needs: [],
+  digest: {},
   agents: [],
   attention: [],
   usage: {},

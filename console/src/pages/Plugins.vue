@@ -152,15 +152,16 @@ onMounted(() => doScan(false))
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--accent-line);
-  background: var(--accent-fill);
-  color: var(--accent);
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-muted);
   font-size: 12px;
   cursor: pointer;
 }
-.adv-scan:hover:not(:disabled) { background: var(--accent-soft); }
+.adv-scan:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
 .adv-scan:disabled { opacity: 0.45; cursor: default; }
 .adv-meta { font-size: 11px; color: var(--fg-faint); }
 .adv-hint {

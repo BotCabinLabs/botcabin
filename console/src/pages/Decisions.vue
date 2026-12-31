@@ -1,8 +1,8 @@
 <template>
   <div class="page">
-    <PageHeader icon="branch" eyebrow="Memory · 决策记忆"
+    <PageHeader v-if="!embedded" icon="branch" eyebrow="Memory · 决策记忆"
                 title="决策记忆"
-                subtitle="待选择 / 待确认是怎么被处理的；你处理过的选择，同一张卡下次自动照此选。">
+                subtitle="你处理过的选择，下次同一张卡自动照此选。">
       <template #meta>
         <span class="chip" :class="error ? 'chip-bad' : 'chip-ok'">
           {{ error ? '读取失败' : '自动处置 ' + autoRate + '%' }}
@@ -10,13 +10,13 @@
       </template>
     </PageHeader>
 
-    <div class="flex gap-2 mb-4 items-center">
-      <button @click="load" :disabled="loading"
-              class="px-3 py-1.5 rounded-lg text-sm bg-cyan-500/10 text-cyan-400
-                     border border-cyan-500/25 hover:bg-cyan-500/20
-                     disabled:opacity-40 transition-all">
+    <div class="dc-tools">
+      <span v-if="embedded" class="chip" :class="error ? 'chip-bad' : 'chip-ok'">
+        {{ error ? '读取失败' : '自动处置 ' + autoRate + '%' }}
+      </span>
+      <button @click="load" :disabled="loading" class="dc-refresh">
         {{ loading ? '刷新中…' : '刷新' }}</button>
-      <span class="text-xs text-white/30">近 {{ days }} 天 · 只存本机</span>
+      <span class="dc-note">近 {{ days }} 天 · 只存本机</span>
     </div>
 
     <div v-if="error" class="glass p-5">
@@ -29,12 +29,12 @@
       <div class="dc-stats">
         <div class="dc-stat">
           <span>自动处置</span>
-          <b class="text-emerald-400">{{ n('auto') }}</b>
+          <b class="dc-num ok">{{ n('auto') }}</b>
           <small>规则直接答了</small>
         </div>
         <div class="dc-stat">
           <span>按你的习惯</span>
-          <b class="text-cyan-400">{{ n('learned') }}</b>
+          <b class="dc-num accent">{{ n('learned') }}</b>
           <small>沿用你上次的选择</small>
         </div>
         <div class="dc-stat">
@@ -44,7 +44,7 @@
         </div>
         <div class="dc-stat">
           <span>转给你的</span>
-          <b class="text-amber-400">{{ n('deferred') }}</b>
+          <b class="dc-num warn">{{ n('deferred') }}</b>
           <small>规则不敢替你答</small>
         </div>
       </div>
@@ -134,6 +134,9 @@ import { maskPaths } from '../utils/text.js'
 import { fmtClock } from '../utils/fmt.js'
 import { toast, showError } from '../feedback.js'
 
+// embedded：作为「记忆 → 决策记忆」页内视图时，隐藏自带页头（状态胶囊移到工具行）
+defineProps({ embedded: { type: Boolean, default: false } })
+
 const router = useRouter()
 const days = 7
 const stats = ref({})
@@ -182,19 +185,32 @@ onMounted(load)
 </script>
 
 <style scoped>
+.dc-tools { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.dc-refresh {
+  height: 28px; padding: 0 9px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-dim); font: inherit; font-size: 12px; cursor: pointer;
+}
+.dc-refresh:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
+.dc-refresh:disabled { opacity: .5; cursor: default; }
+.dc-note { font-size: 11px; color: var(--fg-faint); }
 .dc-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: 0;
   max-width: 780px;
   margin-bottom: 14px;
+  border-top: 1px solid var(--border-faint);
+  border-bottom: 1px solid var(--border-faint);
 }
 .dc-stat {
-  padding: 12px 14px 11px;
-  border: 1px solid var(--border-faint);
-  border-radius: 10px;
-  background: var(--bg-card);
+  padding: 12px 14px 11px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
+.dc-num.ok { color: var(--ok); }
+.dc-num.accent { color: var(--accent); }
+.dc-num.warn { color: var(--warn); }
 .dc-stat span {
   display: block;
   font-size: 10.5px;
@@ -337,5 +353,14 @@ onMounted(load)
 }
 @media (max-width: 640px) {
   .dc-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dc-tools { flex-wrap: wrap; margin-bottom: 10px; }
+  .dc-pref { flex-wrap: wrap; row-gap: 4px; }
+  .dc-pref .dc-arrow { display: none; }
+  .dc-pref .dc-q { order: 5; flex: 1 1 100%; white-space: normal; line-height: 1.5; }
+  .dc-pref .dc-choice { max-width: none; flex: 1 1 80px; }
+  .dc-row { flex-wrap: wrap; row-gap: 3px; }
+  .dc-row .dc-main { flex: 1 1 100%; order: 5; white-space: normal; line-height: 1.5; }
+  .dc-row .dc-main small { display: block; margin-left: 0; margin-top: 2px; }
+  .dc-rule { line-height: 1.7; }
 }
 </style>

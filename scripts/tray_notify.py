@@ -16,6 +16,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +27,8 @@ _KEY_GAP = 600.0
 _HOURLY_CAP = 20
 _hour_window: list = [None, 0.0, 0]  # [queue_path, window_start, count]
 _MAX_BYTES = 256 * 1024
+_MAX_KEEP = 200
+_QUEUE_TTL_S = 24 * 3600.0  # 托盘队列只是待展示队列，过期旧通知不留存/不重放
 
 # Windows 盘符路径(含正/反斜杠) / UNC / 深层 URL path 一律抹掉(通知气泡不承载路径)
 _PATH_RE = re.compile(
@@ -41,6 +44,102 @@ def sanitize_message(msg: str, limit: int = 100) -> str:
     if len(s) > limit:
         s = s[:limit - 1] + "…"
     return s
+
+
+def _record_key(rec: dict) -> tuple:
+    try:
+        ts = float(rec.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    return (ts, str(rec.get("id") or ""))
+
+
+def _prune_lines(lines: list[str], now: float) -> list[str]:
+    """去掉过期/损坏行，只保留最近 _MAX_KEEP 条；保持追加顺序。"""
+    cutoff = now - _QUEUE_TTL_S
+    kept: list[tuple[float, str]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        try:
+            ts = float(rec.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts < cutoff:
+            continue
+        kept.append((ts, line))
+    kept.sort(key=lambda x: x[0])
+    return [ln for _, ln in kept[-_MAX_KEEP:]]
+
+
+def prune_stale(now: float | None = None) -> int:
+    """清理过期旧通知；返回清理前后行数差。桥启动/推送时调用。"""
+    now_ts = float(now if now is not None else time.time())
+    with _lock:
+        try:
+            if not QUEUE.is_file():
+                return 0
+            lines = QUEUE.read_text(encoding="utf-8",
+                                    errors="replace").splitlines()
+            kept = _prune_lines(lines, now_ts)
+            if kept == [ln for ln in lines if ln.strip()]:
+                return 0
+            tmp = QUEUE.with_name(QUEUE.name + ".tmp")
+            if kept:
+                tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                tmp.replace(QUEUE)
+            else:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                QUEUE.unlink()
+            return max(0, len(lines) - len(kept))
+        except Exception:
+            return 0
+
+
+def read_new(path, after_key: tuple | None):
+    """读取游标之后的新通知，返回 (records, new_cursor)。
+
+    不依赖文件偏移量：队列轮换/截断/重写后按 (ts, id) 游标过滤，旧通知绝不会
+    因为 size < pos 被整批重放；壳启动时把 cursor 设为文件末尾即可跳过历史。
+    """
+    p = Path(path)
+    if not p.is_file():
+        return [], after_key
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], after_key
+    records: list[dict] = []
+    cursor = after_key
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        key = _record_key(rec)
+        if after_key is not None and key <= after_key:
+            continue
+        records.append(rec)
+        if cursor is None or key > cursor:
+            cursor = key
+    return records, cursor
+
+
+def latest_key(path) -> tuple | None:
+    """当前队列最新一条的游标（每次从文件读取，不做跨进程状态缓存）。"""
+    _, cursor = read_new(path, None)
+    return cursor
 
 
 def push(kind: str, title: str, message: str, task_id: str = "",
@@ -65,17 +164,23 @@ def push(kind: str, title: str, message: str, task_id: str = "",
         _hour_window[2] += 1
         try:
             QUEUE.parent.mkdir(parents=True, exist_ok=True)
-            rec = {"ts": now, "kind": str(kind or "info"),
+            rec = {"id": uuid.uuid4().hex[:16], "ts": now,
+                   "kind": str(kind or "info"),
                    "title": sanitize_message(title, 60),
                    "message": sanitize_message(message),
                    "task_id": str(task_id or "")[:80],
                    "status": str(status or "")[:24]}
             with open(QUEUE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            if QUEUE.stat().st_size > _MAX_BYTES:
-                lines = QUEUE.read_text(encoding="utf-8",
-                                        errors="replace").splitlines()[-200:]
-                QUEUE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            lines = QUEUE.read_text(encoding="utf-8",
+                                    errors="replace").splitlines()
+            # 每次推送顺手清过期/超量行：旧通知不会长期留在队列里等重放
+            kept = _prune_lines(lines, now)
+            if len(kept) != len([ln for ln in lines if ln.strip()]) or \
+                    QUEUE.stat().st_size > _MAX_BYTES:
+                tmp = QUEUE.with_name(QUEUE.name + ".tmp")
+                tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+                tmp.replace(QUEUE)
             return True
         except Exception:
             return False

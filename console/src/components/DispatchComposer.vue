@@ -1931,20 +1931,18 @@ async function loadCatalog() {
 .composer-wrap { position: relative; }
 .dc {
   border: 1px solid var(--border);
-  border-radius: 18px;
+  border-radius: 14px;
   background: var(--bg-card);
-  padding: 16px 16px 10px;
-  box-shadow: var(--shadow-panel);
-  transition: border-color var(--t), box-shadow var(--t);
+  padding: 12px 12px 8px;
+  transition: border-color var(--t);
 }
 .dc.focus {
-  border-color: var(--accent-line);
-  box-shadow: 0 0 0 3px var(--accent-fill), var(--shadow-panel);
+  border-color: var(--border-strong);
 }
 .dc.pulse { animation: composerPulse .45s ease; }
 @keyframes composerPulse {
-  0% { box-shadow: 0 0 0 0 var(--accent-line); }
-  100% { box-shadow: 0 0 0 8px transparent; }
+  0% { border-color: var(--accent-line); }
+  100% { border-color: var(--border); }
 }
 .composer-wrap.drag .dc {
   border-color: var(--accent);
@@ -1956,7 +1954,7 @@ async function loadCatalog() {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 18px;
+  border-radius: 14px;
   background: color-mix(in oklab, var(--bg-card) 78%, transparent);
   border: 1px dashed var(--accent);
   color: var(--accent);
@@ -1972,10 +1970,10 @@ async function loadCatalog() {
   background: transparent;
   resize: none;
   color: var(--fg);
-  font-size: 15px;
-  line-height: 1.7;
+  font-size: 14px;
+  line-height: 1.65;
   font-family: inherit;
-  min-height: 52px;
+  min-height: 46px;
   max-height: 42vh;
   overflow-y: hidden;
 }
@@ -2041,9 +2039,9 @@ async function loadCatalog() {
 .dc-foot {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-  padding-top: 10px;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--border-faint);
   flex-wrap: wrap;
 }
@@ -2064,9 +2062,12 @@ async function loadCatalog() {
 }
 .dc-foot > .send { margin-left: 6px; flex: 0 0 auto; }
 .dc-foot .dc-hint {
-  flex: 1 0 100%;
-  text-align: right;
-  margin-top: 2px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 .dc-hint {
   flex: 1;
@@ -2088,23 +2089,30 @@ async function loadCatalog() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 11px;
-  border: 1px solid var(--border);
-  border-radius: 99px;
-  background: var(--bg-elev);
-  color: var(--fg-muted);
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-dim);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
-  transition: border-color var(--t), color var(--t), background var(--t);
+  transition: color var(--t), background var(--t);
 }
-.icon-chip:hover:not(:disabled) { border-color: var(--border-strong); color: var(--fg); }
+.icon-chip:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
 .icon-chip:disabled { opacity: .55; cursor: default; }
-.icon-chip.active {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-fill);
+.icon-chip.active { color: var(--accent); }
+.dc :deep(.mp-btn) {
+  height: 28px;
+  padding: 0 8px;
+  border-color: transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 12px;
 }
+.dc :deep(.mp-btn:hover) { background: var(--bg-hover); color: var(--fg); }
 .icon-chip:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
 .cfg-wrap { position: relative; display: inline-flex; }
 .cfg-btn { max-width: 236px; }
@@ -2427,31 +2435,26 @@ async function loadCatalog() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border-radius: 50%;
   font-size: 13px;
   font-weight: 600;
   color: var(--on-accent);
-  border: 1px solid var(--accent-line);
+  border: 1px solid var(--accent);
   background: var(--accent);
   cursor: pointer;
-  box-shadow: 0 1px 0 rgb(255 255 255 / 0.14) inset;
-  transition: background var(--t), border-color var(--t),
-              transform var(--t), width var(--t);
+  transition: background var(--t), border-color var(--t), width var(--t);
 }
 .send:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
-  transform: translateY(-1px);
 }
-.send:active:not(:disabled) { transform: translateY(0); }
 .send:disabled {
   color: var(--fg-faint);
-  background: var(--accent-fill);
-  border-color: var(--accent-line);
-  box-shadow: none;
+  background: transparent;
+  border-color: var(--border);
   cursor: default;
 }
 .send.busy {

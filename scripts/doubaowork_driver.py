@@ -17,7 +17,7 @@ DOUBAO_HOST = DOUBAOWORK.host
 
 _PUBLIC = (
     "doubao_running", "cdp_alive", "_find_doubao_exe", "_find_main_hwnd",
-    "_chat_url", "ensure_doubao", "visibility", "page_mode", "ensure_work_page",
+    "_chat_url", "ensure_doubao", "restart_minimized", "visibility", "page_mode", "ensure_work_page",
     "send_and_collect", "send_and_collect_follow_up", "new_chat",
     "new_chat_dialogue", "set_mode", "select_model", "select_model_chain",
     "model_chain_for", "select_effort", "select_thinking_level",

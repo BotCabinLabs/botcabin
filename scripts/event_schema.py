@@ -34,8 +34,9 @@ EVENT_FIELDS: dict[str, set[str]] = {
 
 ENUMS: dict[str, set[str]] = {
     "source": {"console", "web", "voice", "mcp", "recurring"},
-    "kind": {"home", "tasks", "focus", "agents", "usage", "settings", "welcome",
-             "other"},
+    "kind": {"home", "tasks", "needs", "focus", "automations", "templates",
+             "memory", "decisions", "agents", "usage", "settings", "diag",
+             "help", "plugins", "welcome", "other"},
     "source_group": {"product_catalog", "opencode_config", "opencode_cli",
                      "opencode_cache", "opencode_builtin", "dsh_config",
                      "magpie_cache", "dsh_builtin", "mixed", "other"},
@@ -49,12 +50,16 @@ ENUMS: dict[str, set[str]] = {
                "fork", "budget", "schedule",
                "template_apply", "template_save", "template_delete",
                "example_fill", "view_failures", "view_needs",
+               "automation_toggle", "plan_create", "plan_reassign",
+               "memory_save", "memory_delete", "workspace_save",
+               "workspace_delete", "a2a_toggle",
                "onboarding_start", "onboarding_complete", "onboarding_skip"},
     "phase": {"check", "download", "install", "done", "failed"},
     "level": {"low", "medium", "high", "xhigh", "max", "auto", "off"},
     "ui_state": {"inline", "dialog", "toast"},
-    "screen": {"home", "tasks", "focus", "agents", "usage", "settings",
-               "welcome", "other"},
+    "screen": {"home", "tasks", "needs", "focus", "automations", "templates",
+               "memory", "decisions", "agents", "usage", "settings", "diag",
+               "help", "plugins", "welcome", "other"},
     "category": {"network", "http", "auth", "validation", "server", "unknown",
                  "bug", "feature", "ux", "other"},
 }
@@ -84,6 +89,14 @@ def validate_event(event: str, props: dict | None = None) -> dict:
     allowed = EVENT_FIELDS[event]
     out: dict = {}
     for k, v in (props or {}).items():
+        if k == "version":
+            if not isinstance(v, str):
+                raise ValueError("bad_type: version")
+            s = v.strip()
+            if not s or len(s) > 40 or not re.match(r"^[0-9A-Za-z._\-]+$", s):
+                raise ValueError("bad_value: version")
+            out[k] = s
+            continue
         if k in FORBIDDEN_FIELDS or k not in allowed:
             raise ValueError("forbidden_field: %s" % k)
         if k in BOOL_FIELDS:

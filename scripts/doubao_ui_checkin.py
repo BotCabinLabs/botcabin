@@ -187,20 +187,22 @@ _JS_REACT_CLICK = (
     " return r.width > 5 && r.height > 5 && r.x >= 0 && r.y >= 0;};"
     "const area = e => {const r = e.getBoundingClientRect();"
     " return r.width * r.height;};"
-    "const b = [...document.querySelectorAll('button,[role=button],a,div')]"
+    "const cands = [...document.querySelectorAll('button,[role=button],a,div')]"
     ".filter(e => vis(e) && e.getBoundingClientRect().x < 420"
     " && e.getBoundingClientRect().y > innerHeight - 520"
     " && (e.innerText || '').trim() === '\\u7acb\\u5373\\u7b7e\\u5230'"
     " && area(e) > 20 && area(e) < 60000)"
-    ".sort((a, b) => area(a) - area(b))[0];"
-    "if (!b) return JSON.stringify({clicked: false, err: 'not_found'});"
-    "let node = b;"
-    "for (let i = 0; i < 5 && node; i++, node = node.parentElement) {"
-    "  const k = Object.keys(node).find(k => k.startsWith('__reactProps'));"
-    "  if (k && node[k] && typeof node[k].onClick === 'function') {"
-    "    node[k].onClick({preventDefault(){}, stopPropagation(){},"
-    "      target: node, currentTarget: node, nativeEvent: new MouseEvent('click')});"
-    "    return JSON.stringify({clicked: true, via: 'react-onclick'});"
+    ".sort((a, b) => area(a) - area(b));"
+    "if (!cands.length) return JSON.stringify({clicked: false, err: 'not_found'});"
+    "for (const cand of cands) {"
+    "  let node = cand;"
+    "  for (let i = 0; i < 6 && node; i++, node = node.parentElement) {"
+    "    const k = Object.keys(node).find(k => k.startsWith('__reactProps'));"
+    "    if (k && node[k] && typeof node[k].onClick === 'function') {"
+    "      node[k].onClick({preventDefault(){}, stopPropagation(){},"
+    "        target: node, currentTarget: node, nativeEvent: new MouseEvent('click')});"
+    "      return JSON.stringify({clicked: true, via: 'react-onclick', tag: node.tagName});"
+    "    }"
     "  }"
     "}"
     "return JSON.stringify({clicked: false, err: 'no_react_onclick'});"
@@ -232,13 +234,15 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe",
                     allow_foreground: bool = True) -> dict:
     import websockets
     hwnd = _find_hwnd(process_image)
-    if not hwnd:
+    # 需要置前的路径必须有可见主窗口；后台模式（allow_foreground=False）
+    # 走纯 CDP，窗口最小化/隐藏到托盘也可以继续（2026-12-28）。
+    if not hwnd and allow_foreground:
         return {"ok": False, "err": "no_window"}
     ctypes.windll.user32.SetProcessDPIAware()
     # 2026-12-27: 置前失败不再直接放弃——继续用 CDP 可信鼠标事件在后台点击
     # （不抢前台/不移动系统光标；窗口被遮挡或被前台锁拒绝时仍能完成签到）。
     # allow_foreground=False（定时/后台签到）：不调 SetForegroundWindow，纯 CDP 点击。
-    fg_ok = bool(_to_front(hwnd)) if allow_foreground else False
+    fg_ok = bool(_to_front(hwnd)) if (allow_foreground and hwnd) else False
 
     async with websockets.connect(chat_url, open_timeout=10,
                                   max_size=20 * 1024 * 1024) as ws:
@@ -406,6 +410,7 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe",
         # 解析服务端真实响应体, 绝不把 code!=0 (如 710010702 系统错误) 当成成功
         server_code = None
         server_msg = ""
+        server_data = None
         if checkin_reqs:
             rid, _st = checkin_reqs[-1]
             try:
@@ -414,11 +419,37 @@ async def run_async(chat_url: str, process_image: str = "Doubao.exe",
                 j = json.loads(raw_body) if raw_body else {}
                 server_code = j.get("code")
                 server_msg = str(j.get("msg") or j.get("message") or "")
+                server_data = j.get("data") if isinstance(j.get("data"), dict) else None
             except Exception:
                 pass
 
         verdict = _verdict(server_code, server_msg, chk.get("has_already"),
                            chk.get("btn_gone"))
+        # 2026-12-29: 带出 App 自己的签到响应字段（reward/streak/idempotent），
+        # 不再只凭 has_already 推断；code=0 但 checked_in=false 仍判失败。
+        if verdict.get("ok") and isinstance(server_data, dict):
+            if server_data.get("checked_in") is False:
+                verdict = {"ok": False, "err": "not_checked", "code": 0}
+            else:
+                if server_data.get("idempotent") is True:
+                    verdict["already"] = True
+                if server_data.get("checkin_date"):
+                    verdict["date"] = server_data.get("checkin_date")
+                for key in ("continuous_days", "reward_amount"):
+                    try:
+                        val = int(float(server_data.get(key) or 0))
+                    except (TypeError, ValueError):
+                        val = 0
+                    if val > 0:
+                        out_key = "streak" if key == "continuous_days" else "reward"
+                        verdict[out_key] = val
+                        if out_key == "reward":
+                            verdict["credit"] = val
+                if int(server_data.get("reward_status") or 0) == 4:
+                    verdict["note"] = "已签到，但豆包这次没有发放签到奖励"
+                    verdict["reward_failed"] = True
+                if verdict.get("already") and not verdict.get("note"):
+                    verdict["note"] = "今日已签到"
         verdict["via"] = "ui_click"
         verdict["click_via"] = click_via
         verdict["requests"] = len(checkin_sent)

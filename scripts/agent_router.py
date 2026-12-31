@@ -1518,6 +1518,20 @@ def _record_session(task_id: str, agent: str, text: str, result: dict,
                     task_state.set_meta(task_id, "session_id", _sess_id)
             except Exception:
                 pass
+        # beta.5 地基：写入 JSONL 旁路证据等级（E2 终态 vs E4 DOM 猜测）与精确 session_id。
+        try:
+            if reg.get("driver") == "cdp" and task_state is not None:
+                ev = getattr(_wd, "_LAST_TURN_EVIDENCE", None) or {}
+                if isinstance(ev, dict) and ev.get("evidence"):
+                    task_state.set_meta(task_id, "turn_evidence", {
+                        "evidence": str(ev.get("evidence") or "")[:40],
+                        "confidence": str(ev.get("confidence") or "")[:12],
+                        "stop_reason": str(ev.get("stop_reason") or "")[:32],
+                    })
+                    if not _sess_id and ev.get("session_id"):
+                        task_state.set_meta(task_id, "session_id", str(ev.get("session_id")))
+        except Exception:
+            pass
         if record:
             obs.record_session(task_id, agent, text,
                                result, time.monotonic() - t0,

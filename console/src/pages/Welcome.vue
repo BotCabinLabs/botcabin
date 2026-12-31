@@ -2,10 +2,12 @@
   <div class="wl-stage">
     <section class="wl-window" role="dialog" aria-modal="true" aria-label="新手引导">
       <header class="wl-winbar">
-        <div class="wl-brand">
+        <!-- 品牌标只出现一次：第一屏由居中主视觉承担；客户端模式下系统标题栏已有图标，不再重复 -->
+        <div v-if="showWinBrand" class="wl-brand">
           <img :src="markSrc" alt="" class="wl-mark" />
           <b>BotCabin</b>
         </div>
+        <span v-else class="wl-brand-spacer" aria-hidden="true"></span>
         <div class="wl-pdots" role="img"
              :aria-label="'引导进度：步骤 ' + step + ' / ' + stepMeta.length + ' ' + stepMeta[step - 1].label">
           <span v-for="s in stepMeta" :key="s.n" class="wl-pdot"
@@ -58,6 +60,14 @@
             <AppIcon v-if="busy !== 'start'" name="arrow" :size="17" />
           </button>
           <p class="wl-welcome-note">约 2 分钟 · 仅本机检查 · 不自动发送任务</p>
+          <!-- 匿名产品改进统计：并入第一屏，首次使用即可选择；不再另弹窗叠在引导上 -->
+          <label v-if="consentRequired && consentSeen" class="wl-consent" data-testid="welcome-consent">
+            <input type="checkbox" v-model="consentOpt" :disabled="!!busy" />
+            <span class="wl-consent-main">
+              <b>发送匿名产品改进统计</b>
+              <small>只含页面访问、模型选择、任务动作等枚举事件；不含提示词、路径与账号，可随时在设置中关闭。</small>
+            </span>
+          </label>
         </div>
       </section>
 
@@ -101,7 +111,7 @@
               </div>
               <div v-if="readyCount === 0" class="wl-empty wl-empty-compact">
                 <b>还没有可用的执行体</b>
-                <p>请先安装并打开至少一个 AI 应用并完成登录（右侧可点「登录指引」），再点「重新扫描」。</p>
+                <p>请先打开至少一个 AI 应用并登录（右侧有登录指引），再重新扫描。</p>
                 <div class="wl-empty-ops">
                   <button type="button" class="wl-btn small" @click="rescan">重新扫描</button>
                   <router-link to="/help" class="wl-link">安装与登录说明 →</router-link>
@@ -123,7 +133,7 @@
                 </button>
               </div>
               <p v-if="otherInstalledCount" class="wl-prep-note">
-                另有 {{ otherInstalledCount }} 个已安装但未就绪的执行体，引导完成后可在「执行体」页统一管理。
+                另有 {{ otherInstalledCount }} 个未就绪，可稍后在「执行体」页管理
               </p>
             </div>
 
@@ -189,7 +199,7 @@
               <div class="wl-login-head">
                 <div>
                   <b>{{ guideAgentObj.label }} 登录指引</b>
-                  <span>按应用内提示登录；不代填密码、不保存登录信息。</span>
+                  <span>按应用提示登录；不代填密码。</span>
                 </div>
                 <button type="button" class="wl-login-close"
                         aria-label="收起登录指引" @click="loginGuideAgent = ''">×</button>
@@ -257,7 +267,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import InlineNotice from '../components/InlineNotice.vue'
@@ -271,6 +281,7 @@ import { overview } from '../utils/overviewStore.js'
 
 const router = useRouter()
 const markSrc = '/console/mark-128.png'
+const isClient = new URLSearchParams(location.search).has('client')
 // beta.4 M5: 首单压缩为 3 个动作（开始检查 → 选示例/直接开始 → 首页发送）。
 // 旧的 step 3/4 仅保留内部兼容；UI 只用 1/2 两屏。
 const stepMeta = [
@@ -337,6 +348,31 @@ const busy = ref('')
 const chosen = ref('')
 const loginGuideAgent = ref('')
 const checkinChoice = reactive({})
+
+// 顶栏品牌：客户端模式（系统标题栏已有图标）或第一屏（居中主视觉已有大标）时不重复显示
+const showWinBrand = computed(() => !isClient && step.value !== 1)
+
+// 匿名产品改进统计（可选）：首次引导第一屏勾选；仅当后端尚未记录选择时显示。
+// 默认不勾（opt-in 必须是用户的明确动作），勾选框本身就是提醒。
+const consentRequired = ref(false)
+const consentSeen = ref(false)
+const consentOpt = ref(false)
+async function loadConsent() {
+  try {
+    const r = await api.privacyConsent()
+    consentRequired.value = !!(r && r.ok !== false && r.required)
+  } catch { consentRequired.value = false }
+}
+watch([step, consentRequired], ([s, req]) => {
+  if (s === 1 && req) consentSeen.value = true
+}, { immediate: true })
+async function saveConsent() {
+  if (!consentRequired.value || !consentSeen.value) return
+  try {
+    await api.privacyConsentSet(consentOpt.value ? 'accept' : 'decline')
+    consentRequired.value = false
+  } catch { /* 保存失败不阻塞引导；离开引导后壳层会兜底询问 */ }
+}
 
 const agents = computed(() => summary.value?.agents || [])
 const readyCount = computed(() => agents.value.filter(a => a.usable).length)
@@ -454,6 +490,7 @@ async function load(silent = false) {
 }
 
 onMounted(async () => {
+  loadConsent()
   await load()
   if (summary.value && summary.value.state?.status === 'in_progress') {
     const s = Number(summary.value.state.step || 1)
@@ -475,6 +512,7 @@ async function runAction(payload, retry) {
 async function begin() {
   if (busy.value) return
   busy.value = 'start'
+  await saveConsent()
   const r = await runAction({ action: 'start', step: 2 }, begin)
   track('task_action', { action: 'onboarding_start', result: r ? 'ok' : 'failed' })
   if (r) {
@@ -589,6 +627,7 @@ async function quickStart(draft) {
     }, () => quickStart(draft))
     track('task_action', { action: 'onboarding_complete', result: r ? 'ok' : 'failed' })
     if (!r) return
+    await saveConsent()
     // 引导已完成：立即刷新共享 overview，避免首页仍显示旧准备清单
     overview.onboarding = {
       ...(overview.onboarding || {}),
@@ -605,6 +644,7 @@ async function quickStart(draft) {
 async function doSkip() {
   if (busy.value) return
   busy.value = 'skip'
+  await saveConsent()
   try {
     await api.onboardingUpdate({ action: 'skip' })
   } catch { /* 跳过不应被网络错误阻塞 */ }
@@ -1393,19 +1433,93 @@ async function doSkip() {
   .wl-setup-side { padding-top: 2px; }
 }
 @media (max-width: 720px) {
-  .wl-stage { padding: 8px 10px 20px; }
-  .wl-window {
-    height: calc(100vh - 28px);
-    border-radius: 14px;
-  }
   .wl-agents, .wl-pick-grid, .wl-pick-grid.wl-pick-grid-3 { grid-template-columns: 1fr; }
   .wl-prep-title small { display: none; }
   .wl-checkin-main small { white-space: normal; }
   .wl-example { grid-template-columns: auto minmax(0, 1fr) auto; }
   .wl-example small { display: none; }
-  .wl-welcome h1 { font-size: 21px; }
-  .wl-flow-step { width: 80px; }
+  .wl-welcome h1 { font-size: 22px; }
+  .wl-flow-step { width: auto; }
   .wl-flow-line { width: 14px; }
-  .wl-btn.wl-welcome-cta { width: 100%; max-width: 280px; min-width: 0; }
+  .wl-btn.wl-welcome-cta { width: auto; max-width: none; min-width: 180px; }
+}
+
+/* ---- 2026-12-28 统一极简：全页工作台（去掉居中浮窗/重投影/发光） ---- */
+.wl-stage { padding: 0; align-items: stretch; justify-content: flex-start; background: var(--bg); }
+.wl-window {
+  width: 100%; max-width: none; height: 100vh;
+  border: 0; border-radius: 0; background: var(--bg); box-shadow: none;
+}
+.wl-winbar { height: 48px; padding: 0 28px; background: transparent; border-bottom: 1px solid var(--border-faint); }
+.wl-mark { border: 0; background: transparent; }
+.wl-content { padding: 24px 32px 0; }
+.wl-card { width: 100%; max-width: 1160px; margin: 0 auto; }
+.wl-setup-card { max-width: 1160px; width: 100%; margin: 0 auto; }
+.wl-card h2 { font-size: 20px; font-weight: 600; }
+.wl-welcome-card { align-items: flex-start; justify-content: flex-start; }
+.wl-welcome { max-width: 600px; margin: 28px 0 0; padding: 0; text-align: left; }
+.wl-hub { width: 44px; height: 44px; margin: 0 0 14px; border: 0; border-radius: 0; background: transparent; }
+.wl-hub img { width: 40px; height: 40px; border-radius: 10px; }
+.wl-welcome h1 { margin-bottom: 8px; font-size: 28px; font-weight: 600; }
+.wl-welcome-sub { margin-bottom: 20px; font-size: 13px; }
+.wl-flow-mini { justify-content: flex-start; margin: 0 0 24px; }
+.wl-flow-step { width: auto; min-width: 84px; align-items: flex-start; gap: 6px; }
+.wl-flow-ic { width: 34px; height: 34px; border: 1px solid var(--border-faint); border-radius: 8px; background: transparent; color: var(--fg-dim); }
+.wl-flow-step b { font-size: 11.5px; font-weight: 400; color: var(--fg-dim); }
+.wl-flow-line { width: 22px; margin-bottom: 18px; background: var(--border-faint); }
+.wl-window .wl-btn { height: 32px; padding: 0 12px; border-radius: 7px; font-size: 12px; font-weight: 500; }
+.wl-window .wl-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.wl-window .wl-btn.ghost { border-color: transparent; background: transparent; color: var(--fg-dim); }
+.wl-window .wl-btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
+.wl-btn.wl-welcome-cta { min-width: 180px; height: 40px; padding: 0 18px; border-radius: 8px; box-shadow: none; font-size: 13px; }
+.wl-btn.wl-welcome-cta:hover:not(:disabled) { transform: none; box-shadow: none; background: var(--accent-hover); }
+.wl-check { background: transparent; border-color: var(--border-faint); border-radius: 8px; padding: 8px 10px; }
+.wl-check-ic { width: 20px; height: 20px; border: 0; background: transparent; color: var(--fg-dim); }
+.wl-pick { background: transparent; border-radius: 8px; }
+.wl-pick.on { border-color: var(--accent-line); background: var(--accent-fill); box-shadow: none; }
+.wl-agent { background: transparent; border-color: var(--border-faint); border-radius: 8px; }
+.wl-example { background: transparent; border-color: var(--border-faint); border-radius: 8px; box-shadow: none; }
+.wl-example:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border); }
+.wl-example-ic { border: 0; background: transparent; color: var(--fg-dim); }
+.wl-actions { background: var(--bg); border-top-color: var(--border-faint); box-shadow: none; }
+.wl-more-item { background: transparent; border-color: var(--border-faint); border-radius: 8px; }
+@media (max-width: 900px) {
+  .wl-winbar { padding: 0 16px; }
+  .wl-content { padding: 16px 16px 0; }
+  .wl-actions { margin-left: -16px; margin-right: -16px; padding: 12px 16px 14px; }
+}
+@media (max-width: 720px) {
+  .wl-stage { padding: 0; }
+  .wl-window { height: 100vh; border-radius: 0; }
+  .wl-content { padding: 14px 14px 0; }
+  .wl-welcome { margin: 12px 0 0; }
+  .wl-btn.wl-welcome-cta { max-width: none; }
+}
+
+/* ---- 第一屏：居中主视觉，占满宽度；匿名统计勾选随 CTA 一起 ---- */
+.wl-welcome-card { align-items: center; justify-content: center; }
+.wl-welcome { max-width: 640px; margin: 0 auto; padding: 0 0 5vh; text-align: center; }
+.wl-hub { width: auto; height: auto; margin: 0 auto 18px; }
+.wl-hub img { width: 60px; height: 60px; border-radius: 16px; }
+.wl-flow-mini { justify-content: center; }
+.wl-flow-step { align-items: center; }
+.wl-brand-spacer { min-width: 1px; }
+.wl-consent {
+  display: inline-flex; align-items: flex-start; gap: 10px;
+  max-width: 480px; margin: 28px auto 0; padding: 10px 14px;
+  text-align: left; border: 1px solid var(--border-faint); border-radius: 10px;
+  cursor: pointer; background: transparent;
+}
+.wl-consent:hover { border-color: var(--border); }
+.wl-consent input { margin: 3px 0 0; accent-color: var(--accent); flex: none; }
+.wl-consent-main b { display: block; font-size: 12.5px; font-weight: 600; color: var(--fg); }
+.wl-consent-main small { display: block; margin-top: 3px; font-size: 11.5px; line-height: 1.55; color: var(--fg-dim); }
+@media (max-width: 720px) {
+  .wl-welcome { text-align: left; margin: 12px 0 0; padding: 0; }
+  .wl-hub { margin: 0 0 14px; }
+  .wl-hub img { width: 44px; height: 44px; border-radius: 12px; }
+  .wl-flow-mini { justify-content: flex-start; }
+  .wl-flow-step { align-items: flex-start; }
+  .wl-consent { margin: 18px 0 0; max-width: 100%; }
 }
 </style>

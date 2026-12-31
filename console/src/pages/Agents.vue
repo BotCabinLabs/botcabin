@@ -24,7 +24,7 @@
     </details>
 
     <!-- 本机 Agent 发现与支持表(2026-12-17 合并): 执行体页唯一的发现入口 -->
-    <details class="discovery" open>
+    <details class="discovery">
       <summary>
         本机 Agent 支持表
         <span class="disc-count">
@@ -103,7 +103,15 @@
             {{ relTime(a.checkin.ts) }} 更新
           </small>
           <small v-else>今天还没有签到记录</small>
+          <button v-if="!isCheckinDone(a)" type="button" class="checkin-manual"
+                  :disabled="ops[a.name] === 'manual'"
+                  title="如果你已在应用内完成今日签到，点这里同步状态（只记录状态，不伪造奖励）"
+                  @click="doManualCheckin(a)">
+            {{ ops[a.name] === 'manual' ? '记录中…' : '我已手动签到' }}
+          </button>
         </div>
+        <p v-if="canCheckin(a.name) && !isCheckinDone(a) && checkinReasonText(a)"
+           class="checkin-reason" :title="checkinReasonText(a)">{{ checkinReasonText(a) }}</p>
 
         <label v-if="canCheckin(a.name)" class="auto-checkin-row"
                :title="'每天约 10:31 由 BotCabin 自动签到；未打开且已登录时会最小化唤醒客户端；不点击登录/授权弹窗'">
@@ -341,9 +349,36 @@ function checkinFailureText(res) {
       '也可以在应用左下角点「立即签到」手动完成，签完后这里的核查会显示已签。'
   }
   if (/running_not_ready/.test(errText)) {
-    return '应用正在运行，但没有开启调试连接。请完全退出应用后重新打开，或点「签到」让 BotCabin 重启应用并签到。'
+    return '应用正在运行，但没有开启调试连接（BotCabin 默认不会自动结束应用）。请完全退出后重新打开，或点「签到」确认重启并签到；如果你已经在应用内手动签到，请点「我已手动签到」。'
   }
   return (res && (res.err || res.error || res.note)) || '签到没有完成，请稍后重试。'
+}
+
+function checkinReasonText(a) {
+  const c = (a && a.checkin) || null
+  if (!c || c.ok || c.already) return ''
+  const raw = [c.error, c.err, c.code].filter(x => x !== undefined && x !== null).join(' ')
+  if (/710010702|not_checked_all_queries|get_fail_all_queries/.test(raw)) {
+    return '自动签到未完成：豆包/豆包工作服务端拒绝了后台请求（710010702 系统错误，常见于后台签名过期或风控）。' +
+      '请在应用内点「立即签到」手动完成，然后点「我已手动签到」同步状态；' +
+      '也可到「自动化」页开启「前台点击」兜底或稍后重试。'
+  }
+  if (/running_not_ready|not_running_quiet/.test(raw)) {
+    return '自动签到未完成：应用正在运行，但没有开启调试连接，BotCabin 不会自动结束进程。' +
+      '请手动打开应用签到后点「我已手动签到」；或点「签到」确认重启应用后自动签到。' +
+      '也可到「自动化」页开启「自动重启 / 前台点击」后由 BotCabin 自动完成。'
+  }
+  if (/login_required|login_unknown/.test(raw)) {
+    return '自动签到未完成：未确认应用已登录。请先在应用内登录，再回来重新签到。'
+  }
+  if (/server_code_|server_error|code_/.test(raw)) {
+    return '自动签到未完成：客户端返回了服务端错误。可以在应用内手动签到后点「我已手动签到」，或稍后重试。'
+  }
+  const detail = String(c.error || c.err || '').trim()
+  return (detail
+    ? '自动签到未完成：' + detail.slice(0, 80) + '。'
+    : '自动签到未完成（重试已用尽或需要手动处理）。') +
+    '可在应用内手动签到后点「我已手动签到」。'
 }
 
 function scanFor(name) {
@@ -657,7 +692,8 @@ async function doStop(name) {
 
 async function proactiveCheckinConfirm(name) {
   const a = (agents.value || []).find(x => x.name === name)
-  if (!a || !a.running || !a.status || a.status.cdp !== false) return true
+  // 只确认「明确有调试连接」的运行态；状态未知时也按可能重启处理，避免误杀
+  if (!a || !a.running || (a.status && a.status.cdp === true)) return true
   return await confirmAction({
     title: `重启 ${labelFor(a)} 并签到？`,
     message: '应用正在运行，但没有开启调试连接（BotCabin 默认不会结束正在运行的应用）。' +
@@ -698,6 +734,30 @@ async function doCheckin(name) {
   } finally {
     ops.value[name] = ''
     setTimeout(() => load(true), 500)
+  }
+}
+
+async function doManualCheckin(a) {
+  const ok = await confirmAction({
+    title: `确认已在 ${labelFor(a)} 手动签到？`,
+    message: '请先在应用内完成「立即签到」。确认后 BotCabin 只把今天记为已签到并停止自动重试，' +
+      '不会伪造积分/奖励数据，也不会修改客户端账号状态。',
+    confirmLabel: '我已手动签到',
+  })
+  if (!ok) return
+  ops.value[a.name] = 'manual'
+  try {
+    const d = await api.checkinManual(a.name)
+    if (d && d.ok === false) throw new Error(d.message || '记录失败')
+    toast(`${labelFor(a)}：已记录今天手动签到`, 'success')
+    await load(true)
+  } catch (e) {
+    showError({
+      ...explainError(e, '记录手动签到失败 · ' + labelFor(a)),
+      retry: () => doManualCheckin(a),
+    })
+  } finally {
+    ops.value[a.name] = ''
   }
 }
 
@@ -857,16 +917,15 @@ function dotSm(s) {
   display: flex;
   flex-direction: column;
   min-height: 300px;
-  padding: 17px 18px 14px;
-  border: 1px solid var(--border);
-  border-radius: 13px;
+  padding: 15px 16px 13px;
+  border: 1px solid var(--border-faint);
+  border-radius: var(--r);
   background: var(--bg-card);
-  box-shadow: var(--shadow-panel);
-  transition: border-color .3s, box-shadow .3s;
+  box-shadow: none;
+  transition: border-color .18s;
 }
 .agent-card.card-flash {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-fill, rgba(59,130,246,.15));
+  border-color: var(--accent-line);
 }
 .agent-head { display: flex; align-items: center; gap: 8px; }
 .agent-ic {
@@ -1018,6 +1077,34 @@ function dotSm(s) {
   color: var(--fg-dim);
 }
 .checkin-row small { margin-left: auto; font-size: 10px; color: var(--fg-faint); white-space: nowrap; }
+.checkin-manual {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-faint);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.checkin-manual:hover:not(:disabled) { color: var(--fg); border-color: var(--border-strong); }
+.checkin-manual:disabled { opacity: .5; cursor: default; }
+.checkin-reason {
+  margin: 5px 0 0;
+  padding: 5px 8px;
+  border-left: 2px solid var(--warn);
+  background: var(--warn-soft);
+  border-radius: 0 6px 6px 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+  /* 失败原因可能很长：卡片内只露两行，完整内容放在 title 悬停里，避免整页被说明文字填满 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .checkin-badge { display: inline-flex; align-items: center; gap: 5px; font-weight: 550; color: var(--fg-muted); }
 .checkin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-faint); flex: none; }
 .checkin-row.done { border-color: color-mix(in srgb, var(--ok) 28%, transparent); background: var(--ok-soft); }
@@ -1058,4 +1145,26 @@ function dotSm(s) {
   cursor: default;
 }
 .act.muted:hover { border-color: var(--border-faint); }
+
+/* 2026-12-28 小屏：工具栏统计换行、卡片单列、头部标签不再挤压 */
+@media (max-width: 720px) {
+  .agent-toolbar { flex-wrap: wrap; gap: 6px 10px; margin: 0 0 10px; }
+  .tool-refresh, .tool-meta { white-space: nowrap; }
+  .tool-stats { margin-left: 0; flex: 1 1 100%; flex-wrap: wrap; gap: 5px 14px; }
+  .agent-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .agent-card { min-height: 0; padding: 13px 12px 12px; }
+  .agent-head { flex-wrap: wrap; align-items: flex-start; }
+  .agent-name { flex: 1 1 auto; flex-wrap: wrap; row-gap: 0; }
+  .route-toggle { margin-left: auto; white-space: nowrap; }
+  .agent-state { margin-top: 8px; }
+  .checkin-row { flex-wrap: wrap; }
+  .checkin-row small { margin-left: 0; white-space: normal; }
+  .auto-checkin-row { align-items: flex-start; flex-wrap: wrap; }
+  .auto-checkin-row small { margin-left: 0; flex-basis: 100%; white-space: normal; padding-left: 20px; }
+  .agent-actions { flex-wrap: wrap; gap: 5px; }
+  .act.stop { margin-left: 0; }
+  .discovery summary { flex-wrap: wrap; }
+  .disc-rescan { margin-left: 0; }
+  .disc-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

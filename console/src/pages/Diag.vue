@@ -1,6 +1,6 @@
 <template>
   <div class="page">
-    <PageHeader icon="bolt" eyebrow="System · 诊断" title="诊断" subtitle="环境、依赖、隧道与近 24 小时异常的一键体检。">
+    <PageHeader v-if="!embedded" icon="bolt" eyebrow="System · 诊断" title="诊断" subtitle="环境、依赖与近 24 小时异常的一键体检。">
       <template #meta>
         <span class="chip" :class="allOk === null ? 'chip-off'
                 : allOk ? 'chip-ok' : 'chip-bad'">
@@ -8,13 +8,13 @@
       </template>
     </PageHeader>
 
-    <div class="flex gap-2 mb-4 items-center">
-      <button @click="runDiag" :disabled="loading"
-              class="px-3 py-1.5 rounded-lg text-sm bg-cyan-500/10 text-cyan-400
-                     border border-cyan-500/25 hover:bg-cyan-500/20
-                     disabled:opacity-40 transition-all">
-        {{ loading ? '体检中…' : '▶ 一键体检' }}</button>
-      <span v-if="updated" class="text-xs text-white/30">更新于 {{ updated }}</span>
+    <div class="diag-tools">
+      <span v-if="embedded" class="chip" :class="allOk === null ? 'chip-off'
+              : allOk ? 'chip-ok' : 'chip-bad'">
+        {{ allOk === null ? '待体检' : allOk ? '全部正常' : '有异常项' }}</span>
+      <button @click="runDiag" :disabled="loading" class="diag-refresh">
+        {{ loading ? '体检中…' : '一键体检' }}</button>
+      <span v-if="updated" class="diag-note">更新于 {{ updated }}</span>
     </div>
 
     <div v-if="loading && !steps.length" class="glass p-5">
@@ -37,10 +37,10 @@
           <span class="dot" :class="s.ok ? 'g' : 'r'"></span>
           <span class="diag-name">{{ s.step }}</span>
           <span class="diag-detail" :title="maskPaths(s.detail)">{{ maskPaths(s.detail) || '—' }}</span>
-          <span class="diag-ok" :class="s.ok ? 'text-emerald-400' : 'text-red-400'">
+          <span class="diag-ok" :class="s.ok ? 'ok' : 'bad'">
             {{ s.ok ? '✓' : '✗' }}</span>
         </div>
-        <div v-if="!steps.length" class="text-xs text-white/30 py-3">
+        <div v-if="!steps.length" class="diag-muted">
           尚未体检 — 点上方「一键体检」。
         </div>
       </div>
@@ -64,10 +64,10 @@
           <button v-if="!c.ok && c.fixable" class="fix-btn"
                   :disabled="fixing[c.key]" @click="doFix(c)">
             {{ fixing[c.key] ? '修复中…' : '修复' }}</button>
-          <span v-else class="diag-ok" :class="c.ok ? 'text-emerald-400' : 'text-red-400'">
+          <span v-else class="diag-ok" :class="c.ok ? 'ok' : 'bad'">
             {{ c.ok ? '✓' : '需手动' }}</span>
         </div>
-        <div v-if="!checks.length" class="text-xs text-white/30 py-3">
+        <div v-if="!checks.length" class="diag-muted">
           点上方「一键体检」同时检查安装与配置项。
         </div>
         <div v-if="fixMsg" class="fix-msg" :class="fixOk ? 'ok' : 'bad'">{{ maskPaths(fixMsg) }}</div>
@@ -140,6 +140,9 @@ import { api } from '../api.js'
 import { showError, toast } from '../feedback.js'
 import { explainError } from '../utils/errors.js'
 import { maskPaths } from '../utils/text.js'
+
+// embedded：作为「设置 → 诊断」页内视图时，隐藏自带页头（状态胶囊移到工具行）
+defineProps({ embedded: { type: Boolean, default: false } })
 
 const router = useRouter()
 const diagText = ref('')
@@ -298,6 +301,17 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.diag-tools { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.diag-refresh {
+  height: 28px; padding: 0 9px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-dim); font: inherit; font-size: 12px; cursor: pointer;
+}
+.diag-refresh:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
+.diag-refresh:disabled { opacity: .5; cursor: default; }
+.diag-note { font-size: 11px; color: var(--fg-faint); }
+.diag-muted { padding: 10px 0; font-size: 11.5px; color: var(--fg-faint); }
+.diag-ok.ok { color: var(--ok); }
+.diag-ok.bad { color: var(--bad); }
 .diag-panel {
   max-width: 780px;
 }
@@ -340,7 +354,6 @@ onMounted(() => {
   border-bottom: 0;
 }
 .diag-name {
-  font-family: var(--mono);
   color: var(--fg);
   width: 150px;
   flex: none;

@@ -1,63 +1,33 @@
 <template>
   <div class="page home">
     <div class="dispatch-hero">
-      <div class="brand-mark" aria-hidden="true">
-        <img :src="markSrc" alt="" />
-      </div>
       <h1>今天要做什么？</h1>
-      <p class="sub">一句话交给最合适的执行体；要指定执行体、模型、档位或技能，也都在这里。</p>
+      <p class="sub">把任务交给本机 AI 执行体；复杂任务可以先规划再执行。</p>
 
       <!-- 唯一派发输入框: 首页不再跳到第二个相同界面 -->
       <DispatchComposer ref="composer" @dispatched="onDispatched" />
 
       <!-- 一眼看见能干什么: 一行建议, 点一下填进输入框 -->
       <div class="suggest">
-        <span class="suggest-label">试试</span>
         <button v-for="e in examples" :key="e.label" type="button"
                 :title="e.desc" @click="fillExample(e)">
           {{ e.label }}
         </button>
+        <button type="button" class="suggest-plan" data-testid="home-plan-open"
+                title="复杂任务先看 2–4 步计划，确认后再执行" @click="planOpen = true">
+          先规划多步任务 →
+        </button>
+        <router-link to="/usage" class="suggest-link">用量 →</router-link>
       </div>
 
-      <!-- 状态收成一行, 不抢主操作; 就绪执行体做成可点选胶囊，点一下直接指定它干活 -->
-      <div class="statusline">
-        <span class="dot" :class="online ? 'g' : 'r'"></span>
-        <template v-if="readyAgents.length">
-          <span class="st-nowrap">待命</span>
-          <button v-for="a in readyAgents.slice(0, 4)" :key="a.name" type="button"
-                  class="fleet-chip"
-                  :title="'点一下直接指定由 ' + agentLabel(a.name) + ' 执行本单'"
-                  @click="pickReadyAgent(a.name)">
-            <i class="fc-dot" aria-hidden="true"></i>{{ agentLabel(a.name) }}
-          </button>
-          <span v-if="readyAgents.length > 4" class="st-nowrap">+{{ readyAgents.length - 4 }}</span>
-        </template>
-        <span v-else class="st-nowrap">{{ agents.length || '—' }} 个执行体 · {{ usableCount }} 可用</span>
-        <span v-if="agents.length && dispatchableCount === 0" class="warn st-nowrap">还没有可用执行体</span>
-        <span class="sep">·</span>
-        <span class="st-nowrap">今日签到 {{ checkinOk }}/{{ checkinTotal }}</span>
-        <template v-if="attention.length">
-          <span class="sep">·</span>
-          <span class="warn st-nowrap">{{ attention.length }} 项需留意</span>
-        </template>
-        <router-link to="/usage" class="status-link st-nowrap">统计与导出 →</router-link>
+      <!-- 仅无可用执行体时给一句下一步；正常时不堆状态/统计 -->
+      <div v-if="agents.length && dispatchableCount === 0" class="home-empty">
+        还没有可用执行体
+        <router-link to="/agents">去执行体页 →</router-link>
       </div>
-
-      <!-- beta.4 M7: 三数字最小统计（成功率 / 平均耗时 / 失败 Top1）；异常才带动作 -->
-      <div v-if="stats && (stats.finished || stats.total)" class="statsline" aria-live="polite">
-        <template v-if="stats.finished">
-          <span>近 24 小时成功率 <b>{{ stats.success_rate }}%</b></span>
-          <span class="sep">·</span>
-          <span>平均耗时 <b>{{ stats.avg_wait_s }}s</b></span>
-          <template v-if="stats.failure_top">
-            <span class="sep">·</span>
-            <button type="button" class="stats-fail" @click="goFailures">
-              主要失败：{{ stats.failure_top.label }} ×{{ stats.failure_top.count }}
-            </button>
-          </template>
-        </template>
-        <span v-else class="stats-muted">近 24 小时暂无已完成任务</span>
-      </div>
+      <button v-if="stats && stats.failure_top" type="button" class="home-fail" @click="goFailures">
+        近期主要失败：{{ stats.failure_top.label }} ×{{ stats.failure_top.count }} →
+      </button>
 
       <!-- 需处理/离开异常合并为唯一提醒卡；详情与导出统一在「会话与用量」页 -->
       <section v-if="needs.length || away" class="need-home" role="button" tabindex="0"
@@ -67,7 +37,7 @@
         <span class="nh-main">
           <template v-if="needs.length">
             <b>{{ needs.length }} 个任务需要你处理</b>
-            <small>{{ needSummary }}
+            <small><span data-no-i18n>{{ needSummary }}</span>
               <template v-if="away && away.other"> · 另有 {{ away.other }} 个离开期间异常</template>
             </small>
           </template>
@@ -141,8 +111,7 @@
         </button>
       </section>
 
-    <WidgetDock :agents="agents" :attention="attention" :usage="usage"
-                :decisions="decisions" />
+    <TaskPlannerModal :open="planOpen" @close="planOpen = false" />
   </div>
 </template>
 
@@ -151,7 +120,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.js'
 import DispatchComposer from '../components/DispatchComposer.vue'
-import WidgetDock from '../components/WidgetDock.vue'
+import TaskPlannerModal from '../components/TaskPlannerModal.vue'
 import { agentLabel } from '../utils/agents.js'
 import { agentPhase } from '../utils/agentStatus.js'
 import { relTime, dur, fmtClock } from '../utils/fmt.js'
@@ -164,15 +133,12 @@ const route = useRoute()
 const router = useRouter()
 const markSrc = '/console/mark-128.png'
 const composer = ref(null)
+const planOpen = ref(false)
 // beta.4 M5: 首页不再自己轮询，全部读取 App 的唯一 overview 数据源（去重）。
 const agents = computed(() => overview.agents)
 const tasks = computed(() => overview.tasks)
 const needs = computed(() => overview.needs)
-const attention = computed(() => overview.attention)
-const usage = computed(() => overview.usage)
 const stats = computed(() => overview.stats || {})
-const decisions = computed(() => overview.decisions)
-const online = computed(() => overview.online)
 const onboarding = computed(() => overview.onboarding)
 const nowTs = ref(Date.now() / 1000)
 const away = ref(null)
@@ -231,17 +197,9 @@ const examples = [
     text: '写入数字 1 到 20 每行一个，每写 5 个停 3 秒，写完报总行数。' }
 ]
 
-const usableCount = computed(() =>
-  agents.value.filter(a => agentPhase(a) === 'ready').length)
-const readyAgents = computed(() =>
-  agents.value.filter(a => a && agentPhase(a) === 'ready'))
 const dispatchableCount = computed(() => agents.value.filter(
   a => a && a.enabled !== false
     && !['missing', 'disabled'].includes(agentPhase(a))).length)
-const checkinTotal = computed(() =>
-  agents.value.filter(a => a.checkin).length || 4)
-const checkinOk = computed(() =>
-  agents.value.filter(a => a.checkin && a.checkin.ok).length)
 // 首页只保留一条任务流：进行中置顶 + 最近任务（含完成/失败/停止），不再拆成三块重复展示。
 const active = computed(() =>
   tasks.value
@@ -262,11 +220,6 @@ const needSummary = computed(() => {
   const title = first.title && first.title !== first.task_id ? first.title + '：' : ''
   return title + cleanErrHint(first.reason || '需要你确认或补充信息')
 })
-function pickReadyAgent(name) {
-  if (composer.value && composer.value.selectAgent) {
-    composer.value.selectAgent(name)
-  }
-}
 function statusText(s) {
   return statusLabel(s)
 }
@@ -285,8 +238,7 @@ function goNeeds() {
       result: 'ok',
     })
   }
-  if (first && first.task_id) router.push(`/tasks/${first.task_id}`)
-  else router.push({ path: '/tasks', query: { tab: 'action' } })
+  router.push('/needs')
 }
 function goFailures() {
   const top = stats.value && stats.value.failure_top
@@ -381,132 +333,82 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .home {
-  min-height: calc(100vh - 64px);
-  padding: 8vh 24px 40px;
+  min-height: calc(100vh - 40px);
+  padding: 9vh 24px 40px;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 .dispatch-hero {
   width: 100%;
-  max-width: 760px;
-}
-.brand-mark { display: flex; justify-content: center; margin-bottom: 16px; }
-.brand-mark img {
-  width: 52px;
-  height: 52px;
-  border-radius: 14px;
-  box-shadow: 0 0 0 6px var(--accent-fill);
+  max-width: 700px;
 }
 h1 {
   margin: 0;
-  text-align: center;
-  font-size: 30px;
-  letter-spacing: -0.03em;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
   color: var(--fg);
 }
 .sub {
-  margin: 8px 0 26px;
-  text-align: center;
-  font-size: 13px;
+  margin: 6px 0 18px;
+  font-size: 12.5px;
   color: var(--fg-dim);
 }
 .suggest {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 6px;
-  margin-top: 12px;
-  justify-content: center;
+  gap: 2px 4px;
+  margin-top: 10px;
+  justify-content: flex-start;
 }
-.suggest-label { font-size: 10.5px; letter-spacing: .06em; color: var(--fg-faint); margin-right: 2px; }
 .suggest button {
-  padding: 4px 9px;
-  border: 1px solid transparent;
-  border-radius: 99px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--fg-dim);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
-  transition: color var(--t), border-color var(--t), background var(--t);
+  transition: color var(--t), background var(--t);
 }
 .suggest button:hover {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-fill);
-}
-.statusline {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: 6px 8px;
-  margin-top: 14px;
-  font-size: 11px;
-  color: var(--fg-faint);
-}
-.st-nowrap { white-space: nowrap; }
-.fleet-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 99px;
-  border: 1px solid var(--border);
-  background: var(--bg-card);
-  color: var(--fg-muted);
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: border-color .16s ease, color .16s ease, background .16s ease, transform .12s ease;
-}
-.fleet-chip:hover {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
   color: var(--fg);
-  transform: translateY(-1px);
+  background: var(--bg-hover);
 }
-.fleet-chip:active { transform: translateY(0); }
-.fc-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ok);
-  flex: none;
+.suggest .suggest-plan {
+  color: var(--fg-muted);
 }
-.statusline .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
-.statusline .dot.g { background: var(--ok); }
-.statusline .dot.r { background: var(--bad); }
-.statusline .sep { opacity: .5; }
-.statusline .warn { color: var(--warn); }
-.status-link { color: var(--fg-faint); text-decoration: none; margin-left: 6px; }
-.status-link:hover { color: var(--accent); }
-.statsline {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-  font-size: 10.5px;
+.suggest .suggest-plan:hover { color: var(--accent); }
+.suggest-link {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.suggest-link:hover { color: var(--fg-muted); }
+.home-empty {
+  margin-top: 12px;
+  font-size: 11.5px;
   color: var(--fg-faint);
 }
-.statsline b { color: var(--fg-dim); font-weight: 600; }
-.statsline .sep { opacity: .5; }
-.statsline .stats-muted { opacity: .75; }
-.stats-fail {
+.home-empty a { color: var(--accent); text-decoration: none; margin-left: 4px; }
+.home-empty a:hover { text-decoration: underline; }
+.home-fail {
+  display: block;
+  margin: 12px 0 0;
   border: 0;
   padding: 0;
   background: transparent;
   color: var(--warn);
   font: inherit;
+  font-size: 11px;
   cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
-.stats-fail:hover { color: var(--fg); }
+.home-fail:hover { color: var(--fg); }
 .insights {
   max-width: 680px;
   margin: 8px auto 0;
@@ -573,36 +475,30 @@ h1 {
   text-decoration: underline;
 }
 .ins-muted { margin-top: 8px; text-align: center; color: var(--fg-faint); }
-/* 需处理: 首页第一屏的琥珀色提醒, 直接点进任务 */
+/* 需处理: 首页轻量提醒行，直接点进任务 */
 .need-home {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
   margin-top: 16px;
-  padding: 10px 12px;
-  border: 1px solid var(--warn-line);
-  border-left: 3px solid var(--warn);
-  border-radius: 10px;
-  background: var(--warn-soft);
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border-faint);
+  border-bottom: 1px solid var(--border-faint);
+  border-radius: 0;
+  background: transparent;
   cursor: pointer;
-  transition: background var(--t), border-color var(--t);
+  transition: background var(--t);
 }
-.need-home:hover {
-  background: var(--warn-soft);
-  border-color: var(--warn);
-}
+.need-home:hover { background: var(--bg-hover); }
 .nh-icon {
   flex: none;
-  width: 20px;
-  height: 20px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: var(--warn);
-  color: var(--bg);
+  width: 16px;
+  text-align: center;
+  color: var(--warn);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
 }
 .nh-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .nh-main b { font-size: 12px; color: var(--fg); font-weight: 600; }
@@ -620,19 +516,17 @@ h1 {
   gap: 10px;
   width: 100%;
   margin-top: 16px;
-  padding: 10px 12px;
-  border: 1px solid var(--accent-line);
-  border-left: 3px solid var(--accent);
-  border-radius: 10px;
-  background: var(--accent-fill);
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border-faint);
+  border-bottom: 1px solid var(--border-faint);
+  border-radius: 0;
+  background: transparent;
 }
 .sh-badge {
   flex: none;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--accent-soft);
   color: var(--accent);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 .sh-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -647,20 +541,16 @@ h1 {
 .sh-items .ok { color: var(--ok); }
 .sh-ops { flex: none; display: flex; align-items: center; gap: 6px; }
 .sh-btn {
-  padding: 4px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--fg-dim);
   font-size: 11px;
   cursor: pointer;
 }
-.sh-btn:hover { color: var(--fg); border-color: var(--border-strong); }
-.sh-btn.primary {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
+.sh-btn:hover { color: var(--fg); background: var(--bg-hover); }
+.sh-btn.primary { color: var(--accent); font-weight: 600; }
 @media (max-width: 720px) {
   .setup-home { flex-wrap: wrap; }
   .sh-ops { width: 100%; justify-content: flex-end; }
@@ -669,10 +559,10 @@ h1 {
   width: 100%;
   margin-top: 18px;
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-faint);
+  border-radius: var(--r);
   background: var(--bg-card);
-  box-shadow: var(--shadow-panel);
+  box-shadow: none;
 }
 .runtime-head {
   display: flex;
@@ -739,17 +629,16 @@ h1 {
 }
 .recent {
   width: 100%;
-  max-width: 760px;
-  margin-top: 34px;
-  padding-top: 14px;
+  max-width: 700px;
+  margin-top: 28px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-faint);
 }
 .recent-head {
   display: flex;
   justify-content: space-between;
   margin-bottom: 4px;
-  font-size: 10.5px;
-  letter-spacing: .08em;
+  font-size: 11px;
   color: var(--fg-dim);
 }
 .recent-head a { color: var(--fg-faint); text-decoration: none; }
@@ -784,16 +673,15 @@ h1 {
 .r-time { font-size: 10.5px; color: var(--fg-faint); flex: none; min-width: 44px; text-align: right; }
 .r-st {
   flex: none;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10px;
-  border: 1px solid var(--border-faint);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 10.5px;
   color: var(--fg-dim);
-  background: var(--bg-elev);
 }
-.r-st.st-g { color: var(--ok); border-color: var(--ok-line); background: var(--ok-soft); }
-.r-st.st-r { color: var(--bad); border-color: var(--bad-line); background: var(--bad-soft); }
-.r-st.st-y { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft); }
+.r-st.st-g { color: var(--fg-muted); }
+.r-st.st-r { color: var(--bad); }
+.r-st.st-y { color: var(--warn); }
 .r-go {
   flex: none;
   font-size: 11px;

@@ -77,11 +77,11 @@
     Consolas, "Liberation Mono", monospace;
 
   /* 尺寸 */
-  --r-sm: 8px;
-  --r: 12px;
-  --r-lg: 16px;
+  --r-sm: 7px;
+  --r: 10px;
+  --r-lg: 14px;
   --row: 38px;
-  --side-w: 236px;
+  --side-w: 224px;
 
   /* 节奏:只保留两档,UI 一律 0.15s 线性偏缓 */
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
@@ -152,10 +152,7 @@ body,
 }
 
 body {
-  background:
-    var(--bg-glow),
-    var(--bg);
-  background-attachment: fixed;
+  background: var(--bg);
   color: var(--fg);
   font-family: var(--sans);
   font-size: 13px;
@@ -446,15 +443,15 @@ p {
 .page-card,
 .glass {
   position: relative;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-faint);
   border-radius: var(--r);
   background: var(--bg-card);
-  box-shadow: var(--shadow-panel);
+  box-shadow: none;
   overflow: hidden;
 }
 
 .page-card {
-  padding: 16px;
+  padding: 14px;
   margin-bottom: 12px;
 }
 
@@ -463,10 +460,10 @@ p {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 40px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elev);
+  min-height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-faint);
+  background: transparent;
 }
 .panel-head > .ph-l {
   display: flex;
@@ -492,7 +489,7 @@ p {
   margin-bottom: 1px;
 }
 .panel-body {
-  padding: 12px 14px;
+  padding: 10px 12px;
 }
 .panel-body.flush {
   padding: 0;
@@ -501,10 +498,8 @@ p {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.04em;
-  color: var(--fg-dim);
+  font-size: 11px;
+  color: var(--fg-faint);
   transition: color var(--t);
 }
 .panel-link:hover {
@@ -534,9 +529,10 @@ p {
 .stat-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-faint);
   border-radius: var(--r);
   background: var(--bg-card);
+  box-shadow: none;
   overflow: hidden;
   margin-bottom: 12px;
 }
@@ -778,55 +774,25 @@ p {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 24px;
-  padding-bottom: 14px;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--border);
+  gap: 20px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-faint);
 }
 .page-head .head-main {
   min-width: 0;
 }
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--mono);
-  font-size: 9.5px;
-  font-weight: 500;
-  color: var(--fg-dim);
-}
-.eyebrow .eb-lat {
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-}
-.eyebrow .eb-dot {
-  color: var(--fg-faint);
-  letter-spacing: 0;
-}
-.eyebrow .eb-cjk {
-  font-family: var(--sans);
-  font-size: 10px;
-  letter-spacing: 0.02em;
-  color: var(--fg-dim);
-}
-.eyebrow::before {
-  content: "";
-  width: 14px;
-  height: 1px;
-  background: var(--fg-faint);
-  opacity: 0.9;
-}
 .page-head h1 {
-  margin: 6px 0 4px;
-  font-size: 21px;
+  margin: 0 0 3px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.03em;
-  line-height: 1.15;
+  line-height: 1.2;
   color: var(--fg);
 }
 .page-sub {
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--fg-dim);
   max-width: 66em;
 }
@@ -918,4 +884,49 @@ p {
 
 /* ?????:?????,??????? outline:none */
 button:focus-visible, a:focus-visible, summary:focus-visible, [role='button']:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 2026-12-28 小屏统一：面板头允许换行、KPI 两列，避免长标题/说明在窄屏重叠或裁切 */
+@media (max-width: 720px) {
+  .panel-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 3px 12px;
+    padding: 7px 12px;
+  }
+  .panel-head > .ph-l {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    max-width: 100%;
+  }
+  .panel-head .panel-link {
+    flex: 0 1 auto;
+    max-width: 100%;
+    line-height: 1.5;
+    white-space: normal;
+  }
+  .stat-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stat {
+    padding: 11px 12px 12px;
+  }
+  .stat:nth-child(odd) {
+    border-left: 0;
+  }
+  .stat:nth-child(n + 3) {
+    border-top: 1px solid var(--border-faint);
+  }
+  .stat-val {
+    margin-top: 6px;
+    font-size: 21px;
+  }
+  .stat-hint {
+    white-space: normal;
+  }
+  .tbl-head,
+  .tbl-row {
+    gap: 8px;
+    padding: 0 10px;
+  }
+}
 

@@ -316,32 +316,84 @@ def clear(data_dir=None) -> bool:
         return False
 
 
-def upload_enabled(data_dir=None) -> bool:
-    """匿名上报开关，默认 False（本阶段不实现任何网络上报）。"""
+CONSENT_VERSION = 1
+CONSENT_CHOICES = ("granted", "declined")
+
+
+def _read_prefs(data_dir=None) -> dict:
     path = _prefs_path(data_dir)
     try:
         if not path.is_file():
-            return False
+            return {}
         d = json.loads(path.read_text(encoding="utf-8"))
-        return bool(isinstance(d, dict) and d.get("anonymous_upload") is True)
+        return d if isinstance(d, dict) else {}
     except Exception:
+        return {}
+
+
+def upload_enabled(data_dir=None) -> bool:
+    """匿名上报开关，默认 False；需用户显式同意（legacy true 视为已同意）。"""
+    d = _read_prefs(data_dir)
+    if not d:
         return False
+    if str(d.get("consent") or "") == "declined":
+        return False
+    return bool(d.get("anonymous_upload") is True)
 
 
-def set_upload_enabled(enabled: bool, data_dir=None) -> bool:
+def consent_state(data_dir=None) -> dict:
+    """首次启动匿名统计同意状态：required=还没做过明确选择。"""
+    d = _read_prefs(data_dir)
+    upload = bool(d.get("anonymous_upload") is True)
+    consent = str(d.get("consent") or "").strip().lower()
+    if consent not in CONSENT_CHOICES:
+        # beta.4 之前没有 consent 字段：已显式开启过 true 的视为已同意，
+        # 其余（默认 false/没文件）需要在首次启动时明确询问一次。
+        consent = "granted" if upload else ""
+    ver = 0
+    try:
+        ver = int(d.get("consent_version") or 0)
+    except (TypeError, ValueError):
+        ver = 0
+    return {
+        "ok": True,
+        "required": consent == "" or (ver > 0 and ver < CONSENT_VERSION),
+        "choice": consent,
+        "consent_version": CONSENT_VERSION,
+        "upload_enabled": bool(consent == "granted" and upload),
+    }
+
+
+def set_consent(choice, data_dir=None) -> bool:
+    """记录首次启动的显式选择 accept/decline；同步实际上报开关。"""
+    c = str(choice or "").strip().lower()
+    if c in ("accept", "accepted", "agree", "granted", "yes", "true", "on"):
+        granted = True
+        consent = "granted"
+    elif c in ("decline", "declined", "reject", "no", "false", "off"):
+        granted = False
+        consent = "declined"
+    else:
+        return False
     path = _prefs_path(data_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
-            "anonymous_upload": bool(enabled),
+            "anonymous_upload": granted,
+            "consent": consent,
+            "consent_version": CONSENT_VERSION,
             "updated_ts": round(time.time(), 3),
         }, ensure_ascii=False, indent=1), encoding="utf-8")
-        if not enabled:
-            # 关闭后立即停止采集并清理未发送队列
+        if not granted:
             clear_queue(data_dir=data_dir)
         return True
     except OSError:
         return False
+
+
+def set_upload_enabled(enabled: bool, data_dir=None) -> bool:
+    """设置页手动切换开关：同样视为一次明确选择并记录 consent。"""
+    return set_consent("accept" if enabled else "decline", data_dir=data_dir)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

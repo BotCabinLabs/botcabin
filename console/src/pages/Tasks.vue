@@ -1,24 +1,24 @@
 <template>
   <div class="page">
-    <PageHeader icon="tasks" eyebrow="Operations · 任务" title="任务中心" subtitle="全生命周期可见 · 控制面 · 分叉待选" />
-    <div class="flex gap-2 mb-5 flex-wrap">
+    <PageHeader icon="tasks" eyebrow="Operations · 任务" title="任务中心"
+                subtitle="确认、查看进度，或重新处理失败任务。">
+      <template #meta>
+        <router-link to="/home" class="tc-hbtn">＋ 新建</router-link>
+        <button type="button" @click="openPipelines" class="tc-hbtn">编排流水线</button>
+        <button type="button" @click="planOpen = true" data-testid="task-plan-open"
+                class="tc-hbtn primary">任务计划</button>
+      </template>
+    </PageHeader>
+    <div class="tc-tabs">
       <button v-for="t in tabs" :key="t.key" @click="pickTab(t.key)"
-              class="px-3 py-1.5 rounded-lg text-sm transition-all"
-              :class="cur === t.key ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'
-                      : 'text-white/50 hover:text-white/80 border border-transparent'">
-        {{ t.label }} <span class="ml-1 text-xs opacity-60">{{ counts[t.key] || 0 }}</span>
+              class="tc-tab" :class="{ on: cur === t.key }">
+        {{ t.label }} <span>{{ counts[t.key] || 0 }}</span>
       </button>
-      <router-link to="/home"
-                   class="px-3 py-1.5 rounded-lg text-sm text-white/40 hover:text-white/70 transition-all">
-        ＋ 新建
-      </router-link>
-      <button type="button" @click="openPipelines"
-              class="px-3 py-1.5 rounded-lg text-sm text-cyan-400/85 hover:text-cyan-300 border border-cyan-500/25 bg-cyan-500/10 transition-all">
-        ⚡ 编排流水线
-      </button>
-      <button @click="load()" class="ml-auto px-3 py-1.5 rounded-lg text-sm
-              text-white/40 hover:text-white/70 transition-all">↻ 刷新</button>
+      <button type="button" @click="load()" class="tc-tab tc-refresh">↻ 刷新</button>
     </div>
+    <!-- 「需要你」并入任务中心：复用 Needs 视图（含执行体级阻塞与结构化 Ask），不再单独占侧栏 -->
+    <Needs v-if="cur === 'action'" embedded />
+    <template v-if="cur !== 'action'">
     <div class="tc-tools">
       <div class="tc-search">
         <input v-model="search" type="search"
@@ -28,6 +28,10 @@
         <button v-if="search" type="button" class="tc-search-x"
                 aria-label="清空搜索" @click="search = ''">×</button>
       </div>
+      <select v-model="wsFilter" class="ws-filter" data-testid="workspace-filter" aria-label="按工作区筛选">
+        <option value="">全部工作区</option>
+        <option v-for="w in workspaces" :key="w.id" :value="w.id">{{ w.name }}</option>
+      </select>
       <span id="tc-search-meta" class="tc-search-meta">{{ search.trim()
         ? `当前页匹配 ${filtered.length} 条` : '' }}</span>
       <span class="tc-kb-hint">j / k 选择 · Enter 打开 · ? 快捷键</span>
@@ -39,18 +43,22 @@
       <InlineNotice type="error" title="无法加载任务" :message="error"
                     action-text="重试" @action="load" />
     </div>
-    <div v-else-if="!filtered.length" class="empty-state glass">
-      <span class="empty-mark" aria-hidden="true">✦</span>
-      <b>{{ search.trim() ? `没有匹配「${search.trim()}」的任务` : emptyText[cur] }}</b>
-      <p>{{ search.trim() ? '换个关键词，或清空搜索查看当前分类下的全部任务。' : emptyHint[cur] }}</p>
-      <div class="empty-actions">
-        <button v-if="search.trim()" class="empty-primary" @click="search = ''">清空搜索</button>
-        <button v-else class="empty-primary" @click="focusComposer">发一个任务</button>
-        <button v-if="cur !== 'done' && counts.done" class="empty-ghost"
-                @click="cur = 'done'">查看历史 {{ counts.done }}</button>
-        <button v-if="cur !== 'running' && counts.running" class="empty-ghost"
-                @click="cur = 'running'">进行中 {{ counts.running }}</button>
-      </div>
+    <div v-else-if="!filtered.length" class="empty-state">
+      <template v-if="!search.trim() && !tasks.length">
+        <FirstTaskGuide :guidance="firstRunGuideData" class="ftg-empty" />
+      </template>
+      <template v-else>
+        <b>{{ search.trim() ? `没有匹配「${search.trim()}」的任务` : emptyText[cur] }}</b>
+        <p>{{ search.trim() ? '换个关键词，或清空搜索查看当前分类下的全部任务。' : emptyHint[cur] }}</p>
+        <div class="empty-actions">
+          <button v-if="search.trim()" class="empty-primary" @click="search = ''">清空搜索</button>
+          <button v-else class="empty-primary" @click="focusComposer">发一个任务</button>
+          <button v-if="cur !== 'done' && counts.done" class="empty-ghost"
+                  @click="cur = 'done'">查看历史 {{ counts.done }}</button>
+          <button v-if="cur !== 'running' && counts.running" class="empty-ghost"
+                  @click="cur = 'running'">进行中 {{ counts.running }}</button>
+        </div>
+      </template>
     </div>
     <div v-else class="space-y-2">
       <div v-for="(t, i) in filtered" :key="t.task_id + t.ts"
@@ -69,13 +77,17 @@
           <span class="tc-title" :title="maskPaths(t.prompt)">{{ taskTitle(t) }}</span>
           <!-- C2 内联审批: 仅 confirm 卡需要裁决; pending 为待领取/排队 -->
           <template v-if="t.status === 'confirm' && (t.lifecycle || 'open') !== 'closed'">
-            <button @click.stop="doConfirm(t.task_id, true)" title="确认执行"
-                    class="tc-act ok">✓ 执行</button>
-            <button @click.stop="doConfirm(t.task_id, false)" title="拒绝关闭"
-                    class="tc-act bad">✖ 拒绝</button>
+            <span class="tc-confirm-ops">
+              <button @click.stop="doConfirm(t.task_id, true)" title="确认执行"
+                      class="tc-act ok">✓ 执行</button>
+              <button @click.stop="doConfirm(t.task_id, false)" title="拒绝关闭"
+                      class="tc-act bad">✖ 拒绝</button>
+            </span>
           </template>
           <span class="tc-meta">
             <span class="agent-chip2">{{ agentLabel(t.agent) }}</span>
+            <span v-if="(t.meta && t.meta.workspace_id) || t.workspace_id"
+                  class="effort-chip ws-chip">{{ wsNameOf((t.meta && t.meta.workspace_id) || t.workspace_id) }}</span>
             <span v-if="['running','dispatching'].includes(t.status) && t.phase"
                   class="phase-chip">{{ phaseLabel(t) }}</span>
             <span v-if="t.effort" class="effort-chip"
@@ -129,10 +141,14 @@
         </div>
         <!-- 次要行: 最近回复预览(单行) / 错误码 + 人话指引 -->
         <div v-if="t.error_code" class="tc-sub">
-          <span class="text-red-400">{{ t.error_code }}<template v-if="t.error_label"> · {{ t.error_label }}</template></span>
+          <span class="tc-err-code">{{ t.error_code }}<template v-if="t.error_label"> · {{ t.error_label }}</template></span>
           <span class="text-white/30">·</span>
           <span class="truncate" :title="maskPaths(t.error_hint || t.reply)">
             {{ maskPaths(t.error_hint) || maskPaths(t.reply).slice(0, 100) }}</span>
+        </div>
+        <div v-if="showFirstAid(t)" class="tc-aid" @click.stop>
+          <FirstTaskGuide compact :task="t" :show-actions="!errorActions(t).length"
+                          @action="(k, meta) => onFirstAidAction(t, k, meta)" />
         </div>
         <div v-if="!isUncertain(t) && errorActions(t).length" class="tc-need-ops" @click.stop>
           <button v-for="(act, ai) in errorActions(t)" :key="act.action + ai"
@@ -143,7 +159,13 @@
              @click.stop="expanded[t.task_id] = !expanded[t.task_id]">
           {{ maskPaths(t.reply).slice(0, 110) }}
           <span v-if="t.reply.length > 110 && !expanded[t.task_id]"
-                class="text-cyan-400/50">…</span>
+                class="tc-more">…</span>
+        </div>
+        <div v-if="t.reply_artifact || (t.reply_chars && t.reply_chars > (t.reply || '').length)"
+             class="tc-sub tc-art-link" @click.stop>
+          <router-link :to="'/tasks/' + t.task_id" class="tc-btn tf-link">
+            查看完整结果（{{ t.reply_chars || '全文' }} 字）→
+          </router-link>
         </div>
         <div v-if="t.route_reason" class="tc-sub tc-route" :title="maskPaths(t.route_reason)">
           <span>{{ maskPaths(t.route_reason) }}</span>
@@ -355,9 +377,7 @@
           <!-- 对话流 -->
           <div class="ws-chat">
             <div class="flex justify-end">
-              <div class="max-w-[80%] px-3 py-2 rounded-2xl rounded-br-sm
-                          bg-cyan-500/15 border border-cyan-500/25 text-sm text-white/85
-                          whitespace-pre-wrap">{{ maskPaths(t.prompt) || '(无文本)' }}</div>
+              <div class="ws-user-msg">{{ maskPaths(t.prompt) || '(无文本)' }}</div>
             </div>
             <div class="flex justify-start">
               <div v-if="t.reply" class="max-w-[85%] px-3 py-2 rounded-2xl rounded-bl-sm
@@ -369,13 +389,14 @@
                     ? '(本轮未产生正文)' : '执行中…' }}
               </div>
             </div>
-            <div v-if="t.follow_ups_queued" class="text-[10px] text-amber-400/60 pl-1">
+            <div v-if="t.follow_ups_queued" class="tc-queued-note">
               ↳ {{ t.follow_ups_queued }} 条跟进指令排队中,将自动续发
             </div>
           </div>
         </div>
       </div>
     </div>
+    </template>
     <!-- P1-D: 有界两阶段编排流水线弹窗（最多 2 步，人工拍板，绝不死循环） -->
     <Teleport to="body">
     <div v-if="pipeOpen" class="pipe-mask" @click.self="pipeOpen = false">
@@ -437,6 +458,7 @@
       </div>
     </div>
     </Teleport>
+    <TaskPlannerModal :open="planOpen" @close="planOpen = false" @changed="load()" />
   </div>
 </template>
 
@@ -447,6 +469,10 @@ import PageHeader from '../components/PageHeader.vue'
 import InlineNotice from '../components/InlineNotice.vue'
 import SkeletonBlock from '../components/SkeletonBlock.vue'
 import MenuPicker from '../components/MenuPicker.vue'
+import TaskPlannerModal from '../components/TaskPlannerModal.vue'
+import FirstTaskGuide from '../components/FirstTaskGuide.vue'
+import Needs from './Needs.vue'
+import { hasFirstAid, firstRunGuide } from '../utils/firstAid.js'
 import { api } from '../api.js'
 import { toast, showError, confirmAction } from '../feedback.js'
 import { track, errorCode } from '../analytics.js'
@@ -460,7 +486,7 @@ import { maskPaths } from '../utils/text.js'
 const tabs = [
   { key: 'confirm', label: '待确认' },
   { key: 'running', label: '进行中' },
-  { key: 'action', label: '需处理' },
+  { key: 'action', label: '需要你' },
   { key: 'paused', label: '已暂停' },
   { key: 'done', label: '历史' },
 ]
@@ -468,6 +494,7 @@ const cur = ref('confirm')
 let userPickedTab = false
 function pickTab(key) {
   userPickedTab = true
+  if (key === 'action' && cur.value !== 'action') track('task_action', { action: 'view_needs', result: 'ok' })
   cur.value = key
 }
 const tasks = ref([])
@@ -477,6 +504,17 @@ const pendingOpen = ref('')
 const loading = ref(true)
 const error = ref('')
 const search = ref('')
+const workspaces = ref([])
+const wsFilter = ref('')
+function wsNameOf(wid) {
+  const w = workspaces.value.find(x => x.id === wid)
+  return (w && w.name) || String(wid || '')
+}
+function loadWorkspaces() {
+  api.workspaces().then(r => {
+    workspaces.value = (r && r.ok !== false && Array.isArray(r.items)) ? r.items : []
+  }).catch(() => { workspaces.value = [] })
+}
 const copiedId = ref('')
 const fuText = ref({})
 const fuBusy = ref({})
@@ -491,9 +529,12 @@ const planBusy = ref({})
 const budgetForms = ref({})
 const scheduleForms = ref({})
 const kbIndex = ref(-1)
+// NF-12 首单引导（空态）：新用户没有任务时给出「装应用→发任务→看进度」闭环
+const firstRunGuideData = firstRunGuide()
 
 // P1-D: 编排流水线弹窗状态
 const pipeOpen = ref(false)
+const planOpen = ref(false)
 const pipeBusy = ref(false)
 const pipeErr = ref('')
 const pipeList = ref([])
@@ -626,6 +667,18 @@ function onKbKey(e) {
   }
 }
 watch([cur, search], () => { kbIndex.value = -1 })
+// 同一路由上 ?tab= 变化不会重新挂载: 旧链接重定向(#/needs)、命令面板或侧栏切换时同步页内视图
+watch(() => route.query.tab, (t) => {
+  const k = String(t || '')
+  if (tabs.some(x => x.key === k)) {
+    if (k === 'action' && cur.value !== 'action') track('task_action', { action: 'view_needs', result: 'ok' })
+    userPickedTab = true
+    cur.value = k
+  } else {
+    userPickedTab = false
+    cur.value = 'confirm'
+  }
+})
 onMounted(() => {
   const tab = String(route.query.tab || '')
   if (tabs.some(t => t.key === tab)) {
@@ -634,9 +687,12 @@ onMounted(() => {
   }
   pendingOpen.value = String(route.query.open || '')
   load()
+  loadWorkspaces()
   loadAgents()
   startPolling()
   window.addEventListener('keydown', onKbKey)
+  if (String(route.query.pipeline || '') === '1') openPipelines()
+  if (String(route.query.plan || '') === '1') planOpen.value = true
 })
 onUnmounted(() => {
   stopPolling()
@@ -952,6 +1008,25 @@ function errorActions(t) {
   }
   return [{ action: 'copy_diag', label: '复制诊断', primary: true }]
 }
+// NF-12 故障自愈：仅对终态失败且未进入「需处理」条的任务补一条紧凑「怎么处理」。
+// 已有 error_actions 时组件只显示原因+步骤（不重复按钮），无错误动作时显示主/次按钮。
+function showFirstAid(t) {
+  if (!t) return false
+  if ((t.lifecycle || 'open') === 'closed') return false
+  if (needsAction(t)) return false
+  if (t.status !== 'failed') return false
+  return hasFirstAid(t)
+}
+function onFirstAidAction(t, kind, meta = {}) {
+  if (!t) return
+  // 次按钮与主按钮共用 action 事件，附带 { secondary: true } 标记；两者动作语义一致处理。
+  if (kind === 'copy-diag' || kind === 'copy_diag') { doCopyDiagnostic(t); return }
+  if (kind === 'retry') { doRedeliver(t); return }
+  if (kind === 'open-agents' || kind === 'open-login') { router.push('/agents'); return }
+  if (kind === 'open-settings') { router.push('/settings'); return }
+  if (kind === 'confirm' || kind === 'answer') { router.push('/tasks/' + t.task_id); return }
+  if (meta && meta.secondary) { doCopyDiagnostic(t); return }
+}
 async function doCopyDiagnostic(t) {
   try {
     const r = await api.taskDiagnostic(t.task_id)
@@ -1060,6 +1135,9 @@ const filtered = computed(() => {
   else
     base = tasks.value.filter(t => ((t.lifecycle || 'open') === 'closed'
       || ['done', 'failed', 'cancelled'].includes(t.status)) && !needsAction(t))
+  if (wsFilter.value) {
+    base = base.filter(t => (((t.meta && t.meta.workspace_id) || t.workspace_id || '')) === wsFilter.value)
+  }
   const q = search.value.trim().toLowerCase()
   if (!q) return base
   const words = q.split(/\s+/).filter(Boolean)
@@ -1229,13 +1307,6 @@ function taskTitle(t) {
   s = s.replace(/^(用|让)\s*\S+\s*(回答|执行)[:：]\s*/i, '')
   s = s.split('\n')[0]
   return s.length > 30 ? s.slice(0, 30) + '…' : (s || t.task_id)
-}
-function statusColor(s) {
-  if (s === 'done') return 'text-emerald-400'
-  if (s === 'failed') return 'text-red-400'
-  if (['running','awaiting_input'].includes(s)) return 'text-cyan-400'
-  if (s === 'paused') return 'text-amber-400'
-  return 'text-white/40'
 }
 // 统一格式化层(fmt.js): 页面不再自写时间/时长/数字口径
 function fmtTs(ts) {
@@ -2097,13 +2168,57 @@ async function load(silent = false) {
 }
 .composer-msg.ok { color: var(--ok); }
 .composer-msg.bad { color: var(--bad); }
+/* 极简页签与页头操作: 统一中性色，不再使用旧青色 */
+.tc-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.tc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--t), color var(--t);
+}
+.tc-tab span { font-size: 10.5px; color: var(--fg-faint); }
+.tc-tab:hover { background: var(--bg-hover); color: var(--fg); }
+.tc-tab.on { background: var(--bg-active); color: var(--fg); font-weight: 500; }
+.tc-tab.on span { color: var(--fg-muted); }
+.tc-refresh { margin-left: auto; }
+.tc-hbtn {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tc-hbtn:hover { background: var(--bg-hover); color: var(--fg); }
+.tc-hbtn.primary { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 /* beta.2 Round1: 任务搜索 + 对话记录 */
 .tc-tools {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 .tc-search {
   position: relative;
@@ -2142,11 +2257,26 @@ async function load(silent = false) {
 }
 .tc-search-x:hover { color: var(--fg); background: var(--bg-hover); }
 .tc-search-meta { font-size: 11px; color: var(--fg-faint); }
+.ws-filter { font-size: 12px; padding: 4px 8px; border: 1px solid var(--border-faint, #d0d7de); border-radius: 6px; background: var(--bg-card, transparent); color: inherit; }
+.ws-chip { font-size: 10.5px; }
+.tc-more { color: var(--fg-faint); }
+.tc-err-code { color: var(--bad); }
+.tc-queued-note { font-size: 10px; color: var(--warn); padding-left: 4px; }
 .tc-kb-hint {
   margin-left: auto;
   font-size: 10.5px;
   color: var(--fg-faint);
   white-space: nowrap;
+}
+.ws-user-msg {
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  font-size: 12px;
+  color: var(--fg);
+  white-space: pre-wrap;
 }
 .ws-conv {
   border: 1px solid var(--border-faint);
@@ -2220,21 +2350,8 @@ async function load(silent = false) {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 48px 24px;
+  padding: 56px 24px;
   text-align: center;
-}
-.empty-mark {
-  width: 42px;
-  height: 42px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 4px;
-  border-radius: 12px;
-  color: var(--accent);
-  background: var(--accent-fill);
-  border: 1px solid var(--accent-line);
-  font-size: 17px;
 }
 .empty-state b {
   font-size: 14px;
@@ -2276,6 +2393,13 @@ async function load(silent = false) {
 .empty-ghost:hover {
   color: var(--fg);
   border-color: var(--border-strong);
+}
+/* NF-12 首单引导：空态里左对齐、限宽居中，不干扰其它空态按钮 */
+.ftg-empty {
+  max-width: 480px;
+  width: 100%;
+  margin: 0 auto;
+  text-align: left;
 }
 
 /* P1-D: 有界编排流水线弹窗（自动适配亮/暗主题） */
@@ -2340,4 +2464,85 @@ async function load(silent = false) {
 }
 .pipe-verdict.APPROVE { color: var(--ok); border-color: var(--ok); }
 .pipe-verdict.REVISE { color: var(--warn); border-color: var(--warn); }
+
+/* 2026-12-28 小屏任务卡：标题/元信息/待处理提示换行，操作按钮不再浮在内容上 */
+.tc-confirm-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+@media (max-width: 720px) {
+  .task-card {
+    display: flex;
+    flex-direction: column;
+    padding: 11px 12px;
+  }
+  .tc-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px 8px;
+  }
+  .tc-title {
+    flex: 1 1 120px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
+  }
+  .tc-confirm-ops {
+    order: 2;
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+  .tc-meta {
+    order: 3;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    line-height: 1.6;
+  }
+  .tc-need {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 5px 8px;
+  }
+  .tc-need-text {
+    order: 3;
+    flex: 1 1 100%;
+    white-space: normal;
+    line-height: 1.55;
+  }
+  .tc-need-guide {
+    order: 1;
+    margin-left: auto;
+    text-align: right;
+  }
+  .tc-need-ops {
+    order: 4;
+    width: 100%;
+    margin-top: 2px;
+  }
+  .tc-need > .tc-partial { order: 5; width: 100%; }
+  .tc-follow { flex-wrap: wrap; }
+  .tc-follow-input { min-width: 0; flex: 1 1 140px; }
+  .tc-ops {
+    position: static;
+    order: 99;
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    margin-top: 8px;
+  }
+  .tc-need, .tc-opts, .tc-sub, .tc-id, .tc-follow, .tc-handoff,
+  .tc-full, .ws, .tc-partial { order: 1; }
+  .tc-sub { white-space: normal; overflow-wrap: anywhere; }
+  .ws { padding: 10px; }
+  .ws-head { flex-wrap: wrap; }
+  .tc-tabs { gap: 2px; margin-bottom: 10px; }
+  .tc-tab { height: 26px; padding: 0 7px; }
+  .tc-tools { margin-bottom: 10px; }
+  .tc-kb-hint { display: none; }
+  .tc-search { min-width: 0; max-width: none; }
+}
 </style>

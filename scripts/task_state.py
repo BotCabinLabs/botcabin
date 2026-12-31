@@ -166,7 +166,10 @@ def _synchronized(fn):
 QUEUED = "queued"
 DISPATCHING = "dispatching"
 RUNNING = "running"
-AWAITING_INPUT = "awaiting_input"  # WB 回复并停等下一指令(Run-to-Done 回合完成)
+# Run-to-Done 回合已完成并停在原会话等待用户后续指令（标签「等你回复」）。
+# 注意：它表示「本回合已结束、可续聊」，不是「执行体反问你、必须你回答才能继续」；
+# 后者由 meta.needs_action / fork_pending / attention 字段表达，切勿混用。
+AWAITING_INPUT = "awaiting_input"
 DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"

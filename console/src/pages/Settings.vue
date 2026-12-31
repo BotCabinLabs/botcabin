@@ -2,7 +2,35 @@
   <div class="page">
     <PageHeader icon="sliders" eyebrow="System · 设置"
                 title="设置"
-                subtitle="默认直接用控制台 / MCP 入口；需要语音时再接入小智设备（可选）。" />
+                :subtitle="view === 'diag' ? '环境、依赖与近 24 小时异常的一键体检。' : '语言、启动、隐私与接入；语音设备可选。'" />
+
+    <!-- 诊断并入设置：同一页内切换，不再单独占侧栏 -->
+    <div class="view-tabs" role="tablist" aria-label="设置视图">
+      <button type="button" role="tab" class="view-tab" :class="{ on: view !== 'diag' }"
+              :aria-selected="view !== 'diag'" @click="setView('')">设置</button>
+      <button type="button" role="tab" class="view-tab" :class="{ on: view === 'diag' }"
+              :aria-selected="view === 'diag'" @click="setView('diag')">诊断</button>
+    </div>
+
+    <Diag v-if="view === 'diag'" embedded />
+    <template v-else>
+
+    <!-- ===== 界面语言 ===== -->
+    <section class="panel lang-panel">
+      <div class="panel-head">
+        <div class="ph-l">
+          <span class="panel-title">界面语言</span>
+          <span class="count">{{ locale === 'en-US' ? 'English' : '简体中文' }}</span>
+        </div>
+        <span class="panel-link" style="cursor: default">即时生效 · 跟随系统</span>
+      </div>
+      <div class="panel-body lang-row">
+        <button type="button" class="lang-btn" :class="{ on: locale === 'zh-CN' }"
+                @click="setLocale('zh-CN')">简体中文</button>
+        <button type="button" class="lang-btn" :class="{ on: locale === 'en-US' }"
+                @click="setLocale('en-US')">English</button>
+      </div>
+    </section>
 
     <!-- ===== 启动选项(可选, 默认关闭): 开机自启/后台守护都由用户开关 ===== -->
     <section class="panel boot-panel">
@@ -16,10 +44,7 @@
       <div class="panel-body boot-row">
         <div class="boot-text">
           <b>开机自动启动 BotCabin</b>
-          <p>
-            开启后随 Windows 启动后台控制台与签到调度；已接入小智语音时同时启动语音服务。
-            关闭后重启电脑不会自动运行，需要时手动打开即可。不会替其它执行体设置开机自启。
-          </p>
+          <p>随 Windows 启动后台控制台与签到调度；随时可关。</p>
         </div>
         <button type="button" class="set-switch" role="switch"
                 :aria-checked="autoOn" :aria-label="'开机自动启动 BotCabin'"
@@ -27,17 +52,28 @@
           <span class="set-knob" aria-hidden="true"></span>
         </button>
       </div>
+      <div class="panel-body boot-row">
+        <div class="boot-text">
+          <b>关闭窗口后驻留托盘</b>
+          <p>点 × 只是缩到托盘，签到与周期任务继续在后台跑；托盘右键「退出」才完全退出。</p>
+        </div>
+        <button type="button" class="set-switch" role="switch"
+                :aria-checked="trayOn" aria-label="关闭窗口后驻留托盘"
+                :disabled="!!ops.tray" @click="doTray(!trayOn)">
+          <span class="set-knob" aria-hidden="true"></span>
+        </button>
+      </div>
     </section>
 
-    <!-- ===== 接入向导 ===== -->
-    <section class="panel wizard">
-      <div class="panel-head">
-        <div class="ph-l">
+    <!-- ===== 接入向导（默认折叠，避免设置首屏被长步骤占满） ===== -->
+    <details class="panel wizard">
+      <summary class="panel-head">
+        <span class="ph-l">
           <span class="panel-title">接入向导</span>
           <span class="count">{{ doneSteps }}/{{ needSteps }}</span>
-        </div>
-        <span class="panel-link" style="cursor: default">按你的入口走，每步 1 分钟内</span>
-      </div>
+        </span>
+        <span class="panel-link">按你的入口走，每步 1 分钟内</span>
+      </summary>
       <div class="panel-body">
 
         <!-- 入口二选一: 产品不绑定任何硬件。默认是插排本身(控制台/MCP),
@@ -187,14 +223,14 @@
           </div>
         </div>
       </div>
-    </section>
+    </details>
 
     <!-- ===== 首次使用与帮助(beta.2) ===== -->
     <section class="panel first-help">
       <div class="panel-body first-help-body">
         <div>
           <b>第一次使用 / 想重新看引导</b>
-          <p>重新检查本机环境与已安装的 AI 应用，或打开帮助与常见失败处理。</p>
+          <p>重新检查本机环境与 AI 应用，或查看帮助。</p>
         </div>
         <div class="first-help-ops">
           <button class="btn-p" :disabled="ops.rerun" title="重新运行新手引导"
@@ -205,14 +241,14 @@
       </div>
     </section>
 
-    <!-- ===== 高级状态 ===== -->
-    <section class="panel adv">
-      <div class="panel-head">
-        <div class="ph-l">
+    <!-- ===== 高级状态（默认折叠） ===== -->
+    <details class="panel adv">
+      <summary class="panel-head">
+        <span class="ph-l">
           <span class="panel-title">本机接入状态</span>
-        </div>
-        <span class="panel-link" style="cursor: default">只读状态</span>
-      </div>
+        </span>
+        <span class="panel-link">只读状态 · 自检</span>
+      </summary>
       <div class="panel-body">
         <div class="kv"><span>当前接入地址</span><code>{{ st.endpoint || '未配置（控制台 / MCP 入口不受影响）' }}</code></div>
         <div class="kv"><span>账号服务</span><code>{{ st.store_server || '—' }}</code></div>
@@ -231,37 +267,40 @@
           </div>
         </div>
       </div>
-    </section>
+    </details>
 
-    <!-- ===== 隐私与失败统计(beta.3 B3-02): 默认仅本地, 不上传任务内容 ===== -->
+    <!-- ===== 隐私与匿名统计: 默认仅本地；开启后只发送白名单脱敏事件 ===== -->
     <section class="panel boot-panel">
       <div class="panel-head">
         <div class="ph-l">
-          <span class="panel-title">隐私与失败统计</span>
-          <span class="count">{{ ledger.total || 0 }} 条本地记录</span>
+          <span class="panel-title">隐私与匿名统计</span>
+          <span class="count">{{ ledger.total || 0 }} 条本地失败记录</span>
         </div>
         <span class="panel-link" style="cursor: default">默认关闭 · 不含任务正文</span>
       </div>
       <div class="panel-body boot-row">
         <div class="boot-text">
-          <b>匿名失败统计（仅白名单错误码）</b>
-          <p>
-            本地失败账本只记录错误码、阶段、耗时区间等脱敏字段，不保存任务正文、回复、路径或令牌。
-            默认关闭，不发送任何数据；开启后会每 5 分钟批量发送白名单事件到官网端点（不含正文/路径/令牌/原始 IP），
-            关闭立即停止并清空待发送队列。
-          </p>
+          <b>匿名产品改进统计（行为事件 + 失败错误码）</b>
+          <p>只发送页面访问、模型选择、任务动作等枚举/分桶事件与错误码；不含提示词、路径、令牌。</p>
+          <details class="more-detail">
+            <summary>详情</summary>
+            <p>
+              默认关闭，不发送任何数据；开启后每 5 分钟批量发送到官网统计端点（不记录原始 IP），
+              关闭立即停止并清空待发送队列。失败记录只含错误码/阶段/耗时区间。
+            </p>
+          </details>
           <p v-if="ledgerError" class="pair-msg bad">{{ ledgerError }}</p>
         </div>
         <button type="button" class="set-switch" role="switch"
-                :aria-checked="ledgerUpload" aria-label="匿名失败统计（当前仅本地）"
+                :aria-checked="ledgerUpload" aria-label="匿名产品改进统计（当前仅本地）"
                 :disabled="!!ops.ledger" @click="doLedgerUpload(!ledgerUpload)">
           <span class="set-knob" aria-hidden="true"></span>
         </button>
       </div>
       <div class="panel-body adv-actions">
         <button type="button" class="btn-p"
-                :disabled="!!ops.ledger || !ledgerUpload || !(ledger.pending_upload)"
-                title="立即同步待上报的匿名失败统计"
+                :disabled="!!ops.ledger || !ledgerUpload || !((ledger.pending_upload || 0) + (ledger.semantic_pending_upload || 0))"
+                title="立即同步待上报的匿名统计"
                 @click="doFlushLedger">
           {{ ops.ledger === 'flush' ? '同步中…' : '立即同步' }}
         </button>
@@ -269,7 +308,7 @@
                 title="清空保存在本机的失败记录"
                 @click="doClearLedger">清空记录</button>
         <span class="panel-link" style="cursor: default">
-          待上报 {{ ledger.pending_upload || 0 }} 条 · 记录保存在本机 data/failure_ledger.jsonl
+          待上报 {{ (ledger.pending_upload || 0) + (ledger.semantic_pending_upload || 0) }} 条 · 记录保存在本机 data/failure_ledger.jsonl 与 data/client_events.jsonl
         </span>
       </div>
     </section>
@@ -282,6 +321,7 @@
 
     <!-- ===== 远程接入(2026-12-14): 令牌主体 / 限额 / 审计(仅本机操作) ===== -->
     <RemoteAccessPanel />
+    </template>
   </div>
 </template>
 
@@ -289,18 +329,26 @@
 // v3(2026-12-05): 双入口向导 —— 小智语音只是入口之一; 无设备用户走
 // 控制台/MCP/手动接入点, 不再被"需要设备"挡住。
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import UpdatePanel from '../components/UpdatePanel.vue'
 import RemoteAccessPanel from '../components/RemoteAccessPanel.vue'
 import PrivacyFirewallPanel from '../components/PrivacyFirewallPanel.vue'
+import Diag from './Diag.vue'
 import { api } from '../api.js'
+import { locale, setLocale } from '../i18n.js'
 import { agentPhase } from '../utils/agentStatus.js'
 import { overview } from '../utils/overviewStore.js'
 import { toast, showError, confirmAction } from '../feedback.js'
 import { explainError, serverError } from '../utils/errors.js'
 
 const router = useRouter()
+const route = useRoute()
+// 页内视图：'' = 设置，'diag' = 诊断（/diag 重定向到这里）
+const view = computed(() => (String(route.query.view || '') === 'diag' ? 'diag' : ''))
+function setView(v) {
+  router.replace({ path: '/settings', query: v ? { view: v } : {} })
+}
 const st = ref({})
 // 2026-12-13 架构归位: 插排本身(控制台/MCP)才是默认心智, 小智是**可选入口**。
 // 以前默认 'xiaozhi' 且"已配对就自动落到小智", 让用户以为产品是小智配套工具。
@@ -310,6 +358,35 @@ const pairCode = ref('')
 const pairMsg = ref('')
 const pairOk = ref(false)
 const autoOn = ref(false)
+// 关窗驻留托盘：桌面壳点 × 时读 data/shell_prefs.json（默认开启）
+const trayOn = ref(true)
+async function loadShellPrefs() {
+  try {
+    const r = await api.shellPrefs()
+    if (r && r.ok !== false && r.prefs && typeof r.prefs.close_to_tray === 'boolean') {
+      trayOn.value = r.prefs.close_to_tray
+    }
+  } catch { /* 读取失败保持默认，不影响其它设置 */ }
+}
+async function doTray(enabled) {
+  if (ops.value.tray) return
+  const previous = trayOn.value
+  trayOn.value = enabled
+  ops.value = { ...ops.value, tray: true }
+  try {
+    const r = await api.shellPrefsSet({ close_to_tray: enabled })
+    if (r && r.ok === false) throw new Error(r.message || '设置没有生效')
+    if (r && r.prefs && typeof r.prefs.close_to_tray === 'boolean') trayOn.value = r.prefs.close_to_tray
+    toast(enabled ? '关窗后将驻留托盘' : '关窗后将直接退出', 'success')
+  } catch (e) {
+    trayOn.value = previous
+    showError({ ...explainError(e, '驻留托盘设置失败'), retry: () => doTray(enabled) })
+  } finally {
+    const next = { ...ops.value }
+    delete next.tray
+    ops.value = next
+  }
+}
 // beta.4 G3: 执行体/任务状态复用壳层唯一概览源，设置页不再自拉重接口
 const agentReady = computed(() =>
   (overview.agents || []).filter(a => agentPhase(a) === 'ready').length)
@@ -438,8 +515,8 @@ async function doLedgerUpload(enabled) {
     if (r && r.ok === false) throw new Error(r.message || '偏好没有保存')
     ledgerUpload.value = !!(r && r.anonymous_upload)
     toast(enabled
-      ? '已开启匿名失败统计：仅发送白名单脱敏事件'
-      : '已关闭匿名失败统计，待发送队列已清空', 'success')
+      ? '已开启匿名产品改进统计：仅发送白名单脱敏事件'
+      : '已关闭匿名产品改进统计，待发送队列已清空', 'success')
     await loadLedger()
   } catch (e) {
     ledgerUpload.value = previous
@@ -466,7 +543,7 @@ async function doFlushLedger() {
       })
     } else {
       const sent = (r && r.result && r.result.sent) || 0
-      toast(`已发送 ${sent} 条匿名失败事件`, 'success')
+      toast(`已发送 ${sent} 条匿名统计事件`, 'success')
     }
     await loadLedger()
   } catch (e) {
@@ -602,6 +679,7 @@ async function doVerify() {
 onMounted(() => {
   try { epInput.value = '' } catch {}
   load()
+  loadShellPrefs()
   timer = setInterval(() => { if (!document.hidden) refreshStatus() }, 60000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
@@ -613,6 +691,29 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .first-help {
   max-width: 780px;
 }
+.view-tabs { display: inline-flex; align-self: flex-start; gap: 2px; padding: 3px; margin-bottom: 12px; border: 1px solid var(--border-faint); border-radius: 10px; background: var(--bg-elev); }
+.view-tab { border: 0; background: transparent; color: var(--fg-muted); font-size: 12.5px; padding: 5px 14px; border-radius: 8px; cursor: pointer; }
+.view-tab:hover { color: var(--fg); background: var(--bg-hover); }
+.view-tab.on { background: var(--bg-active); color: var(--fg); font-weight: 600; }
+.more-detail { margin-top: 4px; }
+.more-detail summary { cursor: pointer; font-size: 11.5px; color: var(--fg-dim); }
+.more-detail[open] summary { margin-bottom: 4px; }
+.more-detail p { margin: 0; font-size: 11.5px; line-height: 1.6; color: var(--fg-dim); }
+.lang-panel { max-width: 780px; margin-bottom: 12px; }
+.lang-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lang-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-faint);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.lang-btn:hover { border-color: var(--border-strong); color: var(--fg); }
+.lang-btn.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .first-help { margin-bottom: 14px; }
 .first-help-body {
   display: flex;
@@ -849,6 +950,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.adv-actions .btn-p { white-space: nowrap; }
+.adv-actions .panel-link {
+  flex: 1 1 100%;
+  line-height: 1.6;
+  white-space: normal;
 }
 .verify-list {
   margin-top: 10px;
@@ -932,4 +1040,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   background: var(--accent);
 }
 .set-switch:disabled { opacity: .5; cursor: default; }
+.wizard > summary, .adv > summary { cursor: pointer; list-style: none; }
+.wizard > summary::-webkit-details-marker, .adv > summary::-webkit-details-marker { display: none; }
+.wizard > summary .panel-link::after, .adv > summary .panel-link::after { content: " ▸"; }
+.wizard[open] > summary .panel-link::after, .adv[open] > summary .panel-link::after { content: " ▾"; }
 </style>

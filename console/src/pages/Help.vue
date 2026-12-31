@@ -22,9 +22,8 @@
           <div>
             <b>准备好一个 AI 应用</b>
             <p>
-              在电脑上安装并打开 WorkBuddy、CodeBuddy、Trae CN、千问办公、豆包、豆包工作，
-              或者 DeepSeek Harness、OpenCode 等已支持执行体中的一个，
-              在应用里登录你自己的账号。BotCabin 不会代你登录，也不保存账号密码。
+              安装并打开任一已支持的 AI 应用（WorkBuddy、CodeBuddy、Trae CN、千问办公、豆包等），在应用里登录自己的账号。
+              BotCabin 不代你登录，也不保存密码。
             </p>
             <router-link to="/agents" class="hp-link">去执行体页查看与扫描 →</router-link>
           </div>
@@ -34,8 +33,7 @@
           <div>
             <b>在 BotCabin 里确认它已启用</b>
             <p>
-              执行体页会显示每个应用的运行状态。把你要用的应用打开并勾选「参与路由」，
-              需要时可在「新手引导」里把它设为默认执行体。
+              执行体页会显示每个应用的运行状态。打开要用的应用并勾选「参与路由」即可。
             </p>
           </div>
         </div>
@@ -44,9 +42,8 @@
           <div>
             <b>回首页发第一个任务</b>
             <p>
-              在首页输入框描述任务，Enter 发送；也可以在输入框里指定执行体（输入 @ 可快速指定）、模型、推理档、技能或附件。
-              模型与推理档按执行体实际能力显示（含豆包工作、DeepSeek Harness 与 OpenCode），选完才会用于这一单。
-              完成后结果会出现在任务中心和首页「最近结果」。
+              在首页输入框描述任务，Enter 发送；可用 <code>@</code> 指定执行体，并在输入框里选模型、推理档、技能或附件。
+              结果会出现在任务中心和首页「最近结果」。
             </p>
             <router-link to="/home" class="hp-link">去首页发任务 →</router-link>
           </div>
@@ -60,6 +57,15 @@
         <div class="ph-l"><span class="panel-title">输入语法与快捷键</span></div>
       </div>
       <div class="panel-body hp-keys">
+        <div class="hp-key-row">
+          <span class="hp-kbd">Ctrl K</span>
+          <div>
+            <b>全局搜索与命令</b>
+            <p>按 <span class="hp-kbd">Ctrl</span> + <span class="hp-kbd">K</span>（macOS 为 <span class="hp-kbd">⌘</span> + <span class="hp-kbd">K</span>）或点侧栏「搜索」，
+              快速搜索页面、任务、执行体、模板与最近计划；<span class="hp-kbd">↑</span><span class="hp-kbd">↓</span> 选择，
+              <span class="hp-kbd">Enter</span> 打开，<span class="hp-kbd">Esc</span> 关闭。</p>
+          </div>
+        </div>
         <div class="hp-key-row">
           <span class="hp-kbd">@</span>
           <div>
@@ -113,9 +119,9 @@
           <div>
             <b>多执行体：复核 / 接力 / 对比（任务跟进页）</b>
             <p>打开已完成的任务，点输入框上方的「＋ 多执行体」，选一个其他执行体：
-              <strong>复核</strong>让它只读检查当前结果是否满足原任务（不改文件、不改变结论）；
-              <strong>接力</strong>把当前任务上下文交给它继续；<strong>对比</strong>把同一问题串行发给两个执行体各答一次，
-              再点「采用此答」选定继续用的结论。不需要先配置任务类型或角色：当前任务就是作者，所选执行体就是复核者。默认对比会附带当前任务上下文，可在面板里取消勾选。</p>
+              <strong>复核</strong>让它只读检查当前结果是否满足原任务；
+              <strong>接力</strong>把当前任务上下文交给它继续；<strong>对比</strong>让两个执行体各答一次，再点「采用此答」选定结论。
+              当前任务就是作者，所选执行体就是复核者，不需要先配置角色。</p>
           </div>
         </div>
       </div>
@@ -142,13 +148,11 @@
       </div>
       <div class="panel-body hp-privacy">
         <p>
-          BotCabin 在本机运行，扫描和任务默认只留在这台电脑。站内反馈不会自动上传任何内容：
-          点「反馈建议」后，你可以复制一段<strong>已脱敏</strong>的诊断摘要
-          （仅版本、系统、启用的执行体名称、任务总数和错误码）连同描述，自行粘贴到 GitHub issue。
+          BotCabin 在本机运行，扫描和任务默认只留在这台电脑。站内反馈不会自动上传：
+          点「反馈建议」会生成一段<strong>已脱敏</strong>的诊断摘要（版本、系统、执行体名称、任务总数、错误码），由你自行提交。
         </p>
         <p>
-          请不要在反馈里填写密码、配对信息、任务内容、私人文件路径或截图中的敏感信息。
-          需要清理本地数据或排查环境时，可以先到诊断页体检。
+          请不要在反馈里填写密码、任务内容或私人路径；清理数据或排查环境可到「设置 → 诊断」。
         </p>
         <div class="hp-actions">
           <button type="button" class="hp-btn primary" @click="openFeedback">反馈问题</button>
@@ -274,8 +278,7 @@ function openFeedback() {
 .hp-btn.primary:hover { background: var(--accent-hover); color: var(--on-accent); }
 .hp-panel { margin-bottom: 14px; transition: border-color .2s, box-shadow .2s; }
 .hp-panel.is-hit {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-fill);
+  border-color: var(--accent-line);
 }
 .hp-step { display: flex; gap: 11px; padding: 10px 0; border-bottom: 1px solid var(--border-faint); }
 .hp-step:last-child { border-bottom: 0; padding-bottom: 0; }

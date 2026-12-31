@@ -30,32 +30,127 @@
       />
     </section>
 
+    <!-- beta.5 增补 #4: 趋势与执行体健康 -->
+    <section class="panel health-panel" aria-label="趋势与执行体健康">
+      <div class="panel-head">
+        <div class="ph-l">
+          <span class="panel-title">趋势与执行体健康</span>
+          <span class="count">近 {{ insDays }} 天</span>
+        </div>
+        <div class="hab-range" role="group" aria-label="洞察时间范围">
+          <button v-for="d in [7, 14, 30]" :key="d" type="button"
+                  class="hab-btn" :class="{ on: insDays === d }"
+                  @click="setInsDays(d)">{{ d }} 天</button>
+        </div>
+      </div>
+      <div class="panel-body health-body">
+        <InlineNotice v-if="insError" type="error" title="趋势数据加载失败"
+                      :message="insError" action-text="重试" @action="loadTrends" />
+        <div v-else-if="insLoading && !trends" class="ins-muted">正在汇总趋势…</div>
+        <template v-else-if="trends">
+          <div class="health-grid">
+            <div class="trend-block">
+              <div class="trend-head">
+                <span>任务趋势</span>
+                <small>完成 {{ trends.summary.done }} · 失败 {{ trends.summary.failed }}</small>
+              </div>
+              <div v-if="(trends.series || []).length" class="trend-bars">
+                <div v-for="d in trends.series" :key="d.full_date" class="trend-col"
+                     :title="`${d.full_date}: ${d.total} 单 · 完成 ${d.done} · 失败 ${d.failed}`">
+                  <div class="trend-stack">
+                    <i class="seg done" :style="{ height: trendPct(d.done) + '%' }"></i>
+                    <i class="seg bad" :style="{ height: trendPct(d.failed) + '%' }"></i>
+                  </div>
+                  <span class="trend-lbl">{{ (d.date || '').slice(3) }}</span>
+                </div>
+              </div>
+              <div v-else class="ins-muted">窗口内暂无任务</div>
+            </div>
+            <div class="trend-block">
+              <div class="trend-head">
+                <span>消耗趋势</span>
+                <small>仅统计可计量 credits</small>
+              </div>
+              <div v-if="(trends.series || []).length" class="trend-bars">
+                <div v-for="d in trends.series" :key="'c-' + d.full_date" class="trend-col"
+                     :title="`${d.full_date}: ${d.credits} credits (${d.credit_n} 单)`">
+                  <div class="trend-stack">
+                    <i class="seg credit" :style="{ height: creditPct(d.credits) + '%' }"></i>
+                  </div>
+                  <span class="trend-lbl">{{ (d.date || '').slice(3) }}</span>
+                </div>
+              </div>
+              <div v-else class="ins-muted">窗口内暂无计量</div>
+            </div>
+            <div class="trend-block fail-block">
+              <div class="trend-head">
+                <span>失败原因 Top</span>
+                <small>窗口内</small>
+              </div>
+              <div v-if="(trends.failure_top || []).length" class="fail-list">
+                <div v-for="f in trends.failure_top" :key="f.code" class="fail-row">
+                  <span class="fail-lbl" :title="f.label">{{ f.label }}</span>
+                  <span class="fail-code mono">{{ f.code }}</span>
+                  <b>{{ f.count }}</b>
+                </div>
+              </div>
+              <div v-else class="ins-muted">窗口内没有失败记录</div>
+              <div class="ck-line">
+                签到 {{ trends.checkins.ok }}/{{ trends.checkins.total }} 成功 · 今日 {{ trends.checkins.today_ok }}/{{ trends.checkins.today_total }}
+              </div>
+            </div>
+          </div>
+          <div v-if="(trends.agents || []).length" class="agent-health">
+            <div class="trend-head">
+              <span>执行体健康</span>
+              <small>任务表现 · 错误账本 · 最近签到</small>
+            </div>
+            <div class="ah-grid">
+              <div v-for="a in trends.agents" :key="a.agent" class="ah-card">
+                <div class="ah-top">
+                  <b>{{ agentLabel(a.agent) }}</b>
+                  <span class="ah-dot" :class="healthTone(a)"></span>
+                </div>
+                <div class="ah-meta">
+                  <span>{{ a.tasks }} 单</span>
+                  <span v-if="a.success_rate != null">成功率 {{ a.success_rate }}%</span>
+                  <span v-else>暂无已完成任务</span>
+                </div>
+                <div class="ah-meta">
+                  <span>{{ a.health_code || '无错误账本记录' }}</span>
+                  <span v-if="a.watchdog_state">{{ a.watchdog_state }}</span>
+                </div>
+                <div class="ah-ck" :class="{ ok: a.checkin && a.checkin.ok, bad: a.checkin && !a.checkin.ok }">
+                  <template v-if="a.checkin">
+                    签到 {{ a.checkin.day }} · {{ a.checkin.ok ? (a.checkin.already ? '已签' : '成功') : '失败' }}
+                  </template>
+                  <template v-else>暂无签到记录</template>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </section>
+
     <div class="usage-grid">
       <!-- C5 筛选条(执行体/天数/关键字) + CSV 导出(D8) -->
       <section class="panel filter-panel">
-        <div class="flex gap-2 items-center flex-wrap text-sm">
-          <span class="text-white/40 text-xs">筛选</span>
-          <select v-model="fAgent" class="px-2 py-1 rounded-lg bg-white/5
-                   border border-white/10 text-white/75 outline-none
-                   focus:border-cyan-500/40 text-xs">
+        <div class="usage-filter">
+          <span class="uf-label">筛选</span>
+          <select v-model="fAgent" class="uf-input">
             <option value="">全部执行体</option>
             <option v-for="a in (usage.agents || [])" :key="a.agent"
                     :value="a.agent">{{ agentLabel(a.agent) }}</option>
           </select>
-          <select v-model.number="fDays" @change="reload"
-                  class="px-2 py-1 rounded-lg bg-white/5 border border-white/10
-                         text-white/75 outline-none focus:border-cyan-500/40 text-xs">
+          <select v-model.number="fDays" @change="reload" class="uf-input">
             <option :value="7">近 7 天</option>
             <option :value="14">近 14 天</option>
             <option :value="30">近 30 天</option>
           </select>
-          <input v-model="fKey" type="text" placeholder="关键字(模型/描述)…"
-                 class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10
-                        text-xs text-white/80 placeholder-white/25 outline-none
-                        focus:border-cyan-500/40 w-44" />
-          <button @click="exportCsv" class="ml-auto px-3 py-1 rounded-lg text-xs
-                   bg-cyan-500/10 text-cyan-400 border border-cyan-500/25
-                   hover:bg-cyan-500/20 transition-all">导出 CSV</button>
+          <input v-model="fKey" type="text" placeholder="关键字（模型 / 描述）…"
+                 class="uf-input uf-key" />
+          <button @click="exportCsv" class="uf-export">导出 CSV</button>
         </div>
       </section>
 
@@ -565,9 +660,62 @@ async function loadInsights() {
   }
 }
 
+// beta.5 增补 #4: 趋势 + 失败 Top + 执行体健康
+const trends = ref(null)
+const insLoading = ref(false)
+const insError = ref('')
+const insDays = ref(7)
+const trendMax = computed(() => {
+  const s = (trends.value && trends.value.series) || []
+  return Math.max(1, ...s.map(d => Number(d.done || 0) + Number(d.failed || 0)))
+})
+const creditMax = computed(() => {
+  const s = (trends.value && trends.value.series) || []
+  return Math.max(1, ...s.map(d => Number(d.credits || 0)))
+})
+function trendPct(n) {
+  const v = (Number(n) || 0) * 100 / trendMax.value
+  return v > 0 ? Math.max(3, Math.min(100, v)) : 0
+}
+function creditPct(n) {
+  const v = (Number(n) || 0) * 100 / creditMax.value
+  return v > 0 ? Math.max(3, Math.min(100, v)) : 0
+}
+function healthTone(a) {
+  const st = String(a.watchdog_state || '')
+  if (st === 'login' || st === 'error' || a.health_ok === false) return 'bad'
+  if (st === 'not_running' || st === 'no_cdp') return 'idle'
+  if (a.health_ok === true) return 'ok'
+  return 'idle'
+}
+async function loadTrends() {
+  if (insLoading.value) return
+  const d = insDays.value
+  insLoading.value = true
+  insError.value = ''
+  try {
+    const r = await api.insights(d)
+    if (!r || r.ok === false) throw new Error((r && r.message) || '加载失败')
+    if (d !== insDays.value) return
+    trends.value = r
+  } catch (e) {
+    if (d === insDays.value) {
+      insError.value = explainError(e, '趋势数据加载失败').message
+    }
+  } finally {
+    insLoading.value = false
+  }
+}
+function setInsDays(d) {
+  if (insDays.value === d) return
+  insDays.value = d
+  loadTrends()
+}
+
 onMounted(() => {
   reload()
   loadInsights()
+  loadTrends()
 })
 onUnmounted(() => { if (quotaTimer) clearTimeout(quotaTimer) })
 </script>
@@ -583,6 +731,38 @@ onUnmounted(() => { if (quotaTimer) clearTimeout(quotaTimer) })
 .quota-panel,
 .insights-panel {
   grid-column: 1 / -1;
+}
+.usage-filter {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 12px;
+}
+.uf-label { font-size: 11px; color: var(--fg-faint); }
+.uf-input {
+  height: 30px; padding: 0 9px; border: 1px solid var(--border-faint);
+  border-radius: 7px; background: transparent; color: var(--fg);
+  font: inherit; font-size: 12px; outline: none;
+}
+.uf-input:focus { border-color: var(--border-strong); }
+.uf-key { width: 210px; }
+.uf-key::placeholder { color: var(--fg-faint); }
+.uf-export {
+  margin-left: auto; height: 30px; padding: 0 8px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-dim); font: inherit; font-size: 12px;
+  cursor: pointer;
+}
+.uf-export:hover { color: var(--fg); background: var(--bg-hover); }
+.usage-tbl .tbl-head span {
+  font-family: var(--sans); font-size: 10.5px; font-weight: 400;
+  letter-spacing: 0.02em; color: var(--fg-faint);
+}
+.qw-grid { gap: 18px; }
+.qw-card {
+  border: 0; border-top: 1px solid var(--border-faint); border-radius: 0;
+  background: transparent; padding: 12px 0 0;
+}
+@media (max-width: 720px) {
+  .uf-key { width: 100%; }
+  .uf-export { margin-left: 0; }
 }
 @media (min-width: 1380px) {
   .usage-table {
@@ -631,6 +811,56 @@ onUnmounted(() => { if (quotaTimer) clearTimeout(quotaTimer) })
   text-decoration: underline;
 }
 .ins-muted { color: var(--fg-faint); }
+
+/* beta.5 增补 #4: 趋势与执行体健康 */
+.health-panel { grid-column: 1 / -1; margin-bottom: 12px; }
+.health-body { display: flex; flex-direction: column; gap: 12px; }
+.hab-range { display: inline-flex; gap: 4px; }
+.hab-btn {
+  border: 1px solid var(--border-faint); background: transparent; color: var(--fg-dim);
+  font: inherit; font-size: 11px; padding: 2px 8px; border-radius: 6px; cursor: pointer;
+}
+.hab-btn.on { color: var(--fg); border-color: var(--border-strong, var(--border-faint)); background: var(--bg-hover); }
+.health-grid { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 14px; }
+.trend-block { min-width: 0; }
+.trend-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+.trend-head > span { font-size: 12px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+.trend-head > small { font-size: 10.5px; color: var(--fg-faint); }
+.trend-bars { display: flex; align-items: flex-end; gap: 3px; height: 62px; }
+.trend-col { flex: 1 1 0; min-width: 2px; height: 100%; display: flex; flex-direction: column; gap: 3px; }
+.trend-stack { flex: 1; display: flex; flex-direction: column-reverse; justify-content: flex-start; gap: 1px; min-height: 0; }
+.trend-stack .seg { display: block; width: 100%; border-radius: 2px 2px 0 0; min-height: 0; }
+.trend-stack .seg.done { background: var(--accent); opacity: 0.72; }
+.trend-stack .seg.bad { background: var(--bad, #d14343); opacity: 0.78; }
+.trend-stack .seg.credit { background: var(--warn, #c98a2b); opacity: 0.7; }
+.trend-lbl { font-family: var(--mono); font-size: 8.5px; color: var(--fg-faint); text-align: center; white-space: nowrap; overflow: hidden; }
+.fail-list { display: flex; flex-direction: column; gap: 4px; }
+.fail-row { display: flex; align-items: baseline; gap: 6px; font-size: 11px; min-width: 0; }
+.fail-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-dim); }
+.fail-code { font-size: 9.5px; color: var(--fg-faint); flex: none; }
+.fail-row b { flex: none; font-variant-numeric: tabular-nums; color: var(--bad, #d14343); }
+.ck-line { margin-top: 8px; font-size: 11px; color: var(--fg-dim); }
+.agent-health { border-top: 1px solid var(--border-faint); padding-top: 10px; }
+.ah-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.ah-card { border: 1px solid var(--border-faint); border-radius: 9px; padding: 9px 11px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ah-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.ah-top b { font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ah-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--fg-faint); }
+.ah-dot.ok { background: var(--ok, #3a9b63); }
+.ah-dot.bad { background: var(--bad, #d14343); }
+.ah-dot.idle { background: var(--fg-faint); }
+.ah-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 10.5px; color: var(--fg-dim); }
+.ah-ck { font-size: 10.5px; color: var(--fg-faint); }
+.ah-ck.ok { color: var(--ok, #3a9b63); }
+.ah-ck.bad { color: var(--bad, #d14343); }
+@media (max-width: 980px) {
+  .health-grid { grid-template-columns: 1fr 1fr; }
+  .fail-block { grid-column: 1 / -1; }
+}
+@media (max-width: 620px) {
+  .health-grid { grid-template-columns: 1fr; }
+  .trend-bars { height: 52px; }
+}
 
 /* 列宽:名称弹性,数值列固定,模型列吃掉剩余 */
 .usage-tbl {
@@ -958,8 +1188,39 @@ onUnmounted(() => { if (quotaTimer) clearTimeout(quotaTimer) })
   .models-body .model-row:nth-child(n + 2) {
     border-top: 1px solid var(--border-faint);
   }
+  .usage-filter {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  .usage-filter .uf-label { display: none; }
+  .usage-filter select.uf-input {
+    flex: 1 1 96px;
+    min-width: 0;
+  }
+  .usage-filter .uf-key {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .uf-export { margin-left: auto; }
   .usage-tbl {
-    --cols: minmax(96px, 1fr) 46px 66px 84px 50px 44px 58px;
+    --cols: minmax(72px, 1fr) 38px 54px 58px;
+  }
+  .usage-tbl .tbl-head span:nth-child(n + 5),
+  .usage-tbl .tbl-row > :nth-child(n + 5) {
+    display: none;
+  }
+  .usage-tbl .rate { gap: 0; }
+  .usage-tbl .rate .meter { display: none; }
+  .ins-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 10px;
+  }
+  .qw-head {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .qw-plan {
+    margin-left: 0;
   }
 }
 </style>

@@ -404,6 +404,67 @@ def _privacy_preflight(text: str = "", task_id: str = "", agent: str | None = No
     return True, out, res
 
 
+def build_dispatch_context(text: str, workspace_id: str = "",
+                           project_key: str = "",
+                           budget_chars: int = 1200) -> tuple[str, dict, str]:
+    """按需生成带项目记忆上下文的派发文本（NF-04/NF-08，严格 opt-in）。
+
+    返回 (new_text, meta, err)；err 为空串表示成功。
+    仅当显式传入 workspace_id 或 project_key 时才尝试注入；workspace_id 存在但
+    未传 project_key 时用工作区 root 推导（规范化后为 hash，不外泄原路径）。
+    meta 只含开关、长度、预算与来源标识，绝不写入 prompt/记忆正文或原始路径。
+    """
+    try:
+        budget = int(budget_chars)
+    except (TypeError, ValueError):
+        budget = 1200
+    if budget <= 0:
+        budget = 1200
+    wid = str(workspace_id or "").strip()
+    pkey = str(project_key or "").strip()
+    meta = {
+        "injected": False,
+        "chars": 0,
+        "budget": budget,
+        "sources": ["project_memory"],
+    }
+    if not wid and not pkey:
+        return text, meta, ""
+    try:
+        if wid:
+            import workspaces
+            ws = workspaces.get_workspace(wid)
+            if not ws:
+                return text, meta, "工作区不存在"
+            if not pkey:
+                pkey = str(ws.get("root") or "").strip()
+        import project_memory_store as pms
+        # _normalize_key 校验非空与 PROJECT_KEY_MAX(260)，并将路径转为 12 位 hash
+        norm_key = pms._normalize_key(pkey)
+    except ValueError as e:
+        return text, meta, str(e) or "project_key 不合法"
+    except Exception as e:
+        return text, meta, "解析项目上下文失败:" + str(e)[:120]
+
+    try:
+        import context_pack
+        pack = str(context_pack.build_project_pack(
+            norm_key, text, budget_chars=budget) or "")[:budget]
+    except Exception:
+        pack = ""
+    lines = pack.splitlines()
+    # build_context_block 在无记忆时也会返回纯标题「【项目记忆】」，视为空块不注入。
+    body_lines = (lines[1:] if lines and lines[0].strip() == "【项目记忆】"
+                  else lines)
+    if not pack or not any(ln.strip() for ln in body_lines):
+        return text, meta, ""
+    pack = pack[:budget]
+    new_text = context_pack.inject(pack, text)
+    meta["injected"] = True
+    meta["chars"] = len(pack)
+    return new_text, meta, ""
+
+
 def dispatch(payload: dict) -> str:
     """新建任务投递(console「新建任务」入口, 2026-12-02)。
 
@@ -457,6 +518,25 @@ def dispatch(payload: dict) -> str:
             return _j(False, message="附件最多 20 个")
         if not text:
             return _j(False, message="任务文本不能为空")
+        # NF-04/NF-08: 显式 workspace_id / project_key 时注入项目记忆上下文(opt-in)，
+        # 必须先于 _privacy_preflight，使出站隐私防火墙覆盖含注入块的最终文本。
+        workspace_id = str(payload.get("workspace_id") or "").strip()
+        project_key = str(payload.get("project_key") or "").strip()
+        context_meta = None
+        if workspace_id or project_key:
+            if workspace_id:
+                try:
+                    import workspaces as _ws_mod
+                    _ws_item = _ws_mod.get_workspace(workspace_id)
+                except Exception:
+                    _ws_item = None
+                if not _ws_item:
+                    return _j(False, code="WORKSPACE_NOT_FOUND",
+                              message="工作区不存在")
+            text, context_meta, _ctx_err = build_dispatch_context(
+                text, workspace_id=workspace_id, project_key=project_key)
+            if _ctx_err:
+                return _j(False, message=_ctx_err)
         # 提前生成 tid，确保隐私防火墙占位符映射直接归属本任务（B5-P6 可准确回填）
         tid = _new_task_id()
         # beta.5 B5-P2/P3/P4: 出站隐私防火墙（默认关闭；开启时在落盘前拦截 secret/local_only/敏感附件 或脱敏）
@@ -661,7 +741,8 @@ def dispatch(payload: dict) -> str:
         _unit = _org_unit_meta(payload.get("program"))
         _continuation_extras = bool(
             attachments or skill or mode or context_tier or model or effort
-            or thinking_level or max_mode is not None or _unit or _isolation == "worktree")
+            or thinking_level or max_mode is not None or _unit or _isolation == "worktree"
+            or workspace_id or project_key)
         if not _continuation_extras:
             _cont = None
             try:
@@ -735,6 +816,10 @@ def dispatch(payload: dict) -> str:
             raise
         ts.set_status(tid, "pending")
         ts.set_meta(tid, "source", "console")
+        if workspace_id:
+            ts.set_meta(tid, "workspace_id", workspace_id)
+        if context_meta is not None:
+            ts.set_meta(tid, "context_pack", context_meta)
         if _pf_meta and _pf_meta.get("action") == "redacted":
             try:
                 ts.set_meta(tid, "privacy", {
@@ -797,6 +882,8 @@ def dispatch(payload: dict) -> str:
                   skill=skill or "", mode=mode or "",
                   context_tier=context_tier or "", thinking_level=thinking_level or "",
                   max_mode=max_mode, unit=_unit,
+                  **({"workspace_id": workspace_id} if workspace_id else {}),
+                  **({"context_pack": context_meta} if context_meta is not None else {}),
                   **({"model_fallback": True} if _auto_switched_from is not None else {}),
                   **({"worktree": _wt_meta} if _wt_meta else {}),
                   **({"route_decision": _sched_meta} if _sched_meta else {}),
@@ -2135,6 +2222,54 @@ def _summary_last_event(evs) -> dict | None:
             "ts": le.get("ts") or 0}
 
 
+def _attention_state_of(status, closed, needs_action) -> str:
+    """beta.5 Needs-You 三态：working（进行中）/ needs_you（等你处理）/ done（结束）。"""
+    st = str(status or "")
+    if closed or st in ("done", "cancelled", "archived"):
+        return "done"
+    if needs_action or st in ("awaiting_input", "confirm", "failed", "paused"):
+        return "needs_you"
+    return "working"
+
+
+def _attention_ask_from_row(t: dict) -> dict:
+    """把任务行转成结构化 Ask（供 Needs-You 中心/后续统一决策面板使用）。"""
+    code = str(t.get("error_code") or "")
+    kind = str(t.get("needs_action_kind") or "")
+    if not kind:
+        kind = "error" if code else "needs_you"
+    actions = []
+    acts_src = t.get("error_actions") if isinstance(t.get("error_actions"), list) else []
+    if not acts_src and isinstance(t.get("error_action"), dict) and t.get("error_action"):
+        acts_src = [t.get("error_action")]
+    for a in acts_src:
+        if not isinstance(a, dict):
+            continue
+        aid = str(a.get("action") or a.get("id") or "").strip()
+        if not aid:
+            continue
+        actions.append({
+            "id": aid,
+            "label": str(a.get("label") or aid)[:60],
+            "primary": bool(a.get("primary")),
+            "danger": bool(a.get("danger")) or aid in ("reject", "stop", "delete"),
+        })
+    primary = next((a for a in actions if a.get("primary")), actions[0] if actions else {})
+    question = (t.get("needs_action_reason") or t.get("error_hint")
+                or t.get("error_label") or "")
+    return {
+        "id": str(t.get("task_id") or ""),
+        "source": "task",
+        "kind": kind,
+        "question": str(question)[:200],
+        "error_code": code or None,
+        "allow_text": bool(kind in ("answer", "choice", "uncertain")
+                           or t.get("waiting_user")),
+        "actions": actions,
+        "primary_action": primary,
+    }
+
+
 def _tasks_summary_rows(tasks, chains, task_queue_mod, ts_mod) -> list:
     """beta.4 E7: summary 直接构造轻量行（不再先全量构造 detail 行再 _light 裁剪）。
 
@@ -2253,6 +2388,7 @@ def _tasks_summary_rows(tasks, chains, task_queue_mod, ts_mod) -> list:
             "needs_action": _needs_action,
             "needs_action_kind": _need_kind,
             "needs_action_reason": str(_need_reason or "")[:200],
+            "attention_state": _attention_state_of(_st, _closed, _needs_action),
             "error_code": _err_code,
             "error_label": _err.get("label") or "",
             "error_hint": _err.get("hint") or "",
@@ -2501,6 +2637,8 @@ def tasks_view(summary: bool = False, task_id: str | None = None) -> str:
                 _need_reason = ""
                 _err_action = {}
                 _err_actions = []
+            _needs_action_full = (not _closed) and (
+                bool(_na) or t.get("status") == "awaiting_input" or bool(_need_kind))
             _credits_used = round(_credits_by_tid.get(tid, 0.0), 2)
             _evs = t.get("events") if isinstance(t.get("events"), list) else []
             _le = _evs[-1] if _evs and isinstance(_evs[-1], dict) else None
@@ -2524,6 +2662,14 @@ def tasks_view(summary: bool = False, task_id: str | None = None) -> str:
                                    if isinstance(t.get("reply_artifact"), dict) else ""),
                 "reply_artifact_turn": ((t.get("reply_artifact") or {}).get("turn")
                                         if isinstance(t.get("reply_artifact"), dict) else None),
+                # 2026-12-28 结果工作区：列出所有轮次的全文工件（只暴露元数据）
+                "reply_artifacts": [
+                    {"turn": int(x.get("turn") or 0),
+                     "path": str(x.get("path") or ""),
+                     "chars": int(x.get("chars") or 0)}
+                    for x in (t.get("reply_artifacts") or [])
+                    if isinstance(x, dict) and x.get("path")
+                ][-20:],
                 "status": t.get("status") or "",
                 # 运行态(2026-12-14): 当前阶段 + 过程事件时间线
                 "phase": t.get("phase") or "",
@@ -2545,11 +2691,11 @@ def tasks_view(summary: bool = False, task_id: str | None = None) -> str:
                 "ts": t.get("updated_ts") or t.get("created_ts") or 0,
                 "fork_pending": bool(_fork),
                 # 需要用户处理(控制台横幅/任务中心「需处理」)
-                "needs_action": (not _closed) and (
-                    bool(_na) or (t.get("status") == "awaiting_input")
-                    or bool(_need_kind)),
+                "needs_action": _needs_action_full,
                 "needs_action_kind": _need_kind,
                 "needs_action_reason": _need_reason[:200],
+                "attention_state": _attention_state_of(
+                    t.get("status"), _closed, _needs_action_full),
                 "error_code": _err.get("code"),
                 # 错误的人话标签/处理指引(登录墙/模型失效/额度不足等)
                 "error_label": _err.get("label") or "",
@@ -2657,8 +2803,160 @@ def tasks_view(summary: bool = False, task_id: str | None = None) -> str:
                   message=str(e)[:160])
 
 
-def task_artifact(task_id: str) -> str:
-    """KI-01: 读取超长回复落盘的全文工件(只允许 task_state 工件目录下文件)。"""
+def task_report(task_id: str, fmt: str = "md") -> str:
+    """本地生成单任务 Markdown/JSON 报告（不含令牌；路径做基础脱敏）。"""
+    try:
+        import task_state as ts
+        import re as _re
+        tid = str(task_id or "").strip()
+        if not tid:
+            return _j(False, message="缺少 task_id")
+        t = ts.get_task(tid)
+        if not t:
+            return _j(False, message="任务不存在: %s" % tid)
+        def _mask(s):
+            s = str(s or "")
+            return _re.sub(r"[A-Za-z]:\\Users\\[^\\\s]+", "~", s)
+        base = Path(ts.STATE_FILE).parent.resolve() / "artifacts"
+        full_reply = str(t.get("last_reply") or "")
+        try:
+            ra = t.get("reply_artifact") or {}
+            rel = ra.get("path") if isinstance(ra, dict) else ra
+            if rel:
+                p = (Path(ts.STATE_FILE).parent / str(rel)).resolve()
+                if (p == base or base in p.parents) and p.is_file():
+                    full_reply = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        steps = []
+        try:
+            for i, turn in enumerate(t.get("turns_detail") or []):
+                if not isinstance(turn, dict):
+                    continue
+                if turn.get("reply"):
+                    steps.append("### Turn %d\n\n%s" % (i + 1, _mask(turn.get("reply"))[:4000]))
+        except Exception:
+            steps = []
+        arts = [x for x in (t.get("reply_artifacts") or []) if isinstance(x, dict) and x.get("path")]
+        created = float(t.get("created_ts") or t.get("updated_ts") or 0)
+        lines = [
+            "# Task Report · %s" % tid,
+            "",
+            "- Agent: %s" % (t.get("active_agent") or t.get("agent") or ""),
+            "- Model: %s" % (t.get("model") or "-"),
+            "- Status: %s" % (t.get("status") or ""),
+            "- Created: %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(created)) if created else "-"),
+            "",
+            "## Prompt",
+            "",
+            _mask(t.get("first_prompt") or "")[:4000],
+            "",
+            "## Result",
+            "",
+            _mask(full_reply),
+        ]
+        if t.get("error_code") or t.get("error_label"):
+            lines += ["", "## Error", "", "- Code: %s" % (t.get("error_code") or ""),
+                      "- Label: %s" % (t.get("error_label") or "")] 
+        if steps:
+            lines += ["", "## Turns", ""] + steps
+        if arts:
+            lines += ["", "## Artifacts", ""] + ["- Turn %s: %s (%s chars)" % (
+                a.get("turn"), a.get("path"), a.get("chars")) for a in arts]
+        report = "\n".join(lines).rstrip() + "\n"
+        fmt_norm = str(fmt or "md").lower()
+        if fmt_norm == "json":
+            payload = {"task_id": tid, "agent": t.get("active_agent") or t.get("agent") or "",
+                       "model": t.get("model") or "", "status": t.get("status") or "",
+                       "prompt": _mask(t.get("first_prompt") or ""),
+                       "reply": _mask(full_reply), "error_code": t.get("error_code"),
+                       "artifacts": arts}
+            return _j(True, task_id=tid, filename="task-%s.json" % tid,
+                      mime="application/json; charset=utf-8",
+                      text=json.dumps(payload, ensure_ascii=False, indent=2))
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", tid)[:40] or "task"
+        if fmt_norm == "html":
+            import html as _html
+
+            def _he(v):
+                return _html.escape(_mask(v), quote=True)
+
+            created_s = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(created))
+                         if created else "-")
+            turn_items = [x for x in (t.get("turns_detail") or [])
+                          if isinstance(x, dict) and x.get("reply")]
+            turns_n = t.get("turns")
+            if not isinstance(turns_n, int) or turns_n < 0:
+                turns_n = len(turn_items)
+            h = [
+                "<!DOCTYPE html>",
+                '<html lang="zh-CN">',
+                "<head>",
+                '<meta charset="utf-8">',
+                '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">',
+                '<meta name="viewport" content="width=device-width, initial-scale=1">',
+                "<title>Task Report · %s</title>" % _he(tid),
+                "<style>",
+                "body{max-width:860px;margin:24px auto;padding:0 16px;color:#1f2328;background:#fff;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;}",
+                "h1{font-size:20px;margin:0 0 10px;}h2{font-size:15px;margin:18px 0 8px;padding-bottom:4px;border-bottom:1px solid #d0d7de;}h3{font-size:13px;margin:12px 0 6px;}",
+                ".meta{font-size:12.5px;color:#57606a;}.meta div{margin:2px 0;}",
+                ".pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:10px 12px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;}",
+                ".err{margin-top:6px;padding:8px 10px;border-left:3px solid #cf222e;background:#fff8f8;}",
+                "ul{margin:0;padding-left:20px;}li{margin:2px 0;font-size:12.5px;word-break:break-all;}",
+                "</style>",
+                "</head>",
+                "<body>",
+                "<h1>Task Report · %s</h1>" % _he(tid),
+                '<div class="meta">',
+                "<div>Task ID: %s</div>" % _he(tid),
+                "<div>Agent: %s</div>" % _he(t.get("active_agent") or t.get("agent") or ""),
+                "<div>Model: %s</div>" % _he(t.get("model") or "-"),
+                "<div>Status: %s</div>" % _he(t.get("status") or ""),
+                "<div>Created: %s</div>" % _he(created_s),
+                "<div>Turns: %s</div>" % _he(str(turns_n)),
+                "</div>",
+                "<h2>Prompt</h2>",
+                '<div class="pre">%s</div>' % _he(str(t.get("first_prompt") or "")[:4000]),
+                "<h2>Result</h2>",
+                '<div class="pre">%s</div>' % _he(full_reply),
+            ]
+            if t.get("error_code") or t.get("error_label") or t.get("error_hint"):
+                h += [
+                    "<h2>Error</h2>",
+                    '<div class="err">',
+                    "<div>Code: %s</div>" % _he(t.get("error_code") or ""),
+                    "<div>Label: %s</div>" % _he(t.get("error_label") or ""),
+                    "<div>Hint: %s</div>" % _he(t.get("error_hint") or ""),
+                    "</div>",
+                ]
+            if turn_items:
+                h.append("<h2>Turns</h2>")
+                for i, turn in enumerate(turn_items):
+                    h += ["<h3>Turn %d</h3>" % (i + 1),
+                          '<div class="pre">%s</div>' % _he(str(turn.get("reply"))[:4000])]
+            if arts:
+                h.append("<h2>Artifacts</h2><ul>")
+                for a in arts:
+                    item = "Turn %s: %s (%s chars)" % (
+                        a.get("turn"), a.get("path"), a.get("chars"))
+                    h.append("<li>%s</li>" % _he(item))
+                h.append("</ul>")
+            h += ["</body>", "</html>", ""]
+            return _j(True, task_id=tid,
+                      filename="task-%s-report.html" % safe,
+                      mime="text/html; charset=utf-8",
+                      text="\n".join(h))
+        return _j(True, task_id=tid, filename="task-%s-report.md" % safe,
+                  mime="text/markdown; charset=utf-8", text=report)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def task_artifact(task_id: str, turn=None) -> str:
+    """KI-01: 读取超长回复落盘的全文工件(只允许 task_state 工件目录下文件)。
+
+    2026-12-28: 支持按 turn 读取历史轮次；不传 turn 仍取最新工件（兼容旧调用）。
+    """
     try:
         import task_state as ts
         tid = str(task_id or "").strip()
@@ -2668,6 +2966,23 @@ def task_artifact(task_id: str) -> str:
         if not t:
             return _j(False, message="任务不存在: %s" % tid)
         ra = t.get("reply_artifact") or {}
+        if turn not in (None, ""):
+            try:
+                want = int(turn)
+            except (TypeError, ValueError):
+                return _j(False, message="turn 参数必须是整数")
+            found = None
+            for item in (t.get("reply_artifacts") or []):
+                if isinstance(item, dict) and item.get("path"):
+                    try:
+                        if int(item.get("turn") or 0) == want:
+                            found = item
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            if not found:
+                return _j(False, message="该轮没有回复工件")
+            ra = found
         if not isinstance(ra, dict) or not ra.get("path"):
             return _j(False, message="该任务没有回复工件(回复未超过摘要上限)")
         base = Path(ts.STATE_FILE).parent.resolve() / "artifacts"
@@ -2808,6 +3123,222 @@ def stats_brief(days: int = 1, now: float | None = None) -> str:
         return _j(False, message=str(e)[:160])
 
 
+def insights_overview(days: int = 7) -> str:
+    """beta.5 增补 #4: 本机趋势 + 失败 Top + 执行体健康/签到概览(只读聚合)。"""
+    try:
+        import task_state as ts
+        try:
+            dnum = int(days)
+        except (TypeError, ValueError):
+            dnum = 7
+        dnum = max(1, min(90, dnum))
+        now_ts = time.time()
+        lt = time.localtime(now_ts)
+        midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                0, 0, 0, 0, 0, -1))
+        start_ts = midnight - (dnum - 1) * 86400.0
+        def _day(ts_val):
+            try:
+                return time.strftime("%Y-%m-%d", time.localtime(float(ts_val)))
+            except Exception:
+                return ""
+        series = []
+        buckets = {}
+        for i in range(dnum):
+            key = _day(start_ts + i * 86400.0)
+            row = {"date": key[5:], "full_date": key, "total": 0, "done": 0,
+                   "failed": 0, "credits": 0.0, "credit_n": 0}
+            series.append(row)
+            buckets[key] = row
+        # 任务快照(与 stats_brief 同口径, 纯本机)
+        sf = Path(DATA) / "task_state.json"
+        if sf.exists():
+            data = json.loads(sf.read_text(encoding="utf-8-sig", errors="replace"))
+        elif getattr(ts, "STATE_FILE", None) and Path(ts.STATE_FILE).exists():
+            data = json.loads(Path(ts.STATE_FILE).read_text(
+                encoding="utf-8-sig", errors="replace"))
+        else:
+            data = {}
+        tasks = data.get("tasks", {}) if isinstance(data, dict) else {}
+        total = done = failed = 0
+        fail_counts: dict[str, int] = {}
+        fail_labels: dict[str, str] = {}
+        per_agent: dict[str, dict] = {}
+        for t in tasks.values():
+            if not isinstance(t, dict):
+                continue
+            try:
+                created = float(t.get("created_ts") or t.get("updated_ts") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            if created < start_ts:
+                continue
+            day = _day(created)
+            b = buckets.get(day)
+            st = str(t.get("status") or "")
+            total += 1
+            if b:
+                b["total"] += 1
+            ag = str(t.get("agent") or t.get("active_agent") or "?")
+            pa = per_agent.setdefault(ag, {"tasks": 0, "done": 0, "failed": 0})
+            pa["tasks"] += 1
+            if st == "done":
+                done += 1
+                pa["done"] += 1
+                if b:
+                    b["done"] += 1
+            elif st == "failed":
+                failed += 1
+                pa["failed"] += 1
+                if b:
+                    b["failed"] += 1
+                err = t.get("error") if isinstance(t.get("error"), dict) else {}
+                code = str(err.get("code") or "UNKNOWN").strip() or "UNKNOWN"
+                fail_counts[code] = fail_counts.get(code, 0) + 1
+                if code not in fail_labels:
+                    lbl = str(err.get("label") or "").strip()
+                    if not lbl:
+                        try:
+                            import agent_errors as _ae_io
+                            rw = (_ae_io.CODES or {}).get(code)
+                            lbl = str(rw[1]) if isinstance(rw, (tuple, list)) and len(rw) > 1 else ""
+                        except Exception:
+                            lbl = ""
+                    fail_labels[code] = lbl or "未分类错误"
+        # 消耗趋势(agent_observability 会话账本: 仅 usage.credit)
+        try:
+            import agent_observability as obs
+            for r in obs._read_all():
+                try:
+                    rts = float(r.get("ts") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if rts < start_ts:
+                    continue
+                u = r.get("usage") or {}
+                if u.get("kind") == "credit" and u.get("amount") is not None:
+                    b = buckets.get(_day(rts))
+                    if b:
+                        b["credits"] = round(float(b["credits"]) + float(u.get("amount") or 0), 4)
+                        b["credit_n"] += 1
+        except Exception:
+            pass
+        try:
+            import agent_observability as obs2
+            us = obs2.usage_summary(dnum)
+        except Exception:
+            us = {"agents": [], "total": 0, "excluded_test": 0}
+        usage_by = {str(a.get("agent") or "?"): a for a in (us.get("agents") or [])}
+        health = {}
+        try:
+            import agent_errors as _ae2
+            health = _ae2.summary()
+        except Exception:
+            health = {}
+        wd_agents = {}
+        try:
+            import agent_watchdog as _wd
+            wd_agents = (_wd.status().get("agents") or {})
+        except Exception:
+            wd_agents = {}
+        old_fmt = False
+        last_chk: dict[str, dict] = {}
+        today_key = _day(now_ts)
+        ck_total = ck_ok = ck_today = ck_today_ok = 0
+        try:
+            clog = json.loads((Path(DATA) / "checkin_log.json").read_text(
+                encoding="utf-8", errors="replace"))
+            if isinstance(clog, list):
+                for e in clog:
+                    if not isinstance(e, dict) or not e.get("agent"):
+                        continue
+                    try:
+                        ets = float(e.get("ts") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if ets < start_ts:
+                        continue
+                    ck_total += 1
+                    if e.get("ok") or e.get("already"):
+                        ck_ok += 1
+                    if _day(ets) == today_key:
+                        ck_today += 1
+                        if e.get("ok") or e.get("already"):
+                            ck_today_ok += 1
+                    prev = last_chk.get(str(e.get("agent")))
+                    if not prev or ets >= float(prev.get("ts") or 0):
+                        last_chk[str(e.get("agent"))] = e
+        except Exception:
+            pass
+        names = set(per_agent) | set(usage_by) | set(health) | set(wd_agents) | set(last_chk)
+        names.discard("?")
+        agents_out = []
+        for name in names:
+            pa = per_agent.get(name) or {"tasks": 0, "done": 0, "failed": 0}
+            fin = pa["done"] + pa["failed"]
+            h = health.get(name) or {}
+            w = wd_agents.get(name) or {}
+            ck = last_chk.get(name) or {}
+            ck_detail = ck.get("detail") if isinstance(ck.get("detail"), dict) else {}
+            ck_row = None
+            if ck:
+                ck_row = {
+                    "ts": ck.get("ts"), "ok": bool(ck.get("ok") or ck.get("already")),
+                    "already": bool(ck.get("already")), "via": ck.get("via") or "",
+                    "day": _day(ck.get("ts")),
+                    "today": _day(ck.get("ts")) == today_key,
+                    "note": str(ck_detail.get("note") or ck_detail.get("err")
+                                or ck_detail.get("error") or "")[:120],
+                }
+            agents_out.append({
+                "agent": name,
+                "tasks": pa["tasks"], "done": pa["done"], "failed": pa["failed"],
+                "success_rate": round(pa["done"] * 100.0 / fin, 1) if fin else None,
+                "ok_rate": usage_by.get(name, {}).get("ok_rate"),
+                "avg_seconds": usage_by.get(name, {}).get("avg_seconds"),
+                "credits": usage_by.get(name, {}).get("credit_sum"),
+                "credit_measured": bool(usage_by.get(name, {}).get("credit_measured")),
+                "health_ok": h.get("ok"),
+                "health_code": h.get("code") or "",
+                "health_category": h.get("category") or "",
+                "watchdog_state": w.get("state") or "",
+                "watchdog_detail": str(w.get("detail") or "")[:120],
+                "checkin": ck_row,
+            })
+        agents_out.sort(key=lambda x: (-(x.get("tasks") or 0), str(x.get("agent"))))
+        fails = sorted(fail_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        try:
+            import error_i18n as _e18n
+            failure_top = [{"code": c, "label": fail_labels.get(c) or c,
+                            "label_en": _e18n.label(c, "en", fail_labels.get(c) or c),
+                            "count": int(n)} for c, n in fails]
+        except Exception:
+            failure_top = [{"code": c, "label": fail_labels.get(c) or c,
+                            "count": int(n)} for c, n in fails]
+        finished = done + failed
+        return _j(
+            True, days=dnum, generated_ts=now_ts,
+            series=series,
+            summary={
+                "total": total, "done": done, "failed": failed,
+                "finished": finished,
+                "success_rate": round(done * 100.0 / finished, 1) if finished else None,
+                "today": _day(now_ts) and buckets.get(today_key, {}).get("total", 0),
+                "today_done": buckets.get(today_key, {}).get("done", 0),
+            },
+            failure_top=failure_top,
+            agents=agents_out,
+            checkins={
+                "total": ck_total, "ok": ck_ok,
+                "today_total": ck_today, "today_ok": ck_today_ok,
+                "by_agent": [{"agent": a, "label": "",
+                              "checkin": ck_row} for a, ck_row in sorted(last_chk.items())],
+            },
+        )
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
 def attention_view() -> str:
     """需要用户处理的事项(2026-12-14): 任务分叉/确认/权限失败 + 执行体异常。
 
@@ -2817,8 +3348,17 @@ def attention_view() -> str:
         now = time.time()
         # beta.4 M4/M5: 需处理事项只依赖轻量字段，走 summary 避免每次全量扫描/大字段
         data = json.loads(tasks_view(summary=True))
+        all_rows = data.get("tasks", [])
+        state_counts = {"working": 0, "needs_you": 0, "done": 0}
+        for row in all_rows:
+            st = str(row.get("attention_state") or "")
+            if st not in state_counts:
+                st = "needs_you" if row.get("needs_action") else (
+                    "done" if str(row.get("status") or "") in ("done", "cancelled", "archived")
+                    else "working")
+            state_counts[st] += 1
         tasks = []
-        for t in data.get("tasks", []):
+        for t in all_rows:
             if not t.get("needs_action"):
                 continue
             code = t.get("error_code") or ""
@@ -2847,6 +3387,11 @@ def attention_view() -> str:
                 "uncertain": bool(t.get("uncertain")),
                 "waiting_user": bool(t.get("waiting_user")),
                 "route_reason": (t.get("route_reason") or "")[:120],
+                "attention_state": "needs_you",
+                "ask": _attention_ask_from_row({
+                    **t,
+                    "needs_action_reason": t.get("needs_action_reason") or t.get("error_hint") or "",
+                }),
                 "ts": t.get("ts") or 0,
                 "age_s": round(age, 1),
             })
@@ -2854,11 +3399,37 @@ def attention_view() -> str:
         agents = []
         try:
             import agent_watchdog
-            agents = agent_watchdog.attention() or []
+            # Needs-You 只收需要用户动作的执行体异常（登录/错误）；not_running/no_cdp
+            # 属于待命状态，不算“需要你”，避免把未打开的应用都塞进提醒。
+            agents = [a for a in (agent_watchdog.attention() or [])
+                      if isinstance(a, dict)
+                      and str(a.get("state") or "") in ("login", "error")]
         except Exception:
             agents = []
-        return _j(True, count=len(tasks) + len(agents),
-                  tasks=tasks, agents=agents, generated_ts=now)
+        needs_n = len(tasks) + len(agents)
+        working_n = int(state_counts.get("working") or 0)
+        done_n = int(state_counts.get("done") or 0)
+        if needs_n:
+            headline = "%d 项需要你处理" % needs_n
+        elif working_n:
+            headline = "%d 项进行中，暂无需要你处理的事项" % working_n
+        else:
+            headline = "暂无需要你处理的事项"
+        digest = {
+            "needs_you": needs_n,
+            "working": working_n,
+            "done": done_n,
+            "headline": headline,
+            "top": [{
+                "task_id": x.get("task_id") or "",
+                "title": x.get("title") or "",
+                "kind": (x.get("ask") or {}).get("kind") or x.get("kind") or "",
+                "reason": (x.get("ask") or {}).get("question") or x.get("reason") or "",
+                "primary_action": (x.get("ask") or {}).get("primary_action") or {},
+            } for x in tasks[:3]],
+        }
+        return _j(True, count=needs_n, tasks=tasks, agents=agents,
+                  digest=digest, states=state_counts, generated_ts=now)
     except Exception as e:
         return _j(False, count=0, tasks=[], agents=[],
                   message=str(e)[:160])
@@ -2938,6 +3509,15 @@ def agent_ops_overview() -> str:
                         err = detail.get("error") or e.get("error")
                         if err:
                             item["error"] = str(err)[:80]
+                        err2 = detail.get("err") or e.get("err")
+                        if err2:
+                            item["err"] = str(err2)[:80]
+                        code = detail.get("code") if detail.get("code") is not None else e.get("code")
+                        if code is not None:
+                            item["code"] = code
+                        note = detail.get("note") or e.get("note")
+                        if note:
+                            item["note"] = str(note)[:120]
                         checkin[e.get("agent")] = item
             except Exception:
                 pass
@@ -3102,24 +3682,153 @@ def checkin_run(agent: str) -> str:
         return _j(False, message=str(e)[:160])
 
 
-def checkin_prefs_json() -> str:
-    """每日自动签到的支持列表与当前开关(引导/执行体页共用)。"""
+def checkin_manual_mark(payload: dict) -> str:
+    """用户确认已在应用内手动签到（不伪造奖励，只记状态并停止当日重试）。"""
+    try:
+        agent = str((payload or {}).get("agent") or "").strip().lower()
+        import recurring
+        r = recurring.manual_checkin_mark(agent)
+        return _j(True, agent=agent, result=r)
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def template_library_list() -> str:
+    """NF-07 统一模板库：只读本地列表与限制。"""
+    try:
+        import template_library as tl
+        return _j(True, items=tl.list_templates(), limits=tl.limits(),
+                  schema_version=tl.SCHEMA_VERSION)
+    except Exception as e:
+        import i18n_messages
+        return _j(False, items=[], limits={}, schema_version=1,
+                  message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def template_library_save(payload: dict) -> str:
+    try:
+        import template_library as tl
+        item = tl.save_template(payload)
+        return _j(True, item=item, items=tl.list_templates())
+    except Exception as e:
+        import i18n_messages
+        return _j(False, message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def template_library_delete(payload: dict) -> str:
+    try:
+        import template_library as tl
+        result = tl.delete_template(str((payload or {}).get("id") or ""))
+        return _j(True, deleted=result["id"], items=tl.list_templates())
+    except Exception as e:
+        import i18n_messages
+        return _j(False, message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def template_library_import(payload: dict) -> str:
+    try:
+        import template_library as tl
+        if not isinstance(payload, dict):
+            raise ValueError("导入参数必须是对象")
+        items = tl.import_templates(payload.get("data"),
+                                    overwrite=payload.get("overwrite", False))
+        return _j(True, items=items, count=len(items), total=len(tl.list_templates()),
+                  schema_version=tl.SCHEMA_VERSION)
+    except Exception as e:
+        import i18n_messages
+        return _j(False, items=[], message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def template_library_export(template_id: str = "") -> str:
+    try:
+        import template_library as tl
+        items = tl.export_templates(str(template_id or "").strip() or None)
+        return _j(True, items=items, schema_version=tl.SCHEMA_VERSION)
+    except Exception as e:
+        import i18n_messages
+        return _j(False, items=[], schema_version=1, message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def template_library_render(payload: dict) -> str:
+    """NF-07 模板变量渲染预览：只返回渲染结果，不创建或派发任务。"""
+    try:
+        if not isinstance(payload, dict):
+            raise ValueError("渲染参数必须是对象")
+        template_id = payload.get("id")
+        if not isinstance(template_id, str) or not template_id.strip():
+            raise ValueError("缺少模板 ID")
+        values = payload.get("values", {})
+        if not isinstance(values, dict):
+            raise ValueError("变量值必须是对象")
+        import template_library as tl
+        item = tl.render_template(template_id.strip(), values)
+        return _j(True, item=item, rendered=item,
+                  goal=item.get("goal", ""), steps=item.get("steps", []),
+                  variables_used=item.get("variables_used", []))
+    except Exception as e:
+        import i18n_messages
+        return _j(False, item=None, variables_used=[], message=i18n_messages.localize_message(str(e), lang='en'), message_zh=str(e)[:200])
+
+def recurring_list_json() -> str:
     try:
         import recurring
-        return _j(True, items=recurring.checkin_overview())
+        return _j(True, items=recurring.list_jobs())
     except Exception as e:
         return _j(False, items=[], message=str(e)[:160])
 
 
+def recurring_toggle(payload: dict) -> str:
+    try:
+        jid = str((payload or {}).get("id") or "").strip()
+        enabled = bool((payload or {}).get("enabled"))
+        import recurring
+        item = recurring.set_job_enabled(jid, enabled)
+        return _j(True, item=item, items=recurring.list_jobs())
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def recurring_save(payload: dict) -> str:
+    try:
+        import recurring
+        item = recurring.save_job(payload or {})
+        return _j(True, item=item, items=recurring.list_jobs())
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def recurring_delete(payload: dict) -> str:
+    try:
+        jid = str((payload or {}).get("id") or "").strip()
+        import recurring
+        res = recurring.delete_job(jid)
+        return _j(True, deleted=res.get("id"), items=recurring.list_jobs())
+    except Exception as e:
+        return _j(False, message=str(e)[:160])
+
+
+def checkin_prefs_json() -> str:
+    """每日自动签到的支持列表与当前开关(引导/执行体页/自动化页共用)。"""
+    try:
+        import recurring
+        return _j(True, items=recurring.checkin_overview(),
+                  policy=recurring.get_checkin_policy())
+    except Exception as e:
+        return _j(False, items=[], policy={}, message=str(e)[:160])
+
+
 def checkin_prefs_set(payload: dict) -> str:
-    """按勾选结果更新每日自动签到开关; 只接受三个支持的应用。"""
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, dict) or not items:
+    """按勾选结果更新每日自动签到开关/修复策略；只接受支持的应用。"""
+    if not isinstance(payload, dict):
+        return _j(False, message="缺少签到设置")
+    items = payload.get("items")
+    policy = payload.get("policy")
+    if not (isinstance(items, dict) and items) and not isinstance(policy, dict):
         return _j(False, message="缺少签到设置")
     try:
         import recurring
-        opts = recurring.set_checkin_prefs(items)
-        return _j(True, message="自动签到设置已保存", items=opts)
+        opts = recurring.checkin_overview()
+        if isinstance(items, dict) and items:
+            opts = recurring.set_checkin_prefs(items)
+        if isinstance(policy, dict):
+            recurring.set_checkin_policy(policy)
+        return _j(True, message="自动签到设置已保存", items=opts,
+                  policy=recurring.get_checkin_policy())
     except Exception as e:
         return _j(False, message=str(e)[:160])
 
@@ -3208,7 +3917,16 @@ def agent_health() -> str:
     (必 404 → 仪表盘永远"加载失败", 2026-12-05 审查实锤)。"""
     try:
         import agent_errors
-        return json.dumps({"ok": True, "agents": agent_errors.summary()},
+        import error_i18n
+        rows = agent_errors.summary()
+        for row in (rows or {}).values():
+            if isinstance(row, dict):
+                code = str(row.get("code") or "")
+                _c = getattr(agent_errors, "CODES", {}).get(code)
+                row["label"] = _c[1] if isinstance(_c, (tuple, list)) and len(_c) > 1 else ""
+                row["label_en"] = error_i18n.label(code, "en", row["label"])
+                row["hint_en"] = error_i18n.hint(code, "en", "")
+        return json.dumps({"ok": True, "agents": rows},
                           ensure_ascii=False)
     except Exception as e:
         return _j(False, message=str(e)[:160])
@@ -3385,3 +4103,531 @@ def plugins_import_batch(payload: dict) -> str:
     ok_n = sum(1 for r in results if r["ok"])
     return _j(ok_n > 0, imported=ok_n, total=len(manifests), results=results,
               message="成功 %d / %d" % (ok_n, len(manifests)))
+
+
+
+# ---------------- NF-08 / NF-10 项目记忆与本地异常告警 -----------------------
+_PM_LIMITS = {
+    "per_project": 30,
+    "global": 300,
+    "title_max": 80,
+    "content_max": 600,
+}
+_PM_BASE_DATA = Path(__file__).resolve().parent.parent / "data"
+_PM_BLOCK_CODES = frozenset({
+    "LOGIN_WALL", "LOGIN_REQUIRED", "LOGIN_INVALID", "LOGIN_EXPIRED",
+    "CREDENTIALS_MISSING", "CREDENTIALS_INVALID", "ACCOUNT_RESTRICTED",
+    "TOKEN_EXPIRED", "AUTH_FAILED", "UNAUTHORIZED", "QUOTA_EXHAUSTED",
+})
+
+
+def _pm_key_arg(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("project_key") or payload.get("project_root") or "").strip()
+
+
+def project_memory_list(project_key="") -> str:
+    try:
+        import project_memory_store as pms
+        pk = str(project_key or "").strip()
+        items = pms.list_memories(pk) if pk else pms.list_memories(None)
+        return _j(True, items=items, limits=dict(_PM_LIMITS))
+    except Exception:
+        return _j(False, items=[], limits=dict(_PM_LIMITS), message="项目记忆读取失败")
+
+
+def project_memory_save(payload: dict) -> str:
+    pk = _pm_key_arg(payload)
+    if not pk or len(pk) > 260:
+        return _j(False, item=None, items=[], message="project_key 必填且长度不超过 260")
+    try:
+        import project_memory_store as pms
+        item = pms.save_memory(payload)
+        return _j(True, item=item, items=pms.list_memories(item.get("project_key")))
+    except ValueError as exc:
+        msg = str(exc) if str(exc) in ("project_key 不能为空", "project_key 长度不能超过 260", "content 不能为空") else "记忆参数不合法"
+        return _j(False, item=None, items=[], message=msg)
+    except Exception:
+        return _j(False, item=None, items=[], message="项目记忆保存失败")
+
+
+def project_memory_delete(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, deleted=False, message="请求体必须是对象")
+    try:
+        import project_memory_store as pms
+        if payload.get("clear_project") is True:
+            pk = _pm_key_arg(payload)
+            if not pk or len(pk) > 260:
+                return _j(False, deleted=0, message="project_key 必填且长度不超过 260")
+            return _j(True, deleted=int(pms.clear_project(pk)))
+        mid = str(payload.get("id") or payload.get("memory_id") or "").strip()
+        if not mid:
+            return _j(False, deleted=False, message="缺少记忆 id")
+        return _j(True, deleted=bool(pms.delete_memory(mid)))
+    except Exception:
+        return _j(False, deleted=False, message="项目记忆删除失败")
+
+
+def project_memory_context(payload: dict) -> str:
+    pk = _pm_key_arg(payload)
+    if not pk or len(pk) > 260:
+        return _j(False, context="", chars=0, message="project_key 必填且长度不超过 260")
+    try:
+        raw_budget = (payload or {}).get("budget_chars", (payload or {}).get("budget", 1200))
+        budget = int(raw_budget)
+    except (TypeError, ValueError):
+        budget = 1200
+    budget = max(0, min(20000, budget))
+    try:
+        import project_memory_store as pms
+        ctx = pms.build_context_block(pk, budget_chars=budget)
+        return _j(True, context=ctx, chars=len(ctx))
+    except Exception:
+        return _j(False, context="", chars=0, message="项目上下文生成失败")
+
+
+def _pm_safe_code(val) -> str:
+    import re as _re
+    s = str(val or "UNKNOWN").strip().upper()[:48]
+    return s if _re.fullmatch(r"[A-Z0-9_]+", s or "") else "UNKNOWN"
+
+
+def _pm_resolve_file(name: str, module=None, attr: str | None = None) -> Path:
+    data_dir = Path(DATA)
+    if data_dir != _PM_BASE_DATA:
+        return data_dir / name
+    if module is not None and attr:
+        val = getattr(module, attr, None)
+        if val:
+            p = Path(val)
+            if p != (_PM_BASE_DATA / name) and p.is_file():
+                return p
+    return data_dir / name
+
+
+def _pm_local_json(name: str, module=None, attr: str | None = None):
+    p = _pm_resolve_file(name, module, attr)
+    try:
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+    except Exception:
+        return None
+
+
+def _pm_checkin_streak_days(rows: list, now_ts: float) -> int:
+    """按本地自然日计算当前连续失败天数（已签成功/已签到视为中断失败）。"""
+    import datetime as _dt
+    today = _dt.date.fromtimestamp(now_ts).toordinal()
+    days_map: dict[int, list[bool]] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        try:
+            ts = float(r.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ts <= 0 or ts > now_ts + 3600:
+            continue
+        d = _dt.date.fromtimestamp(ts).toordinal()
+        rec = days_map.setdefault(d, [False, False])
+        if r.get("ok") or r.get("already"):
+            rec[0] = True
+        else:
+            rec[1] = True
+    # 今天已签成功则连败已中断；今天无记录则允许从昨天往前追溯连续失败。
+    if today in days_map and days_map[today][0]:
+        return 0
+    cur = today if (today in days_map and days_map[today][1] and not days_map[today][0]) else today - 1
+    streak = 0
+    while cur in days_map and days_map[cur][1] and not days_map[cur][0]:
+        streak += 1
+        cur -= 1
+    return streak
+
+
+def _evaluate_insights_alerts(health_data, code_counts: dict, total_fail: int,
+                              checkin_rows: list, circuit_agents: set,
+                              days: int = 7, now_ts: float | None = None) -> list[dict]:
+    """纯阈值判定函数：输入仅聚合计数/状态码，输出静态文案告警。"""
+    now_ts = float(now_ts if now_ts is not None else time.time())
+    alerts: list[dict] = []
+    total = max(int(total_fail or 0), sum(int(v) for v in (code_counts or {}).values()))
+    # 占比分母以传入失败总数与错误码计数之和的较大者兜底（正常口径两者一致）。
+    for code, n in sorted((code_counts or {}).items(), key=lambda kv: (-int(kv[1]), str(kv[0]))):
+        cnt = int(n)
+        if cnt >= 3 and total > 0 and (cnt / float(total)) >= 0.30:
+            alerts.append({
+                "code": _pm_safe_code(code),
+                "severity": "warn",
+                "title": "近窗口内同一错误码集中失败（≥3 次且占比 ≥30%）",
+                "count": cnt,
+                "action": "打开本地洞察查看失败码分布，按静态处理建议排查后重试。",
+            })
+
+    # 按签到执行体分组计算，避免 A 失败、B 成功或不同天被混在一起抵消。
+    by_agent: dict[str, list] = {}
+    for r in (checkin_rows or []):
+        if isinstance(r, dict):
+            by_agent.setdefault(str(r.get("agent") or "all"), []).append(r)
+    max_streak = 0
+    for rows in by_agent.values():
+        max_streak = max(max_streak, _pm_checkin_streak_days(rows, now_ts))
+    if max_streak >= 2:
+        alerts.append({
+            "code": "checkin_streak_fail",
+            "severity": "warn",
+            "title": "签到连续失败已达 2 天以上",
+            "count": int(max_streak),
+            "action": "检查签到执行体登录状态与定时窗口，再手动重试签到。",
+        })
+
+    blocked = set(circuit_agents or set())
+    cutoff = now_ts - max(1, min(90, int(days or 7))) * 86400.0
+    if isinstance(health_data, dict):
+        for agent, ent in health_data.items():
+            if not isinstance(ent, dict) or ent.get("ok") is not False:
+                continue
+            try:
+                ts = float(ent.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts and ts < cutoff:
+                continue
+            err = ent.get("error") if isinstance(ent.get("error"), dict) else {}
+            code = str(err.get("code") or ent.get("code") or "").upper()
+            state = str(ent.get("state") or "").lower()
+            if (code in _PM_BLOCK_CODES or "LOGIN" in code or "CREDENTIAL" in code
+                    or ent.get("circuit_open") or state in ("circuit_open", "blocked", "login")):
+                blocked.add(str(agent))
+    if blocked:
+        alerts.append({
+            "code": "agent_blocked",
+            "severity": "error",
+            "title": "执行体健康熔断或登录失效，需要处理",
+            "count": len(blocked),
+            "action": "前往执行体健康页重新登录或等待限流熔断恢复后再派发。",
+        })
+    return alerts
+
+
+def insights_alerts(days: int = 7) -> str:
+    """GET /api/insights/alerts：纯本地只读聚合计数，绝不返回任务/会话正文或路径。"""
+    try:
+        try:
+            dnum = int(days)
+        except (TypeError, ValueError):
+            dnum = 7
+        dnum = max(1, min(90, dnum))
+        now_ts = time.time()
+        cutoff = now_ts - dnum * 86400.0
+
+        import agent_errors
+        health_data = {}
+        try:
+            health_data = agent_errors.health() or {}
+        except Exception:
+            health_data = {}
+
+        code_counts: dict[str, int] = {}
+        failed_tasks = 0
+        ts_mod = None
+        try:
+            import task_state as ts_mod
+        except Exception:
+            ts_mod = None
+        task_obj = _pm_local_json("task_state.json", ts_mod, "STATE_FILE")
+        tasks = task_obj.get("tasks", {}) if isinstance(task_obj, dict) else {}
+        if isinstance(tasks, dict):
+            task_iter = tasks.values()
+        elif isinstance(tasks, list):
+            task_iter = tasks
+        else:
+            task_iter = []
+        for t in task_iter:
+            if not isinstance(t, dict):
+                continue
+            if str(t.get("status") or "") != "failed":
+                continue
+            try:
+                ts = float(t.get("updated_ts") or t.get("created_ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts and ts < cutoff:
+                continue
+            failed_tasks += 1
+            err = t.get("error") if isinstance(t.get("error"), dict) else {}
+            code = _pm_safe_code(err.get("code") or t.get("error_code"))
+            code_counts[code] = code_counts.get(code, 0) + 1
+
+        # task_state 无失败样本时，退到 sessions 的 ok=False 纯计数（不读 prompt/reply）。
+        if failed_tasks == 0:
+            sess_path = _pm_resolve_file("sessions.jsonl")
+            try:
+                cp_mod = None
+                try:
+                    import context_pack as cp_mod
+                except Exception:
+                    cp_mod = None
+                if Path(DATA) == _PM_BASE_DATA and cp_mod is not None and getattr(cp_mod, "SESSIONS", None):
+                    cand = Path(cp_mod.SESSIONS)
+                    if cand != (_PM_BASE_DATA / "sessions.jsonl") and cand.is_file():
+                        sess_path = cand
+                if sess_path.is_file():
+                    for line in sess_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            r = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(r, dict) or r.get("ok") is not False:
+                            continue
+                        try:
+                            ts = float(r.get("ts") or 0)
+                        except (TypeError, ValueError):
+                            ts = 0.0
+                        if ts and ts < cutoff:
+                            continue
+                        err = r.get("error") if isinstance(r.get("error"), dict) else {}
+                        code = _pm_safe_code(err.get("code") or r.get("error_code"))
+                        code_counts[code] = code_counts.get(code, 0) + 1
+            except Exception:
+                pass
+
+        # 再退到健康账本窗口内失败（便于 health() 直接驱动告警）。
+        total_fail = failed_tasks or sum(code_counts.values())
+        if total_fail == 0 and isinstance(health_data, dict):
+            for ent in health_data.values():
+                if not isinstance(ent, dict) or ent.get("ok") is not False:
+                    continue
+                try:
+                    ts = float(ent.get("ts") or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if ts and ts < cutoff:
+                    continue
+                err = ent.get("error") if isinstance(ent.get("error"), dict) else {}
+                code = _pm_safe_code(err.get("code") or ent.get("code"))
+                code_counts[code] = code_counts.get(code, 0) + 1
+                total_fail += 1
+
+        ck_obj = None
+        try:
+            import local_insights as li
+            ck_obj = _pm_local_json("checkin_log.json", li, "CHECKIN_FILE")
+        except Exception:
+            ck_obj = _pm_local_json("checkin_log.json")
+        checkin_rows = ck_obj if isinstance(ck_obj, list) else []
+        if checkin_rows:
+            checkin_rows = [r for r in checkin_rows if isinstance(r, dict) and (
+                not r.get("ts") or float(r.get("ts") or 0) >= cutoff - 86400.0)]
+
+        circuit_agents = set()
+        rc_mod = None
+        try:
+            import agent_errors as rc_mod
+        except Exception:
+            rc_mod = None
+        rc_obj = _pm_local_json("rate_cooldown.json", rc_mod, "RATE_STATE_FILE")
+        if isinstance(rc_obj, dict):
+            for k, ent in rc_obj.items():
+                if isinstance(ent, dict) and ent.get("circuit_open"):
+                    circuit_agents.add(str(ent.get("agent") or k))
+
+        alerts = _evaluate_insights_alerts(
+            health_data, code_counts, total_fail, checkin_rows, circuit_agents,
+            days=dnum, now_ts=now_ts)
+        return _j(True, alerts=alerts)
+    except Exception:
+        return _j(False, alerts=[], message="本地异常告警聚合失败")
+
+
+def plan_reassign_step(payload: dict) -> str:
+    """POST /api/plans/reassign：只更换步骤执行体，由用户确认后再执行。"""
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    plan_id = str(payload.get("plan_id") or "").strip()
+    step_id = str(payload.get("step_id") or "").strip()
+    agent = str(payload.get("agent") or "").strip()
+    if not plan_id or not step_id or not agent:
+        return _j(False, message="plan_id、step_id、agent 不能为空")
+    try:
+        import task_planner
+        res = task_planner.reassign_step(
+            plan_id, step_id, agent, str(payload.get("note") or ""))
+        plan = None
+        if hasattr(task_planner, "get_plan"):
+            gp = task_planner.get_plan(plan_id)
+            if isinstance(gp, dict) and gp.get("ok"):
+                plan = gp.get("plan")
+        if plan is None:
+            plan = res.get("step") or {}
+        return _j(True, plan=plan, message="已更换执行体，确认后开始执行")
+    except ValueError as e:
+        return _j(False, message=str(e)[:200])
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+# ---------------------------------------------------------------------------
+# A2A-02 可选 A2A 远端执行体 Client 包装（仅追加，默认禁用，凭据只走环境变量）
+# ---------------------------------------------------------------------------
+def _a2a_client_mod():
+    import a2a_client
+    return a2a_client
+
+
+def a2a_remotes_list() -> str:
+    try:
+        return _j(True, items=_a2a_client_mod().list_remotes())
+    except Exception as e:
+        return _j(False, items=[], message=str(e)[:200])
+
+
+def a2a_remote_add(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        item = _a2a_client_mod().add_remote(payload)
+        return _j(True, item=item, remote=item)
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+def a2a_remote_remove(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        rid = str(payload.get("id") or payload.get("remote_id") or "").strip()
+        res = _a2a_client_mod().remove_remote(rid)
+        return _j(True, removed=rid, result=res)
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+def a2a_remote_toggle(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        rid = str(payload.get("id") or payload.get("remote_id") or "").strip()
+        if not rid:
+            raise ValueError("id 不能为空")
+        item = _a2a_client_mod().set_remote_enabled(rid, bool(payload.get("enabled")))
+        return _j(True, item=item, remote=item)
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+def a2a_remote_send(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        rid = str(payload.get("id") or payload.get("remote_id") or "").strip()
+        text = payload.get("text")
+        ctx = str(payload.get("context_id") or "").strip()
+        mod = _a2a_client_mod()
+        if ctx:
+            res = mod.send_task(rid, text, context_id=ctx)
+        else:
+            res = mod.send_task(rid, text)
+        return _j(bool(res.get("ok", True)),
+                  **{k: v for k, v in res.items() if k != "ok"})
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+# ---------------------------------------------------------------------------
+# NF-04 本地项目/工作区包装（仅末尾追加；只读汇总任务快照，不上传路径/内容）
+# ---------------------------------------------------------------------------
+def _ws_mod():
+    import workspaces
+    return workspaces
+
+
+def _ws_local_tasks() -> list:
+    try:
+        _ws_mod()
+        try:
+            import task_state
+        except ImportError:
+            import sys as _sys
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import task_state
+        rows = task_state.tasks_snapshot()
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def workspaces_list() -> str:
+    try:
+        mod = _ws_mod()
+        tasks = _ws_local_tasks()
+        items = []
+        for it in mod.list_workspaces():
+            row = dict(it)
+            row["summary"] = mod.summarize_workspace(it.get("id"), tasks)
+            items.append(row)
+        return _j(True, items=items)
+    except Exception as e:
+        return _j(False, items=[], message=str(e)[:200])
+
+
+def workspaces_save(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        item = _ws_mod().save_workspace(payload)
+        return _j(True, item=item)
+    except ValueError as e:
+        return _j(False, message=str(e)[:200])
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+def workspaces_delete(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        wid = str(payload.get("id") or payload.get("workspace_id") or "").strip()
+        _ws_mod().delete_workspace(wid)
+        return _j(True, id=wid, deleted=True)
+    except ValueError as e:
+        return _j(False, deleted=False, message=str(e)[:200])
+    except Exception as e:
+        return _j(False, deleted=False, message=str(e)[:200])
+
+
+def workspaces_link(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, message="参数必须是对象")
+    try:
+        tid = str(payload.get("task_id") or "").strip()
+        wid = str(payload.get("workspace_id") or "").strip()
+        _ws_mod().link_task(tid, wid)
+        return _j(True, task_id=tid, workspace_id=wid)
+    except ValueError as e:
+        return _j(False, message=str(e)[:200])
+    except Exception as e:
+        return _j(False, message=str(e)[:200])
+
+
+def workspaces_context(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return _j(False, context="", message="参数必须是对象")
+    try:
+        wid = str(payload.get("id") or payload.get("workspace_id") or "").strip()
+        try:
+            budget = int(payload.get("budget_chars", 800))
+        except (TypeError, ValueError):
+            budget = 800
+        budget = max(1, min(20000, budget))
+        ctx = _ws_mod().context_brief(wid, budget_chars=budget)
+        return _j(True, context=ctx, chars=len(ctx))
+    except ValueError as e:
+        return _j(False, context="", message=str(e)[:200])
+    except Exception as e:
+        return _j(False, context="", message=str(e)[:200])

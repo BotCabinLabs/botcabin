@@ -98,6 +98,17 @@
                     title="复制本任务最新回复" @click="copyReply">
               {{ copied ? '✓ 已复制' : '复制回复' }}
             </button>
+            <button v-if="task.task_id" type="button" class="tf-op"
+                    title="导出本任务 Markdown 报告（任务、回复、产物清单）"
+                    :disabled="reportBusy" @click="downloadReport('md')">
+              {{ reportBusy ? '导出中…' : '导出报告' }}
+            </button>
+            <button v-if="task.task_id" type="button" class="tf-op"
+                    data-testid="tf-export-html"
+                    title="导出本任务 HTML 报告（自包含、离线可看）"
+                    :disabled="reportBusy" @click="downloadReport('html')">
+              导出 HTML
+            </button>
           </div>
         </header>
 
@@ -146,6 +157,10 @@
                         @click="doErrorAction(task, act)">{{ act.label }}</button>
               </div>
             </div>
+            <FirstTaskGuide
+              v-if="showFirstAid(task)" compact :task="task"
+              :show-actions="!errorActions(task).length"
+              @action="(k, meta) => onFirstAidAction(k, meta)" />
             <div v-if="task.route_reason" class="tf-route" :title="maskPaths(task.route_reason)">
               {{ maskPaths(task.route_reason) }}
             </div>
@@ -256,6 +271,47 @@
               <div v-else class="tf-empty-line">还没有回复文本。</div>
             </section>
 
+            <!-- 2026-12-28 结果工作区：超长回复全文工件（按轮次查看/复制/下载） -->
+            <section v-if="artifacts.length || replyTruncated" class="tf-section tf-artifacts"
+                     aria-label="结果产物">
+              <div class="tf-section-head">
+                <span>结果产物</span>
+                <small>{{ replyTruncated ? '回复超过摘要上限，完整内容已保存为本机工件' : '完整结果工件' }}</small>
+              </div>
+              <div v-if="replyTruncated && !artifacts.length" class="tf-art-note">
+                当前只显示摘要（{{ (task.reply || '').length }} / {{ task.reply_chars }} 字），完整结果暂不可用。
+              </div>
+              <div v-for="a in artifacts" :key="'art-' + a.turn" class="tf-art-row">
+                <button type="button" class="tf-art-head"
+                        :aria-expanded="artOpen && artTurn === a.turn"
+                        @click="toggleArtifact(a.turn)">
+                  <span class="tf-art-title">第 {{ a.turn }} 轮完整结果</span>
+                  <span class="tf-art-meta mono">{{ a.chars || '—' }} 字</span>
+                  <span class="tf-art-caret">{{ artOpen && artTurn === a.turn ? '收起 ⌃' : '展开 ⌄' }}</span>
+                </button>
+                <div v-if="artOpen && artTurn === a.turn" class="tf-art-body">
+                  <div v-if="artBusy" class="tf-art-loading">正在读取完整结果…</div>
+                  <InlineNotice v-else-if="artErr" type="error" title="读取完整结果失败"
+                                :message="artErr" action-text="重试" @action="loadArtifact(a.turn)" />
+                  <template v-else-if="artByTurn[a.turn]">
+                    <div class="tf-art-ops">
+                      <span class="tf-art-chars mono">{{ artByTurn[a.turn].chars }} 字</span>
+                      <button type="button" class="tf-op" @click="copyArtifact(a)">复制全文</button>
+                      <button type="button" class="tf-op" @click="downloadArtifact(a)">下载 .md</button>
+                    </div>
+                    <pre class="tf-art-text">{{ artByTurn[a.turn].text }}</pre>
+                  </template>
+                </div>
+              </div>
+              <div class="tf-report-row">
+                <span>任务报告</span>
+                <button type="button" class="tf-op" :disabled="reportBusy"
+                        @click="downloadReport('md')">导出 .md</button>
+                <button type="button" class="tf-op" :disabled="reportBusy"
+                        @click="downloadReport('json')">导出 .json</button>
+              </div>
+            </section>
+
             <!-- 排队中的跟进 -->
             <section v-if="(task.follow_ups || []).length" class="tf-section" aria-label="排队中的跟进">
               <div class="tf-section-head"><span>排队中的跟进</span><small>本轮结束后自动发送</small></div>
@@ -287,7 +343,10 @@
                 <div v-if="(task.events || []).length" class="tf-timeline">
                   <div v-for="(ev, i) in (task.events || [])" :key="'e-' + i"
                        class="tf-tl-row" :class="'k-' + (ev.kind || 'info')">
-                    <span class="tf-tl-time mono">{{ fmtClock(ev.ts) }}</span>
+                    <span class="tf-tl-time mono">
+                      {{ fmtClock(ev.ts) }}
+                      <small v-if="eventDelta(ev, i)" class="tf-tl-delta">{{ eventDelta(ev, i) }}</small>
+                    </span>
                     <span class="tf-tl-rail"><i></i></span>
                     <span class="tf-tl-main">
                       <b>{{ ev.label }}</b>
@@ -410,6 +469,9 @@ import { api } from '../api.js'
 import { toast, showError, confirmAction } from '../feedback.js'
 import { track, errorCode } from '../analytics.js'
 import AgentMentionPanel from '../components/AgentMentionPanel.vue'
+import InlineNotice from '../components/InlineNotice.vue'
+import FirstTaskGuide from '../components/FirstTaskGuide.vue'
+import { hasFirstAid } from '../utils/firstAid.js'
 import {
   mentionQuery, removeMention, filterAgentChoices,
   loadRecentAgents, rememberAgent, orderByRecent, agentStateOfPhase
@@ -443,6 +505,85 @@ const processOpen = ref(false)
 
 const taskId = computed(() => String(route.params.id || ''))
 const task = computed(() => tasks.value.find(t => t.task_id === taskId.value) || null)
+// 2026-12-28 结果产物：列出全文工件，按需懒加载，不进入 3s 轮询
+const artOpen = ref(false)
+const artTurn = ref(null)
+const artBusy = ref(false)
+const artErr = ref('')
+const artByTurn = ref({})
+const reportBusy = ref(false)
+const artifacts = computed(() => {
+  const t = task.value
+  if (!t) return []
+  if (Array.isArray(t.reply_artifacts) && t.reply_artifacts.length) {
+    return t.reply_artifacts.slice().sort((a, b) => Number(b.turn || 0) - Number(a.turn || 0))
+  }
+  if (t.reply_artifact) {
+    return [{ turn: t.reply_artifact_turn || 1, path: t.reply_artifact, chars: t.reply_chars || 0 }]
+  }
+  return []
+})
+const replyTruncated = computed(() => {
+  const t = task.value
+  if (!t) return false
+  return Number(t.reply_chars || 0) > String(t.reply || '').length
+})
+async function loadArtifact(turn) {
+  if (!task.value || turn === null || turn === undefined) return
+  if (artByTurn.value[turn]) return
+  const tid = task.value.task_id
+  artBusy.value = true
+  artErr.value = ''
+  try {
+    const r = await api.taskArtifact(tid, turn)
+    if (!task.value || task.value.task_id !== tid) return
+    if (!r || r.ok === false) throw new Error((r && r.message) || '完整结果读取失败')
+    artByTurn.value = { ...artByTurn.value, [turn]: { text: r.text || '', chars: r.chars || (r.text || '').length } }
+  } catch (e) {
+    if (task.value && task.value.task_id === tid) {
+      artErr.value = explainError(e, '完整结果读取失败').message
+    }
+  } finally {
+    if (task.value && task.value.task_id === tid) artBusy.value = false
+  }
+}
+function toggleArtifact(turn) {
+  if (artOpen.value && artTurn.value === turn) { artOpen.value = false; return }
+  artOpen.value = true
+  artTurn.value = turn
+  loadArtifact(turn)
+}
+async function copyArtifact(a) {
+  const item = artByTurn.value[a.turn]
+  if (!item) return
+  const ok = await copyText(item.text || '')
+  toast(ok ? '已复制完整结果' : '复制失败，请手动选择文本', ok ? 'success' : 'error')
+}
+function downloadArtifact(a) {
+  const item = artByTurn.value[a.turn]
+  if (!item) return
+  try {
+    const blob = new Blob([item.text || ''], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    const safeId = String(task.value.task_id || 'task').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 40)
+    link.download = `task-${safeId}-turn-${a.turn}.md`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1500)
+  } catch {
+    toast('下载失败，请复制全文', 'error')
+  }
+}
+watch(taskId, () => {
+  artOpen.value = false
+  artTurn.value = null
+  artBusy.value = false
+  artErr.value = ''
+  artByTurn.value = {}
+})
 
 const activeList = computed(() =>
   tasks.value
@@ -494,6 +635,17 @@ function thinkingTitle(t) {
   if (t.status === 'awaiting_input') return '等待你的回复'
   if (t.phase === 'waiting_reply' || t.phase === 'running') return '正在思考'
   return phaseLabel(t) || '正在处理'
+}
+// 仿可观测性 trace 的最小增量：展示相邻事件间隔，快速定位卡在哪一步
+function eventDelta(ev, i) {
+  const list = (task.value && task.value.events) || []
+  if (!ev || i <= 0) return ''
+  const prev = list[i - 1]
+  const d = Number(ev.ts || 0) - Number((prev && prev.ts) || 0)
+  if (!(d > 0)) return ''
+  if (d < 1) return '+' + Math.max(1, Math.round(d * 1000)) + 'ms'
+  if (d < 60) return '+' + (Math.round(d * 10) / 10) + 's'
+  return '+' + Math.round(d) + 's'
 }
 function thinkingSummary(t) {
   if (!t) return ''
@@ -1206,6 +1358,59 @@ function errorActions(t) {
   }
   return [{ action: 'copy_diag', label: '复制诊断', primary: true }]
 }
+// NF-09 / NF-12：失败任务在错误区附近展示紧凑引导；已有 errorActions 时不重复按钮。
+function showFirstAid(t) {
+  if (!t || t.status !== 'failed') return false
+  if ((t.lifecycle || 'open') === 'closed') return false
+  if (isUncertain(t)) return false
+  return hasFirstAid(t)
+}
+async function onFirstAidAction(kind, meta = {}) {
+  const t = task.value
+  if (!t || !kind) return
+  try {
+    if (kind === 'copy-diag' || kind === 'copy_diag') {
+      const ok = await doCopyDiagnostic(t)
+      if (!ok) {
+        const summary = [
+          `task_id: ${t.task_id}`, `status: ${t.status || ''}`,
+          `error_code: ${t.error_code || ''}`, `error_label: ${t.error_label || ''}`,
+          maskPaths(t.error_hint || t.reply || '').slice(0, 500),
+        ].join('\n')
+        const ok2 = await copyText(summary)
+        toast(ok2 ? '已复制错误摘要' : '复制失败，请手动复制错误信息', ok2 ? 'success' : 'error')
+      }
+      return
+    }
+    if (kind === 'retry' || kind === 'retry-send') {
+      await doErrorAction(t, { action: 'retry', label: '重试' })
+      return
+    }
+    if (kind === 'open-agents' || kind === 'open-login') {
+      router.push('/agents')
+      return
+    }
+    if (kind === 'open-settings') {
+      router.push('/settings')
+      return
+    }
+    if (kind === 'confirm') {
+      if (t.status === 'confirm' || t.needs_action_kind === 'confirm') await doConfirm(true)
+      else nextTick(() => { if (fuTa.value) fuTa.value.focus() })
+      return
+    }
+    if (kind === 'answer') {
+      nextTick(() => { if (fuTa.value) fuTa.value.focus() })
+      return
+    }
+    if (kind === 'first-task') {
+      router.push('/home')
+      return
+    }
+  } catch (e) {
+    // 引导动作失败不影响原页面布局与既有 errorActions 按钮
+  }
+}
 async function doCopyDiagnostic(t) {
   try {
     const r = await api.taskDiagnostic(t.task_id)
@@ -1437,6 +1642,30 @@ async function copyReply() {
   copied.value = true
   toast('已复制回复', 'success')
   setTimeout(() => { copied.value = false }, 1600)
+}
+async function downloadReport(fmt = 'md') {
+  if (!task.value || reportBusy.value) return
+  const tid = task.value.task_id
+  reportBusy.value = true
+  try {
+    const r = await api.taskReport(tid, fmt)
+    if (!r || r.ok === false) throw new Error((r && r.message) || '报告生成失败')
+    const blob = new Blob([r.text || ''], { type: r.mime || 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    const safeId = String(tid || 'task').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 40)
+    link.download = r.filename || `task-${safeId}-report.${fmt}`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1500)
+    toast('已导出任务报告', 'success')
+  } catch (e) {
+    showError({ ...explainError(e, '导出任务报告失败'), retry: () => downloadReport(fmt) })
+  } finally {
+    reportBusy.value = false
+  }
 }
 
 let tickTimer = null
@@ -1823,7 +2052,8 @@ watch(taskId, async () => {
   display: grid; grid-template-columns: 62px 14px minmax(0, 1fr);
   gap: 6px; align-items: start; padding: 3px 0;
 }
-.tf-tl-time { font-size: 10px; color: var(--fg-faint); padding-top: 2px; }
+.tf-tl-time { font-size: 10px; color: var(--fg-faint); padding-top: 2px; text-align: right; }
+.tf-tl-delta { display: block; margin-top: 1px; font-size: 9px; color: var(--fg-faint); opacity: .85; }
 .tf-tl-rail { position: relative; display: flex; justify-content: center; padding-top: 5px; }
 .tf-tl-rail::before {
   content: ''; position: absolute; top: 0; bottom: -8px; width: 1px; background: var(--border);
@@ -1857,24 +2087,72 @@ watch(taskId, async () => {
 .tf-info-grid b { font-weight: 500; color: var(--fg); font-size: 11px; }
 .tf-info-path { margin-top: 6px; font-size: 10px; color: var(--fg-faint); overflow-wrap: anywhere; }
 
+/* 2026-12-28 结果产物（超长回复全文工件） */
+.tf-artifacts { gap: 6px; }
+.tf-art-note { font-size: 11px; color: var(--warn); line-height: 1.6; }
+.tf-art-row {
+  border: 1px solid var(--border-faint);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+.tf-art-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tf-art-head:hover { background: var(--bg-hover); }
+.tf-art-title { font-size: 12px; font-weight: 600; }
+.tf-art-meta { font-size: 10px; color: var(--fg-faint); }
+.tf-art-caret { margin-left: auto; font-size: 10.5px; color: var(--fg-faint); }
+.tf-art-body { border-top: 1px solid var(--border-faint); padding: 8px 10px 10px; }
+.tf-art-loading { font-size: 11px; color: var(--fg-dim); padding: 4px 0; }
+.tf-art-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 7px; }
+.tf-report-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border-faint); }
+.tf-report-row > span { font-size: 12px; color: var(--muted, #6b7280); margin-right: 2px; }
+.tf-art-chars { margin-right: auto; font-size: 10px; color: var(--fg-faint); }
+.tf-art-text {
+  margin: 0;
+  padding: 9px 10px;
+  max-height: 380px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border-faint);
+  border-radius: 8px;
+  background: var(--bg-card);
+  color: var(--fg-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
 .tf-jump {
   position: absolute; right: 18px; bottom: 86px; z-index: 3;
   border: 1px solid var(--accent-line); background: var(--bg-elev);
   color: var(--accent); border-radius: 999px; padding: 5px 12px;
-  font-size: 11px; cursor: pointer; box-shadow: 0 6px 16px -8px var(--shade);
+  font-size: 11px; cursor: pointer; box-shadow: none;
 }
 .tf-composer {
   flex: none; position: relative; z-index: 2;
   display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px;
   padding: 10px 14px 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-faint);
   background: var(--bg-elev);
-  box-shadow: 0 -14px 24px -22px rgb(var(--shade) / .55);
+  box-shadow: none;
 }
 .tf-input {
   flex: 1; min-width: 180px; resize: none;
   min-height: 38px; max-height: 120px;
-  border: 1px solid var(--border); border-radius: 10px;
+  border: 1px solid var(--border-faint); border-radius: 10px;
   background: var(--bg-card); color: var(--fg);
   padding: 9px 11px; font-size: 12.5px; line-height: 1.5;
   font-family: inherit; outline: none;
@@ -1952,5 +2230,27 @@ watch(taskId, async () => {
   .tf-head { padding: 10px 12px; }
   .tf-scroll { padding: 12px; }
   .tf-info-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .tf-composer { gap: 6px; padding: 8px 10px 10px; }
+  .tf-part-bar { order: 1; flex: 1 1 100%; margin-bottom: 0; }
+  .tf-input {
+    order: 2;
+    flex: 1 1 100%;
+    min-width: 0;
+    min-height: 56px;
+    font-size: 13px;
+  }
+  .tf-send {
+    order: 3;
+    margin-left: auto;
+    min-height: 34px;
+    padding: 0 16px;
+  }
+  .tf-composer-hint { order: 4; font-size: 10px; line-height: 1.55; }
+  .tf-at-chip, .tf-at-panel { order: 0; }
+  .tf-part-row { align-items: flex-start; }
+  .tf-part-name { min-width: 0; }
+  .tf-part-desc { flex-basis: 100%; min-width: 0; }
 }
 </style>

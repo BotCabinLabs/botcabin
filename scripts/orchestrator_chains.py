@@ -222,6 +222,26 @@ def delete_pipeline(pid: str) -> dict[str, Any]:
     return {"ok": True, "deleted": pid}
 
 
+def _run_summary(steps: list[dict[str, Any]], status: str) -> dict[str, Any]:
+    """有界流水线结果摘要（不改原始步骤/正文，仅给人工拍板提供可读汇总）。"""
+    lines = []
+    for s in steps or []:
+        st = "完成" if s.get("ok") else ("超时" if s.get("timeout_pending") else "失败")
+        lines.append("- %s（%s）：%s" % (s.get("label") or s.get("role") or "步骤",
+                                       s.get("agent") or "?", st))
+    last = next((s for s in reversed(steps or [])
+                 if s.get("ok") and str(s.get("reply") or "").strip()), {})
+    done = sum(1 for s in (steps or []) if s.get("ok"))
+    return {
+        "headline": "流水线完成，等待你拍板" if status == "waiting_human"
+        else ("流水线部分完成/需接力" if status == "timeout_pending" else "流水线失败"),
+        "steps_total": len(steps or []),
+        "steps_done": done,
+        "text": "\n".join(lines),
+        "final_excerpt": str(last.get("reply") or "").strip()[:1200],
+    }
+
+
 def _update_run(run_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     with _LOCK:
         runs = _load_json(_runs_path(), {})
@@ -415,6 +435,7 @@ def start_run(payload: dict[str, Any], *, sync: bool = False) -> dict[str, Any]:
                     "status": final_st,
                     "steps": steps,
                     "verdict": {"mode": "compare", "ready_for_choice": ok_any and not pending_any},
+                    "summary": _run_summary(steps, final_st),
                 })
                 return
 
@@ -422,10 +443,12 @@ def start_run(payload: dict[str, Any], *, sync: bool = False) -> dict[str, Any]:
             s1 = _dispatch_step(text, agent=agent_a, repo_path=repo_path, isolation=isolation)
             steps = [{"role": "step1", "label": "主执行", "agent": agent_a, **s1}]
             if s1.get("timeout_pending"):
-                _update_run(run_id, {"status": "timeout_pending", "steps": steps})
+                _update_run(run_id, {"status": "timeout_pending", "steps": steps,
+                                     "summary": _run_summary(steps, "timeout_pending")})
                 return
             if not s1.get("ok"):
-                _update_run(run_id, {"status": "failed", "steps": steps})
+                _update_run(run_id, {"status": "failed", "steps": steps,
+                                     "summary": _run_summary(steps, "failed")})
                 return
 
             # 若启用了 worktree，附带只读 diff 摘要给审查者
@@ -464,10 +487,12 @@ def start_run(payload: dict[str, Any], *, sync: bool = False) -> dict[str, Any]:
                     )
                 except Exception:
                     pass
+            final_st = "timeout_pending" if s2.get("timeout_pending") else "waiting_human"
             _update_run(run_id, {
-                "status": "timeout_pending" if s2.get("timeout_pending") else "waiting_human",
+                "status": final_st,
                 "steps": steps,
                 "verdict": verdict,
+                "summary": _run_summary(steps, final_st),
             })
         except Exception as e:
             _update_run(run_id, {"status": "failed", "error": str(e)[:200]})

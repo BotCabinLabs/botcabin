@@ -21,11 +21,11 @@ Turn the AI apps and CLI agents already on your device into one local fleet you 
 
 ## Download
 
-**BotCabin v1.0.0-beta.4** — Windows 10/11 · about 24 MB · public beta
+**BotCabin v1.0.0-beta.5** — Windows 10/11 · about 24 MB · public beta
 
-- [Download BotCabin-1.0.0-beta.4.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/BotCabin-1.0.0-beta.4.exe)
-- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/SHA256SUMS.txt)
-- [Release notes](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.4) · [Website](https://botcabin.si/)
+- [Download BotCabin-1.0.0-beta.5.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.5/BotCabin-1.0.0-beta.5.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.5/SHA256SUMS.txt)
+- [Release notes](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.5) · [Website](https://botcabin.si/)
 
 The build is unsigned; verify the SHA-256 before running. The website provides the primary download and automatic updates; GitHub Releases keeps a mirror of the same file.
 

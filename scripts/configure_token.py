@@ -405,6 +405,13 @@ except Exception:
     pass
 
 
+class LocalHTTPServer(ThreadingHTTPServer):
+    """本机桥监听：提高 backlog，避免控制台多请求并发时短暂拒绝连接。"""
+    daemon_threads = True
+    request_queue_size = 64
+    allow_reuse_address = True
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: bytes, ctype: str,
               headers: dict | None = None) -> None:
@@ -418,6 +425,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        _a2a_path = urlparse(self.path).path
+        if _a2a_path in ("/.well-known/agent-card.json", "/a2a/agent-card.json"):
+            try:
+                import a2a_server
+                _host = self.headers.get("Host") or "127.0.0.1"
+                _base = "http://%s/a2a" % _host
+                _code, _body = a2a_server.handle_get_agent_card(dict(self.headers), _base)
+            except Exception:
+                _code, _body = 500, {"error": "agent card unavailable"}
+            self._send(_code, json.dumps(_body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+            return
+        if _a2a_path == "/api/a2a-prefs":
+            try:
+                import a2a_server
+                self._send(200, json.dumps({"ok": True, "prefs": a2a_server.get_prefs()},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception:
+                self._send(500, json.dumps({"ok": False, "message": "读取失败"},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         # 2026-12-05 产品收口: 根路径/旧仪表盘统一跳转到 Vue 控制台,
         # 旧 HTML 页保留在 /legacy 供排障(其 API 仍可用)。
         if self.path in ("/", "/index.html"):
@@ -513,6 +543,67 @@ class Handler(BaseHTTPRequestHandler):
             return
         # ---- M2 控制台 API(2026-12-01, 实现集中 m2_api.py) ----
         _p = urlparse(self.path).path
+        if _p == "/api/a2a-remotes":
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.a2a_remotes_list().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/insights":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                days = int((q.get("days") or ["7"])[0])
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.insights_overview(days).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/workspaces":
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.workspaces_list().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/project-memory":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                pk = (q.get("project_key") or [""])[0]
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.project_memory_list(pk).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/insights/alerts":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                days = int((q.get("days") or ["7"])[0])
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.insights_alerts(days).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         if _p == "/api/usage":
             try:
                 # parse_qs 已在模块级导入(第26行); 此处的局部 import 会把
@@ -621,6 +712,18 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
+        if _p == "/api/recurring":
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.recurring_list_json().encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "items": [],
+                                            "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         if _p == "/api/whats-new":
             try:
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -637,8 +740,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                 import failure_ledger
+                summary = failure_ledger.summary()
+                try:
+                    import client_events
+                    summary["semantic_pending_upload"] = client_events.pending_count()
+                except Exception:
+                    summary["semantic_pending_upload"] = 0
                 payload = {"ok": True,
-                           "summary": failure_ledger.summary(),
+                           "summary": summary,
                            "recent": failure_ledger.read_recent(20)}
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
@@ -670,6 +779,23 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p in ("/api/template-library", "/api/template-library/export"):
+            # NF-07: 统一任务/计划/流水线模板库（本地只读列表/导出）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                q = parse_qs(urlparse(self.path).query)
+                if _p.endswith("/export"):
+                    body = m2_api.template_library_export((q.get("id") or [""])[0])
+                else:
+                    body = m2_api.template_library_list()
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
@@ -785,6 +911,24 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
+        if _p in ("/api/plans", "/api/plan"):
+            # beta.5 核心 1：可接管任务计划（模板/草稿/运行列表/详情）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import task_planner as _tp
+                q = parse_qs(urlparse(self.path).query)
+                if _p == "/api/plans":
+                    body = json.dumps(_tp.dashboard(), ensure_ascii=False)
+                else:
+                    pid = str((q.get("plan_id") or q.get("id") or [""])[0] or "")
+                    body = json.dumps(_tp.get_plan(pid), ensure_ascii=False)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         if _p in ("/api/scheduler/rank", "/api/scheduler/plan", "/api/scheduler/prefs"):
             # P0-2 / P1-B: 动态多信号调度评分、推荐链规划与策略查询（只读，不触发 CDP/桌面）
             try:
@@ -812,6 +956,19 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     body = json.dumps(res, ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/privacy/consent":
+            # 首次启动明确同意：匿名产品改进统计（只读状态；写入走 POST）
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import failure_ledger
+                self._send(200, json.dumps(failure_ledger.consent_state(),
+                                           ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
@@ -862,10 +1019,37 @@ class Handler(BaseHTTPRequestHandler):
                 import m2_api
                 q = parse_qs(urlparse(self.path).query)
                 tid = (q.get("task_id") or [""])[0]
-                self._send(200, m2_api.task_artifact(tid).encode("utf-8"),
+                turn = (q.get("turn") or [""])[0]
+                self._send(200, m2_api.task_artifact(tid, turn).encode("utf-8"),
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/tasks/report":
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                q = parse_qs(urlparse(self.path).query)
+                tid = (q.get("task_id") or [""])[0]
+                fmt = (q.get("format") or ["md"])[0]
+                self._send(200, m2_api.task_report(tid, fmt).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                                           "application/json; charset=utf-8")
+            return
+        if _p == "/api/shell-prefs":
+            # 桌面壳偏好：关窗驻留托盘开关（纯本地文件；桌面壳点 × 时读取）
+            try:
+                import shell_prefs
+                self._send(200, json.dumps({"ok": True, "prefs": shell_prefs.get_prefs()},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception:
+                self._send(500, json.dumps({"ok": False, "message": "读取失败"},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
@@ -1166,10 +1350,108 @@ class Handler(BaseHTTPRequestHandler):
         return (self.headers.get("X-Requested-With") or "") == "xiaozhi-local"
 
     def do_POST(self) -> None:
+        if urlparse(self.path).path in ("/a2a", "/a2a/rpc", "/a2a/v1/message:send"):
+            try:
+                _len = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                _len = -1
+            if _len < 0 or _len > 256 * 1024:
+                self._send(413, json.dumps({"error": "payload too large"}).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            try:
+                _raw = self.rfile.read(_len) if _len else b"{}"
+                _payload = json.loads(_raw.decode("utf-8") or "{}")
+                if not isinstance(_payload, dict):
+                    raise ValueError("expected object")
+            except Exception:
+                self._send(400, json.dumps({"error": "invalid JSON body"}).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            try:
+                import a2a_server
+                _code, _body = a2a_server.handle_rpc(_payload, dict(self.headers))
+            except Exception:
+                _code, _body = 500, {"error": "internal A2A error"}
+            self._send(_code, json.dumps(_body, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8")
+            return
         if not self._local_guard_ok():
             self._send(403, json.dumps({"ok": False,
                                         "message": "仅允许本机配置页发起的写操作"}).encode("utf-8"),
                        "application/json; charset=utf-8")
+            return
+        if urlparse(self.path).path == "/api/shell-prefs":
+            # 桌面壳偏好：关窗驻留托盘开关（纯本地文件；桌面壳点 × 时读取）
+            try:
+                _len = int(self.headers.get("Content-Length") or 0)
+                if _len < 0 or _len > 65536:
+                    raise ValueError("invalid Content-Length")
+                _payload = json.loads(self.rfile.read(_len).decode("utf-8")) if _len else {}
+                import shell_prefs
+                _prefs = shell_prefs.set_prefs(_payload if isinstance(_payload, dict) else {})
+                self._send(200, json.dumps({"ok": True, "prefs": _prefs},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except ValueError as e:
+                self._send(400, json.dumps({"ok": False, "message": str(e)[:120]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception:
+                self._send(500, json.dumps({"ok": False, "message": "保存失败"},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if urlparse(self.path).path == "/api/a2a-prefs":
+            try:
+                _len = int(self.headers.get("Content-Length") or 0)
+                if _len < 0 or _len > 65536:
+                    raise ValueError("invalid Content-Length")
+                _payload = json.loads(self.rfile.read(_len).decode("utf-8")) if _len else {}
+                import a2a_server
+                _prefs = a2a_server.save_prefs(_payload)
+                self._send(200, json.dumps({"ok": True, "prefs": _prefs},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except ValueError as e:
+                self._send(400, json.dumps({"ok": False, "message": str(e)[:120]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception:
+                self._send(500, json.dumps({"ok": False, "message": "保存失败"},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if urlparse(self.path).path in ("/api/a2a-remotes/add", "/api/a2a-remotes/remove",
+                                        "/api/a2a-remotes/toggle", "/api/a2a-remotes/send"):
+            _a2a_route = urlparse(self.path).path
+            try:
+                _a2a_len = int(self.headers.get("Content-Length", 0))
+                if _a2a_len < 0 or _a2a_len > 262144:
+                    raise ValueError("invalid Content-Length")
+                _a2a_payload = json.loads(self.rfile.read(_a2a_len).decode("utf-8")) \
+                    if _a2a_len else {}
+                if not isinstance(_a2a_payload, dict):
+                    _a2a_payload = {}
+            except Exception:
+                _a2a_payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                if _a2a_route == "/api/a2a-remotes/add":
+                    body = m2_api.a2a_remote_add(_a2a_payload)
+                elif _a2a_route == "/api/a2a-remotes/remove":
+                    body = m2_api.a2a_remote_remove(_a2a_payload)
+                elif _a2a_route == "/api/a2a-remotes/toggle":
+                    body = m2_api.a2a_remote_toggle(_a2a_payload)
+                else:
+                    body = m2_api.a2a_remote_send(_a2a_payload)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
             return
         # ---- M2 控制台 API(2026-12-01, 实现集中 m2_api.py) ----
         if self.path == "/api/tasks/status":
@@ -1180,6 +1462,61 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/project-memory/save", "/api/project-memory/delete",
+                         "/api/project-memory/context"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                if self.path == "/api/project-memory/save":
+                    body = m2_api.project_memory_save(payload)
+                elif self.path == "/api/project-memory/delete":
+                    body = m2_api.project_memory_delete(payload)
+                else:
+                    body = m2_api.project_memory_context(payload)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/workspaces/save", "/api/workspaces/delete",
+                         "/api/workspaces/link", "/api/workspaces/context"):
+            if not self._local_guard_ok():
+                self._send(403, json.dumps({"ok": False,
+                                            "message": "仅允许本机配置页发起的写操作"}).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                if self.path == "/api/workspaces/save":
+                    body = m2_api.workspaces_save(payload)
+                elif self.path == "/api/workspaces/delete":
+                    body = m2_api.workspaces_delete(payload)
+                elif self.path == "/api/workspaces/link":
+                    body = m2_api.workspaces_link(payload)
+                else:
+                    body = m2_api.workspaces_context(payload)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
@@ -1307,6 +1644,24 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
+        if self.path == "/api/checkin/manual":
+            # 用户确认已在应用内手动签到：只记状态，不伪造奖励
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.checkin_manual_mark(payload).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         if self.path.startswith("/api/checkin/"):
             # 手动签到入口(magpie 模式: 用户可点, 2026-12-03)
             try:
@@ -1414,8 +1769,21 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                 import failure_ledger
                 res = failure_ledger.upload_pending()
-                self._send(200, json.dumps({"ok": bool(res.get("ok")),
-                                            "result": res},
+                sem = {"ok": True, "sent": 0, "remaining": 0}
+                try:
+                    import client_events
+                    sem = client_events.upload_pending()
+                except Exception as _ce:
+                    sem = {"ok": False, "error": str(_ce)[:80], "sent": 0}
+                combined = {
+                    "ok": bool(res.get("ok")) and bool(sem.get("ok")),
+                    "sent": int(res.get("sent") or 0) + int(sem.get("sent") or 0),
+                    "remaining": int(res.get("remaining") or 0) + int(sem.get("remaining") or 0),
+                    "failure": res,
+                    "semantic": sem,
+                }
+                self._send(200, json.dumps({"ok": combined["ok"],
+                                            "result": combined},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             except Exception as e:
@@ -1435,6 +1803,12 @@ class Handler(BaseHTTPRequestHandler):
                 import failure_ledger
                 want = bool(payload.get("anonymous_upload"))
                 ok = bool(failure_ledger.set_upload_enabled(want))
+                if not want:
+                    try:
+                        import client_events
+                        client_events.clear_queue()
+                    except Exception:
+                        pass
                 self._send(200, json.dumps({"ok": ok, "anonymous_upload": want},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
@@ -1475,6 +1849,73 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json; charset=utf-8")
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path == "/api/recurring/toggle":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                self._send(200, m2_api.recurring_toggle(payload).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/recurring/save", "/api/recurring/delete"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                fn = m2_api.recurring_save if self.path.endswith("/save") else m2_api.recurring_delete
+                self._send(200, fn(payload).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
+        if self.path in ("/api/template-library/save", "/api/template-library/delete",
+                         "/api/template-library/import", "/api/template-library/render"):
+            # NF-07: 统一模板库写入，沿用本机来源守卫与 JSON 请求体边界
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 4 * 1024 * 1024:
+                    self._send(413, json.dumps({"ok": False, "message": "请求过大"},
+                                               ensure_ascii=False).encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import m2_api
+                if self.path.endswith("/save"):
+                    body = m2_api.template_library_save(payload)
+                elif self.path.endswith("/delete"):
+                    body = m2_api.template_library_delete(payload)
+                elif self.path.endswith("/render"):
+                    body = m2_api.template_library_render(payload)
+                else:
+                    body = m2_api.template_library_import(payload)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:200]},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
@@ -1594,6 +2035,54 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             return
+        if self.path in ("/api/plans/draft", "/api/plans/confirm",
+                         "/api/plans/approve", "/api/plans/stop",
+                         "/api/plans/accept", "/api/plans/retry", "/api/plans/reassign",
+                         "/api/plans/templates/save", "/api/plans/templates/delete"):
+            # beta.5 核心 1：任务计划草稿/确认/审批/停止/验收/重跑/换执行体/模板（仅本机写操作）
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 64 * 1024:
+                    self._send(413, json.dumps({"ok": False, "message": "请求过大"},
+                                               ensure_ascii=False).encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                if self.path == "/api/plans/reassign":
+                    import m2_api
+                    body = m2_api.plan_reassign_step(payload if isinstance(payload, dict) else {})
+                    self._send(200, body.encode("utf-8"),
+                               "application/json; charset=utf-8")
+                    return
+                import task_planner as _tp
+                if self.path == "/api/plans/draft":
+                    res = _tp.draft_plan(payload if isinstance(payload, dict) else {})
+                elif self.path == "/api/plans/confirm":
+                    res = _tp.confirm_plan(payload if isinstance(payload, dict) else {})
+                elif self.path == "/api/plans/approve":
+                    res = _tp.approve_plan(payload if isinstance(payload, dict) else {})
+                elif self.path == "/api/plans/stop":
+                    res = _tp.stop_plan(str((payload or {}).get("plan_id") or ""))
+                elif self.path == "/api/plans/accept":
+                    res = _tp.accept_plan(str((payload or {}).get("plan_id") or ""))
+                elif self.path == "/api/plans/retry":
+                    res = _tp.retry_step(payload if isinstance(payload, dict) else {})
+                elif self.path == "/api/plans/templates/save":
+                    res = _tp.save_template(payload if isinstance(payload, dict) else {})
+                else:
+                    res = _tp.delete_template(str((payload or {}).get("id") or ""))
+                self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            return
         if self.path == "/api/scheduler/prefs":
             # P0-2: 保存默认调度策略与自动路由开关（仅本机）
             try:
@@ -1654,6 +2143,56 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
+            return
+        if self.path == "/api/privacy/consent":
+            # 首次启动明确同意：accept 开启匿名统计，decline 保持关闭且清空待发队列
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 8 * 1024:
+                    self._send(413, json.dumps(
+                        {"ok": False, "message": "请求过大"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) \
+                    if length else {}
+            except Exception:
+                payload = {}
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import failure_ledger
+                choice = str((payload or {}).get("choice") or "").strip().lower()
+                if choice not in ("accept", "decline"):
+                    self._send(400, json.dumps(
+                        {"ok": False, "message": "choice 必须是 accept 或 decline"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                ok = bool(failure_ledger.set_consent(choice))
+                if not ok:
+                    self._send(500, json.dumps(
+                        {"ok": False, "message": "保存隐私选择失败"},
+                        ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8")
+                    return
+                if choice == "decline":
+                    try:
+                        import client_events
+                        client_events.clear_queue()
+                    except Exception:
+                        pass
+                st = failure_ledger.consent_state()
+                self._send(200, json.dumps({
+                    "ok": True,
+                    "choice": st.get("choice") or "",
+                    "anonymous_upload": bool(st.get("upload_enabled")),
+                    "required": bool(st.get("required")),
+                }, ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "message": str(e)[:160]},
+                                           ensure_ascii=False).encode("utf-8"),
+                                           "application/json; charset=utf-8")
             return
         if self.path in ("/api/privacy/prefs", "/api/privacy/preview",
                          "/api/privacy/vault/terms"):
@@ -2208,6 +2747,12 @@ def main() -> None:
         pass
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        # 启动时清掉托盘队列里的过期旧通知，避免长期留存/误重放
+        import tray_notify as _tn
+        _tn.prune_stale()
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8877)
     ap.add_argument("--no-browser", action="store_true")
@@ -2215,7 +2760,7 @@ def main() -> None:
 
     url = f"http://127.0.0.1:{args.port}"
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        srv = LocalHTTPServer(("127.0.0.1", args.port), Handler)
     except OSError as e:
         # v0.9.27(2026-12-05): 端口被占此前无 try —— pythonw 静默死亡,
         # 小白只看到"无法访问此网站"。不做任何探测请求(避免对动态地址发包),
@@ -2227,7 +2772,7 @@ def main() -> None:
               f"若控制台已在运行请直接打开 {url}/console/ ; "
               f"否则本次改用备用端口 http://127.0.0.1:{alt}/console/")
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", alt), Handler)
+            srv = LocalHTTPServer(("127.0.0.1", alt), Handler)
             url = f"http://127.0.0.1:{alt}"
         except OSError as e2:
             print(f"[config] 备用端口也不可用: {e2}; "
@@ -2390,6 +2935,8 @@ def main() -> None:
     try:
         import failure_ledger as _fl
         _fl.start_upload_worker(interval=300.0)
+        import client_events as _ce
+        _ce.start_upload_worker(interval=300.0)
         print("[config] 失败账本上报 worker 已启动(默认关闭; 开启后每 5 分钟批量发送)")
     except Exception as _e:
         print(f"[config] 失败账本上报 worker 启动失败(不影响页面): {_e}")

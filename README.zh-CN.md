@@ -20,11 +20,11 @@
 
 ## 下载
 
-**BotCabin v1.0.0-beta.4** — Windows 10/11 · 约 24 MB · 公开测试版
+**BotCabin v1.0.0-beta.5** — Windows 10/11 · 约 24 MB · 公开测试版
 
-- [下载 BotCabin-1.0.0-beta.4.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/BotCabin-1.0.0-beta.4.exe)
-- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.4/SHA256SUMS.txt)
-- [版本说明](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.4) · [官方网站](https://botcabin.si/zh/)
+- [下载 BotCabin-1.0.0-beta.5.exe](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.5/BotCabin-1.0.0-beta.5.exe)
+- [SHA256SUMS.txt](https://github.com/BotCabinLabs/botcabin/releases/download/v1.0.0-beta.5/SHA256SUMS.txt)
+- [版本说明](https://github.com/BotCabinLabs/botcabin/releases/tag/v1.0.0-beta.5) · [官方网站](https://botcabin.si/zh/)
 
 当前构建未做代码签名，运行前请核对 SHA-256。官网提供主下载与自动更新；GitHub Releases 保存同一文件的镜像。
 

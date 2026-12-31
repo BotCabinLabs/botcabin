@@ -2,7 +2,7 @@
   "workbuddy": {
     "driver": "cdp",
     "enabled": true,
-    "default": true,
+    "default": false,
     "timeout": 600,
     "model_prefix": "Hy4",
     "description": "WorkBuddy 通用任务(默认,按任务类型+复杂度自动选模型)",
@@ -391,7 +391,7 @@
   "doubaowork": {
     "driver": "doubaowork",
     "enabled": true,
-    "default": false,
+    "default": true,
     "timeout": 300,
     "model_prefix": "",
     "description": "豆包工作桌面版(CDP 9229, DoubaoWork.exe; 与豆包桌面版复用同一套模型/技能/推理档能力)",

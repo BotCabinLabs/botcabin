@@ -19,9 +19,11 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -245,9 +247,11 @@ def _log_checkin(agent: str, result: dict) -> None:
              "via": result.get("via") or result.get("clicked") or "ui",
              "detail": {k: result[k] for k in
                         ("date", "streak", "reward", "credit", "credits",
-                         "after", "note", "error", "err", "code", "msg",
-                         "woke", "launched",
-                         "wake_seconds", "skip_reason", "launch_left_running")
+                        "after", "note", "error", "err", "code", "msg",
+                        "woke", "launched", "restarted",
+                        "foreground_assist", "foreground_after",
+                        "wake_seconds", "skip_reason", "launch_left_running")
+
                         if k in result}}
     with _lock:
         log = _read_json(CHECKIN_LOG, [])
@@ -272,6 +276,175 @@ def _log_checkin(agent: str, result: dict) -> None:
         if extras:
             keep = keep + extras
         _atomic_write_json(CHECKIN_LOG, keep, indent=1)
+
+
+def list_jobs(include_checkin: bool = True) -> list[dict]:
+    """自动化页/API 用：列出周期任务（脱敏字段投影，不返回内部锁/临时字段）。"""
+    out = []
+    for x in load():
+        if not isinstance(x, dict) or not x.get("id"):
+            continue
+        iid = str(x.get("id"))
+        if iid.startswith("checkin-") and not include_checkin:
+            continue
+        out.append({
+            "id": iid,
+            "text": str(x.get("text") or "")[:500],
+            "agent": str(x.get("agent") or ""),
+            "enabled": bool(x.get("enabled", True)),
+            "interval_min": x.get("interval_min"),
+            "windows": list(x.get("windows") or []),
+            "jitter_min": x.get("jitter_min"),
+            "auto_wake": bool(x.get("auto_wake", True)),
+            "last_run_ts": float(x.get("last_run_ts") or 0),
+            "runs": int(x.get("runs") or 0),
+            "retry_count": int(x.get("retry_count") or 0),
+            "retry_after_ts": float(x.get("retry_after_ts") or 0),
+            "last_retry_reason": str(x.get("last_retry_reason") or "")[:120],
+            "last_error": str(x.get("last_error") or "")[:120],
+            "user_choice": bool(x.get("user_choice")),
+            "is_checkin": iid.startswith("checkin-"),
+        })
+    return out
+
+
+def set_job_enabled(job_id: str, enabled: bool) -> dict:
+    """启用/停用周期任务（checkin-* 走 checkin-prefs，不在此处改）。"""
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise ValueError("缺少任务 id")
+    if jid.startswith("checkin-"):
+        raise ValueError("签到开关请在签到设置中管理")
+    items = load()
+    want = bool(enabled)
+    for x in items:
+        if str(x.get("id") or "") == jid:
+            x["enabled"] = want
+            if want:
+                x.pop("retry_after_ts", None)
+                x.pop("retry_count", None)
+            save(items)
+            return next((j for j in list_jobs() if j["id"] == jid), {"id": jid, "enabled": want})
+    raise ValueError("周期任务不存在: %s" % jid)
+
+
+def checkin_policy_path() -> Path:
+    return DATA.with_name("checkin_policy.json")
+
+
+def get_checkin_policy() -> dict:
+    """自动签到修复策略（显式 opt-in，默认关闭；与 DATA 同目录便于测试隔离）。"""
+    raw = _read_json(checkin_policy_path(), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "auto_restart": bool(raw.get("auto_restart")),
+        "foreground_fallback": bool(raw.get("foreground_fallback")),
+    }
+
+
+def set_checkin_policy(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("签到策略格式错误")
+    cur = get_checkin_policy()
+    for k in ("auto_restart", "foreground_fallback"):
+        if k in payload:
+            cur[k] = bool(payload.get(k))
+    with _lock:
+        _atomic_write_json(checkin_policy_path(), cur, indent=1)
+    return cur
+
+
+def _clean_windows(raw) -> list:
+    out = []
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace("，", ",").split(",")]
+    if isinstance(raw, (list, tuple)):
+        for x in raw:
+            s = str(x or "").strip()
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+            if not m:
+                continue
+            hh, mm = int(m.group(1)), int(m.group(2))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                out.append("%02d:%02d" % (hh, mm))
+    return sorted(set(out))
+
+
+def save_job(payload: dict) -> dict:
+    """新建/编辑自定义周期任务（checkin-* 不允许在此编辑/删除）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("周期任务格式错误")
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise ValueError("任务说明不能为空")
+    if len(text) > 500:
+        raise ValueError("任务说明最多 500 字")
+    agent = str(payload.get("agent") or "").strip().lower()[:40]
+    if not agent or not re.fullmatch(r"[a-z0-9][a-z0-9_\-]*", agent):
+        raise ValueError("请选择执行体")
+    windows = _clean_windows(payload.get("windows"))
+    raw_interval = payload.get("interval_min")
+    if windows:
+        kind = "windows"
+        interval = 1440
+    else:
+        if raw_interval in (None, ""):
+            raise ValueError("请填写运行间隔分钟，或每天运行时间")
+        try:
+            interval = float(raw_interval)
+        except (TypeError, ValueError):
+            raise ValueError("间隔分钟必须是大于 0 的数字")
+        if not (interval > 0) or interval > 43200:
+            raise ValueError("间隔分钟需在 1–43200 之间")
+        interval = int(interval) if float(interval).is_integer() else interval
+        kind = "interval"
+    jid = str(payload.get("id") or "").strip()
+    if jid.startswith("checkin-"):
+        raise ValueError("签到开关请在「每日自动签到」中管理")
+    items = load()
+    existing = next((x for x in items if str(x.get("id") or "") == jid), None) if jid else None
+    if jid and not existing:
+        raise ValueError("周期任务不存在: %s" % jid)
+    if existing:
+        cur = existing
+        cur["text"] = text
+        cur["agent"] = agent
+        cur["interval_min"] = interval
+        cur["windows"] = windows if windows else []
+        cur["enabled"] = bool(payload.get("enabled", cur.get("enabled", True)))
+        cur.pop("retry_after_ts", None)
+        cur.pop("retry_count", None)
+    else:
+        token = "job_" + uuid.uuid4().hex[:8]
+        cur = {
+            "id": token,
+            "text": text,
+            "agent": agent,
+            "interval_min": interval,
+            "enabled": bool(payload.get("enabled", True)),
+            "windows": windows if windows else [],
+            "last_run_ts": 0,
+            "runs": 0,
+            "user_choice": True,
+        }
+        items.append(cur)
+    save(items)
+    return next((j for j in list_jobs() if j["id"] == (existing or cur)["id"]), {})
+
+
+def delete_job(job_id: str) -> dict:
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise ValueError("缺少任务 id")
+    if jid.startswith("checkin-"):
+        raise ValueError("签到集成项不可删除")
+    items = load()
+    kept = [x for x in items if str(x.get("id") or "") != jid]
+    if len(kept) == len(items):
+        raise ValueError("周期任务不存在: %s" % jid)
+    save(kept)
+    return {"id": jid, "deleted": True}
 
 
 def auto_wake_allowed() -> bool:
@@ -326,11 +499,23 @@ def dispatch_due(now: float | None = None, allow_wake: bool = False) -> list:
                     r = uc.ui_checkin(agent, quiet=True)
                     _err0 = str(r.get("error") or r.get("err")
                                 or r.get("reason") or "").lower()
+                    _policy = get_checkin_policy()
+                    _assist = ((agent in ("doubao", "doubaowork"))
+                               and (_policy.get("auto_restart")
+                                    or _policy.get("foreground_fallback")))
+                    _stale_markers = (
+                        "not_checked_all_queries", "get_fail_all_queries",
+                        "710010702", "no_alice_entries", "bad_json", "empty",
+                        "no_window", "clicked_but_unconfirmed",
+                        "ui_click_no_effect", "running_not_ready",
+                        "not_running")
                     _wake_ok = (allow_wake and auto_wake_allowed()
                                 and bool(it.get("auto_wake", True))
                                 and not r.get("ok")
                                 and ("not_running" in _err0
-                                     or "quiet_unsupported" in _err0))
+                                     or "quiet_unsupported" in _err0
+                                     or (_assist and any(m in _err0
+                                                         for m in _stale_markers))))
                     if _wake_ok:
                         try:
                             import checkin_wake as _cw
@@ -351,13 +536,15 @@ def dispatch_due(now: float | None = None, allow_wake: bool = False) -> list:
                 if isinstance(dedicated, dict):
                     for _k in ("woke", "launched", "wake_seconds",
                                "skip_reason", "launch_left_running",
-                               "code", "err"):
+                               "code", "err", "restarted",
+                               "foreground_assist", "foreground_after"):
                         if _k in dedicated:
                             _flat[_k] = dedicated[_k]
                     _det = dedicated.get("detail")
                     if isinstance(_det, dict):
                         for _k in ("woke", "launched", "wake_seconds",
-                                   "skip_reason", "launch_left_running"):
+                                   "skip_reason", "launch_left_running",
+                                   "restarted", "foreground_assist"):
                             if _k not in _flat and _k in _det:
                                 _flat[_k] = _det[_k]
                 r = {"ok": False, "via": "dedicated_failed",
@@ -387,6 +574,7 @@ def dispatch_due(now: float | None = None, allow_wake: bool = False) -> list:
                     "not_running", "quiet_unsupported", "login_required",
                     "login_unknown", "launch_failed", "launch_not_ready",
                     "running_not_ready", "desk_busy", "desk_lock",
+                    "restart_failed", "foreground_exc",
                     "等待桌面锁", "桌面锁")))
             # 2026-12-26: running_not_ready(已在运行无调试口) 不会自愈, 有界重试;
             # 超限后不撤回 fired, 当天不再每 15 分钟空转。
@@ -401,6 +589,23 @@ def dispatch_due(now: float | None = None, allow_wake: bool = False) -> list:
             if retryable and wkey:
                 _unmark_fired(wkey)
             attempt_ts = time.time()
+            if (not r.get("ok")) and not retryable:
+                # 自动路径最终失败（重试耗尽或不可重试）：只提醒一次，说明下一步怎么做，
+                # 不再让用户面对静默失败。文案为静态标签，经 tray_notify 统一脱敏/限频。
+                try:
+                    import tray_notify
+                    _lbl = next((l for a, l, _n in CHECKIN_SPECS
+                                 if a == agent), agent)
+                    _day = time.strftime("%Y-%m-%d", time.localtime(attempt_ts))
+                    tray_notify.push(
+                        "needs_action",
+                        "BotCabin · %s 今日自动签到未完成" % _lbl,
+                        "可在应用内手动签到后，到执行体页点「我已手动签到」；"
+                        "或点「签到」按提示重启应用并签到。",
+                        task_id="checkin-%s-%s-failed" % (agent, _day),
+                        status="failed")
+                except Exception:
+                    pass
             items = load()
             for x in items:
                 if x.get("id") == it["id"]:
@@ -802,6 +1007,37 @@ def mark_checkin_done(agent: str, now: float | None = None) -> bool:
                          encoding="utf-8")
         save(items)
     return changed
+
+
+def manual_checkin_mark(agent: str) -> dict:
+    """用户确认已在客户端内手动完成今日签到：只记录状态并停止当日自动重试。
+
+    不伪造奖励/积分/连续天数；台账 via=manual_declared 明确标注用户声明。
+    """
+    agent = str(agent or "").strip().lower()
+    allowed = {a for a, _l, _n in CHECKIN_SPECS}
+    if agent not in allowed:
+        raise ValueError("该执行体没有每日签到通道: %s" % agent)
+    now_ts = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+    log = _read_json(CHECKIN_LOG, [])
+    if isinstance(log, list):
+        for e in reversed(log):
+            if not isinstance(e, dict) or e.get("agent") != agent:
+                continue
+            try:
+                day = time.strftime("%Y-%m-%d", time.localtime(float(e.get("ts") or 0)))
+            except (TypeError, ValueError):
+                continue
+            if day == today and (e.get("ok") or e.get("already")):
+                return {"ok": True, "already": True, "via": e.get("via") or "today",
+                        "note": "今天已经记录为已签到", "recorded": False}
+            break
+    result = {"ok": True, "already": True, "via": "manual_declared",
+              "note": "用户确认已在应用内手动签到（未伪造奖励数据）"}
+    _log_checkin(agent, result)
+    mark_checkin_done(agent, now=now_ts)
+    return {**result, "recorded": True}
 
 
 def start_worker(interval: float = 30.0):
