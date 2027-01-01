@@ -123,7 +123,7 @@ async function doCheck(manual = true) {
     check.value = r
     checkOk.value = !!r.ok
     checkMsg.value = r.ok
-      ? (r.has_update ? `发现新版本 ${r.latest}` : (r.message || '已是最新'))
+      ? (r.has_update ? (r.message || `发现新版本 ${r.latest}`) : (r.message || '已是最新'))
       : (r.message || '检查失败')
     if (r.current) curVersion.value = r.current
     if (manual || r.has_update || !r.ok) {

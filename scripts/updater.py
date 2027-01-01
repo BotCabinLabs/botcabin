@@ -107,6 +107,27 @@ def _ver_tuple(v: str) -> tuple:
         c if c.isdigit() else "." for c in (v or "")).split(".") if x)
 
 
+def _current_exe_sha256() -> str:
+    """当前运行的单文件 EXE 的 SHA256；源码/非冻结运行返回空串。
+
+    同版本热修（版本号仍是 beta.5，只修订内容）靠它识别：官网清单的
+    sha256 与正在运行的 EXE 不同 → 视为有更新，可走同一套下载/校验/替换。
+    """
+    if not getattr(sys, "frozen", False):
+        return ""
+    try:
+        exe = Path(sys.executable)
+        if not exe.is_file():
+            return ""
+        h = hashlib.sha256()
+        with open(exe, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
 def check(url: str = DEFAULT_MANIFEST, current: str | None = None,
           timeout: float = 8.0) -> dict:
     if not current:
@@ -146,18 +167,29 @@ def check(url: str = DEFAULT_MANIFEST, current: str | None = None,
     latest = str(m.get("version") or "")
     if not latest:
         raise UpdateError("更新清单缺少 version")
+    m_sha = str(m.get("sha256") or "").strip()
     has = _ver_tuple(latest) > _ver_tuple(current)
+    # 同版本热修: 版本号相同但清单 sha256 与当前 EXE 不同 → 也算有更新
+    # (2027-01-01: 否则同版本修订永远提示「已是最新」，热修只能手动换包)。
+    same_version_hotfix = False
+    if not has and latest == current and _SHA256_RE.match(m_sha):
+        cur_sha = _current_exe_sha256()
+        if cur_sha and cur_sha.lower() != m_sha.lower():
+            has = True
+            same_version_hotfix = True
     # 可选强制下发: 官网清单可写 "force": true, 客户端后台检查到有更新时
     # 展示不可跳过的更新弹窗; 仍走同一套 HTTPS/白名单/SHA256 校验链。
     force = bool(m.get("force") is True and has)
     return {"current": current, "latest": latest, "has_update": has,
+            "same_version": same_version_hotfix,
             "force": force,
             "url": str(m.get("url") or ""),
-            "sha256": str(m.get("sha256") or ""),
+            "sha256": m_sha,
             "notes": str(m.get("notes") or ""),
             "signer": str(m.get("signer") or ""),
             "message": ("需要更新到 " + latest) if force else (
-                ("发现新版本 " + latest) if has else "已是最新版本")}
+                ("发现同版本修订 " + latest) if same_version_hotfix else (
+                    ("发现新版本 " + latest) if has else "已是最新版本"))}
 
 
 # ---------------------------------------------------------------- 下载 ----
