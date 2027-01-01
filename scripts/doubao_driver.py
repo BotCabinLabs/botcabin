@@ -896,21 +896,25 @@ _MODE_PROBE_JS = r"""
 (() => {
   const vis = e => e.offsetParent !== null;
   const R = e => e.getBoundingClientRect();
-  const inBottom = r => r.y > window.innerHeight * 0.65;
+  // 2027-01-01: 工作页空任务时输入区/模型芯片在页面中部(不在底部), 不能
+  // 再用底部位置过滤芯片; 芯片在对话页不存在, 是工作页的可靠特征。
   const chips = [...document.querySelectorAll('button')].filter(e => {
     if (!vis(e)) return false;
     const t = (e.innerText || '').trim();
     const r = R(e);
     return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
       && t.length < 40 && r.width > 40 && r.width < 400
-      && r.height > 14 && r.height < 80 && inBottom(r);
+      && r.height > 14 && r.height < 80;
   });
-  // 对话页底部输入区有「对话 / 快速 / 专家」按钮；工作页是「本地电脑/模型芯片」
+  // 对话页输入区有「对话 / 快速 / 专家」按钮(空对话页可能在中部); 工作页
+  // 没有这类按钮。只认主区域(x 不落在侧栏)避免误命中侧栏项。
   const dialogue = [...document.querySelectorAll('button')].some(e => {
     if (!vis(e)) return false;
     const t = (e.innerText || '').trim();
     const r = R(e);
-    return ['对话', '快速', '专家'].includes(t) && inBottom(r)
+    return ['对话', '快速', '专家'].includes(t)
+      && r.x > window.innerWidth * 0.2
+      && r.y > window.innerHeight * 0.3
       && r.width > 20 && r.width < 220 && r.height > 14 && r.height < 80;
   });
   return JSON.stringify({chip: chips.length > 0, dialogue: dialogue});

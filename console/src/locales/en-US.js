@@ -2642,7 +2642,7 @@ const EN = {
   "只发送页面访问、模型选择、任务动作等枚举/分桶事件与错误码；不含提示词、路径、令牌。": "Sends only enum/bucketed events (page views, model picks, task actions) and error codes; no prompts, paths or tokens.",
   "详情": "Details",
   "默认关闭，不发送任何数据；开启后每 5 分钟批量发送到官网统计端点（不记录原始 IP）， 关闭立即停止并清空待发送队列。失败记录只含错误码/阶段/耗时区间。": "Off by default and sends nothing; when on, batches go to the official analytics endpoint every 5 minutes (no raw IP logged). Turning it off stops sending and clears the queue. Failure records contain only error code, stage and duration bucket.",
-  "随 Windows 启动后台控制台与签到调度；随时可关。": "Starts the background console and check-in scheduler with Windows; turn off anytime.",
+  "随 Windows 静默启动到托盘，签到与周期任务在后台跑；随时可关。": "Starts silently in the tray with Windows; check-ins and recurring jobs keep running in the background. You can turn it off anytime.",
   "重新检查本机环境与 AI 应用，或查看帮助。": "Re-check this machine and AI apps, or open Help.",
   "关闭窗口后驻留托盘": "Keep running in tray after closing window",
   "点 × 只是缩到托盘，签到与周期任务继续在后台跑；托盘右键「退出」才完全退出。": "Closing the window only minimizes to tray; check-ins and recurring jobs keep running. Right-click the tray icon and choose Quit to exit.",

@@ -5328,10 +5328,23 @@ def _deliver_impl(task_id: str, text: str, agent: str | None = None,
                         # 任务级档位: 必须在**新会话 + 选模型之后**应用。
                         # 之前的顺序是先切档再投递, 而投递内部会新建会话,
                         # 产品会把模型/档位重置, 用户以为用了 960K 实际回默认。
+                        # 2027-01-01 实测: 手动/自启动的 WB 没有调试口, 本分支原先
+                        # 直接 new_chat() 跳过了 ensure → CDP 连接失败被吞成 False,
+                        # 整单误报「无法进入全新会话」。必须先确保调试口/窗口就绪。
                         _wb_new_chat = _wbd.new_chat
+                        try:
+                            _wbd.ensure_wb()
+                        except Exception as _we:
+                            return {"ok": False,
+                                    "speak": "执行失败:WorkBuddy 未就绪 —— "
+                                             + str(_we)[:120]}
                         model_pref = model_override or pick_model(
                             text, agent, complexity=eff_complex)
-                        if not _wb_new_chat():
+                        _wb_new_ok = _wb_new_chat()
+                        if not _wb_new_ok:
+                            time.sleep(1.0)
+                            _wb_new_ok = _wb_new_chat()
+                        if not _wb_new_ok:
                             return {"ok": False,
                                     "speak": "执行失败:无法进入全新会话,拒绝投递"}
                         if model_pref:

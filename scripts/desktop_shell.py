@@ -59,6 +59,13 @@ def _signal_show() -> None:
         pass
 
 
+def _mutex_name() -> str:
+    """单实例锁名。默认 Local\\BotCabinDesktopShell; 隔离探针/测试可用
+    BOTCABIN_SHELL_MUTEX 换名, 避免与用户正在运行的客户端抢锁。"""
+    return (os.environ.get("BOTCABIN_SHELL_MUTEX") or "").strip() \
+        or "Local\\BotCabinDesktopShell"
+
+
 def _mutex() -> bool:
     """单实例锁。更新重启时新壳可能比旧壳早几百毫秒启动: 等旧壳释放,
     而不是直接退出(否则旧壳退出后就没壳了 —— 2026-12-15 实测)。
@@ -67,7 +74,7 @@ def _mutex() -> bool:
     kernel32 = ctypes.windll.kernel32
     deadline = time.time() + 15.0
     while True:
-        h = kernel32.CreateMutexW(None, False, "Local\\BotCabinDesktopShell")
+        h = kernel32.CreateMutexW(None, False, _mutex_name())
         if not h:
             return True
         if kernel32.GetLastError() != 183:  # ERROR_ALREADY_EXISTS
@@ -187,6 +194,12 @@ def _should_hide_to_tray(resident: bool, is_quitting: bool) -> bool:
     return bool(resident) and not is_quitting
 
 
+def _is_tray_launch(argv=None) -> bool:
+    """开机自启(`--tray`): 静默启动到托盘，不弹窗口。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    return "--tray" in args or "--hidden" in args
+
+
 def _system_shutting_down() -> bool:
     """Windows 正在关机/注销(SM_SHUTTINGDOWN)时不能拦截关窗, 否则会被系统
     标记成「阻止关机的程序」; 桥与调度随会话一起结束即可。"""
@@ -197,6 +210,7 @@ def _system_shutting_down() -> bool:
 
 
 def main() -> int:
+    tray_mode = _is_tray_launch()
     if not _mutex():
         # 已有壳在跑(多半正缩在托盘): _mutex 已发「唤回窗口」命令, 这里静默退出
         return 0
@@ -207,7 +221,8 @@ def main() -> int:
     try:
         import webview
         window = webview.create_window("BotCabin", URL, width=WIN_W,
-                                       height=WIN_H, min_size=(900, 600))
+                                       height=WIN_H, min_size=(900, 600),
+                                       hidden=tray_mode)
     except Exception:
         window = None
 
@@ -423,7 +438,11 @@ def main() -> int:
                 logging.exception("webview failed: %s", e)
             except Exception:
                 pass
-            if _edge_fallback():
+            if tray_mode:
+                # 自启静默模式: 不弹 Edge 窗口, 托盘与桥继续跑; 用户点托盘再开
+                while not quitting.is_set():
+                    time.sleep(0.5)
+            elif _edge_fallback():
                 try:
                     while True:
                         time.sleep(3600)
@@ -432,6 +451,10 @@ def main() -> int:
         finally:
             quit_app()
     else:
+        if tray_mode:
+            while not quitting.is_set():
+                time.sleep(0.5)
+            return 0
         if not _edge_fallback():
             print("未找到 WebView2/Edge/Chrome")
             return 2

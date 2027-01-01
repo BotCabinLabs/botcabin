@@ -2369,6 +2369,21 @@ class DoubaoWorkAdapter(DoubaoAdapter):
     label = "豆包工作"
     image = "DoubaoWork.exe"
 
+    # 2027-01-01 实测: 豆包工作客户端没有豆包桌面版的「对话」页(侧栏只有
+    # 新工作任务/创作/工作台/插件·技能/资料库/定时任务), 一律按「工作」页投递。
+    _MODE_ALIASES = {
+        "chat": "工作", "对话": "工作", "simple": "工作", "简单": "工作",
+        "work": "工作", "工作": "工作", "complex": "工作", "复杂": "工作",
+    }
+
+    @classmethod
+    def recommend_mode(cls, text, *, attachments=None, skill=None,
+                       effort=None, model=None, tiers=None):
+        return "工作"
+
+    def _modes(self):
+        return ["工作"]
+
     def __init__(self):
         import doubaowork_driver
         self.driver = doubaowork_driver

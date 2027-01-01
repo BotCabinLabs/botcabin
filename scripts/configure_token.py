@@ -359,6 +359,28 @@ def _autostart_state() -> dict:
     return xz.autostart_state()
 
 
+def _autostart_run_commands(frozen: bool, exe, root, has_ep: bool) -> dict:
+    """开机自启 HKCU Run 命令: 静默启动到托盘(+ 已配对时语音守护)。
+
+    2027-01-01: 单文件 EXE 必须用 `--tray`/`--relay` 参数(旧写法把
+    scripts/configure_token.py 路径传给 EXE, launcher 会当壳模式弹窗, relay
+    也被当成壳模式起不来)。源码模式用 pythonw 跑 launcher.py --tray。
+    返回 {"botcabin-console": cmd, "botcabin": cmd|None}。
+    """
+    root = Path(root)
+    if frozen:
+        exe_p = Path(exe)
+        console_cmd = '"%s" --tray' % exe_p
+        relay_cmd = '"%s" --relay' % exe_p
+    else:
+        pyw = Path(exe).with_name("pythonw.exe")
+        runner = pyw if pyw.exists() else Path(exe)
+        console_cmd = '"%s" "%s" --tray' % (runner, root / "launcher.py")
+        relay_cmd = '"%s" "%s"' % (runner, root / "scripts" / "relay.py")
+    return {"botcabin-console": console_cmd,
+            "botcabin": relay_cmd if has_ep else None}
+
+
 def _calib_token_safe() -> str:
     """校准鉴权令牌(方案 A):store_token = 配对时按设备签发,天然按设备隔离。
     管理令牌(--admin-token)是运营者密钥,不下发用户配置页。"""
@@ -2563,12 +2585,9 @@ class Handler(BaseHTTPRequestHandler):
             run_name = "botcabin"
             try:
                 if want:
-                    # v3(2026-12-05): 控制台/签到必自启; relay 仅当已配对或
-                    # 已配接入点才注册 —— 没有语音入口时它无事可做。
-                    relay_py = ROOT / "scripts" / "relay.py"
-                    console_py = ROOT / "scripts" / "configure_token.py"
-                    pyw = Path(sys.executable).with_name("pythonw.exe")
-                    exe = pyw if pyw.exists() else Path(sys.executable)
+                    # v4(2027-01-01): 开机自启 = 静默启动到托盘(壳自己拉起本机桥),
+                    # 不弹窗, 托盘/签到/周期任务照常跑; relay 仅当已配对或已配
+                    # 接入点才注册 —— 没有语音入口时它无事可做。
                     has_ep = False
                     try:
                         _cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -2576,16 +2595,19 @@ class Handler(BaseHTTPRequestHandler):
                                       or (_cfg.get("mcp_endpoint") or "").strip())
                     except Exception:
                         has_ep = False
+                    _cmds = _autostart_run_commands(
+                        bool(getattr(sys, "frozen", False)),
+                        sys.executable, ROOT, has_ep)
                     key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key,
                                              0, winreg.KEY_SET_VALUE)
                     with key:
                         winreg.SetValueEx(
                             key, "botcabin-console", 0, winreg.REG_SZ,
-                            f'"{exe}" "{console_py}" --no-browser --port 8877')
-                        if has_ep:
+                            _cmds["botcabin-console"])
+                        if _cmds.get("botcabin"):
                             winreg.SetValueEx(
                                 key, "botcabin", 0, winreg.REG_SZ,
-                                f'"{exe}" "{relay_py}"')
+                                _cmds["botcabin"])
                         else:
                             try:
                                 winreg.DeleteValue(key, "botcabin")
@@ -2597,9 +2619,8 @@ class Handler(BaseHTTPRequestHandler):
                                 winreg.DeleteValue(key, legacy)
                             except FileNotFoundError:
                                 pass
-                    msg = ("已设为开机自启(控制台/签到调度"
-                           + (" + relay 语音守护" if has_ep else "")
-                           + ", 重启后自动运行)")
+                    msg = ("已设为开机自启(随 Windows 静默启动到托盘, 签到与周期任务在后台跑"
+                           + ("; 语音守护随行" if has_ep else "") + ", 随时可关)")
                 else:
                     key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0,
                                          winreg.KEY_SET_VALUE)
@@ -2610,7 +2631,7 @@ class Handler(BaseHTTPRequestHandler):
                                 winreg.DeleteValue(key, rn)
                             except FileNotFoundError:
                                 pass
-                    msg = "已关闭开机自启(重启后需手动启动守护)"
+                    msg = "已关闭开机自启(重启后需手动启动 BotCabin)"
                 self._send(200, json.dumps({"ok": True, "enabled": want, "message": msg},
                                            ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")

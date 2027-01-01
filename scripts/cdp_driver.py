@@ -2198,7 +2198,15 @@ def new_chat() -> bool:
                 if isinstance(raw, dict) else raw
             pt = json.loads(raw_v or "{}")
             if not pt.get("found"):
-                return False
+                # 2027-01-01: 侧栏按钮未渲染/选择器未命中时用 WB 自带快捷键
+                # Ctrl+Alt+N 兜底(与投递路径一致), 不再直接判失败。
+                _dbg("new_chat: button not found, trying Ctrl+Alt+N")
+                for typ in ("keyDown", "keyUp"):
+                    await call("Input.dispatchKeyEvent",
+                               {"type": typ, "modifiers": 3, "key": "n",
+                                "code": "KeyN", "windowsVirtualKeyCode": 78,
+                                "nativeVirtualKeyCode": 78})
+                return True
             for ev in ("mousePressed", "mouseReleased"):
                 await call("Input.dispatchMouseEvent",
                            {"type": ev, "x": pt["x"], "y": pt["y"],
@@ -2216,18 +2224,29 @@ def new_chat() -> bool:
         ok = bool(asyncio.run(_go()))
         if not ok:
             return False
-        time.sleep(1.5)
         # v2.7 验证(2026-12-13 修正): 以「停在新任务首页」为准(欢迎标题可见且没有
         # 消息气泡)。旧判据是"活动标题为空" —— 但 _ACTIVE_TITLE_JS 在首页会回退
         # 成最新一条历史会话(WB 5.12.3 侧栏项没有 active/selected 类), 只要侧栏
         # 里有历史会话, new_chat() 就永远返回 False(实测), 调用方却只能拒投。
-        if not asyncio.run(_home_view_async()):
+        # 2027-01-01: 欢迎文案随版本变化, 另补「可见编辑器且无 markdown 消息」
+        # 判据(与投递路径一致), 并给点击/快捷键留渲染等待。
+        ready = False
+        for _ in range(8):
+            time.sleep(0.6)
+            if asyncio.run(_new_task_ready_async()):
+                ready = True
+                break
+        if not ready:
             # 重试一次
             ok2 = bool(asyncio.run(_go()))
             if not ok2:
                 return False
-            time.sleep(1.5)
-            if not asyncio.run(_home_view_async()):
+            for _ in range(8):
+                time.sleep(0.6)
+                if asyncio.run(_new_task_ready_async()):
+                    ready = True
+                    break
+            if not ready:
                 return False
         # 新建前侧栏最上面那个会话的标题(读得到就用实况, 读不到退回上次记的句柄):
         # 之后"最新卡片"只要还等于它, 就说明新会话卡尚未进侧栏。
@@ -2385,6 +2404,36 @@ _HOME_VIEW_JS = """
       return JSON.stringify({welcome: welcome, bubbles: bubbles.length});
     })()
 """
+
+
+_FRESH_TASK_JS = """
+    (() => {
+      const mds = [...document.querySelectorAll('[class*="markdown"]')]
+        .filter(e => e.offsetParent !== null).length;
+      const eds = [...document.querySelectorAll('div[contenteditable="true"]')]
+        .filter(e => e.offsetParent !== null).length;
+      return JSON.stringify({mds: mds, eds: eds});
+    })()
+"""
+
+
+async def _fresh_new_task_async() -> bool:
+    """是否停在一个全新空任务视图(编辑器可见且没有 markdown 消息)。"""
+    import websockets
+    try:
+        url = await _page()
+        async with websockets.connect(url, max_size=20 * 1024 * 1024) as ws:
+            r = await _cdp_call(ws, 1, "Runtime.evaluate",
+                                {"expression": _FRESH_TASK_JS, "returnByValue": True})
+            v = json.loads(str(r.get("result", {}).get("value") or "{}"))
+        return bool(v.get("eds")) and not bool(v.get("mds"))
+    except Exception:
+        return False
+
+
+async def _new_task_ready_async() -> bool:
+    """新建任务后是否已进入空会话视图(首页欢迎或空编辑器任一成立即可)。"""
+    return bool(await _home_view_async()) or bool(await _fresh_new_task_async())
 
 
 async def _home_view_async() -> bool:

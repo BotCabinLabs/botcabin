@@ -44,7 +44,7 @@
       <div class="panel-body boot-row">
         <div class="boot-text">
           <b>开机自动启动 BotCabin</b>
-          <p>随 Windows 启动后台控制台与签到调度；随时可关。</p>
+          <p>随 Windows 静默启动到托盘，签到与周期任务在后台跑；随时可关。</p>
         </div>
         <button type="button" class="set-switch" role="switch"
                 :aria-checked="autoOn" :aria-label="'开机自动启动 BotCabin'"

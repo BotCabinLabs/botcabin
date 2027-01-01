@@ -675,7 +675,12 @@ def step5b_autostart() -> None:
         import winreg
         run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
         pyw = launcher_pythonw()
-        console_cmd = f'"{pyw}" "{TARGET / "scripts" / "configure_token.py"}" --no-browser --port 8877'
+        launcher = TARGET / "launcher.py"
+        if launcher.is_file():
+            # 2027-01-01: 与设置页一致, 开机自启静默启动到托盘(不弹窗)
+            console_cmd = f'"{pyw}" "{launcher}" --tray'
+        else:
+            console_cmd = f'"{pyw}" "{TARGET / "scripts" / "configure_token.py"}" --no-browser --port 8877'
         relay_cmd = f'"{pyw}" "{TARGET / "scripts" / "relay.py"}"'
         if LISTEN:
             relay_cmd += f" --listen {LISTEN}"
