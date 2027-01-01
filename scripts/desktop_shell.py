@@ -33,7 +33,7 @@ if os.name == "nt" and not getattr(subprocess, "_bc_no_window", False):
 
 ROOT = Path(__file__).resolve().parent.parent
 TRAY_QUEUE_FILE = ROOT / "data" / "tray_notify.jsonl"
-PORT = 8877
+PORT = int(os.environ.get("BOTCABIN_SHELL_PORT") or 8877)
 URL = "http://127.0.0.1:%d/console/?client=1" % PORT
 WIN_W, WIN_H = 1120, 720
 
@@ -98,6 +98,212 @@ def bridge_alive(timeout: float = 0.6) -> bool:
             return True
     except OSError:
         return False
+
+
+def _bridge_http_json(method: str, path: str, payload: dict | None = None,
+                      timeout: float = 2.0) -> dict | None:
+    """访问本机桥的固定端点（只认 127.0.0.1 与 /api/ 路径，不跟随重定向）。"""
+    if not path.startswith("/api/") or "://" in path:
+        return None
+    try:
+        import http.client
+        import json as _json
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+        headers = {}
+        body = None
+        if method != "GET":
+            body = _json.dumps(payload or {}).encode("utf-8")
+            headers = {"Content-Type": "application/json",
+                       "X-Requested-With": "xiaozhi-local"}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        if resp.status != 200:
+            return None
+        data = _json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _effective_root() -> Path:
+    """数据根：默认与壳同根；继承旧桥的数据根时以环境变量为准。"""
+    env = (os.environ.get("XIAOZHI_BRIDGE_ROOT") or "").strip()
+    return Path(env) if env else ROOT
+
+
+def _local_code_stamp() -> str:
+    """按正在运行的脚本+控制台资源算指纹（不带 root 参数，桥与壳口径一致）。"""
+    try:
+        import build_stamp
+        return build_stamp.code_stamp()
+    except Exception:
+        return ""
+
+
+def _old_bridge_root() -> str:
+    """识别旧桥的数据根：优先 /api/bridge-info，老桥则看进程命令行里的脚本位置。"""
+    info = _bridge_http_json("GET", "/api/bridge-info", timeout=1.5) or {}
+    root = str(info.get("root") or "").strip()
+    if root and Path(root).is_dir():
+        return root
+    import re
+    for pid in _port_pids_win():
+        cmd = _pid_cmdline_win(pid) or ""
+        m = re.search(r'"([^"]*[\\/]configure_token\.py)"', cmd)
+        if not m:
+            continue
+        p = Path(m.group(1))
+        if p.is_file() and p.parent.parent.is_dir():
+            return str(p.parent.parent)
+    return ""
+
+
+def _inherit_bridge_root() -> str:
+    """沿用已在跑的旧桥的数据根（如源码模式）：否则换桥瞬间任务历史/配置会
+    「消失」（两套根目录数据不同）。仅当未显式指定根且旧根有效时生效。"""
+    if (os.environ.get("XIAOZHI_BRIDGE_ROOT") or "").strip():
+        return ""
+    old = _old_bridge_root()
+    if old and Path(old).resolve() != ROOT.resolve():
+        os.environ["XIAOZHI_BRIDGE_ROOT"] = old
+        return old
+    return ""
+
+
+def _busy_task_ids() -> list:
+    """当前仍在跑的任务（读 task_state.json，不启动任务模块也无副作用）。"""
+    try:
+        import json as _json
+        p = _effective_root() / "data" / "task_state.json"
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        tasks = data.get("tasks") if isinstance(data, dict) else {}
+        vals = tasks.values() if isinstance(tasks, dict) else (tasks or [])
+        busy = {"running", "dispatching", "queued", "pending"}
+        return [str(t.get("task_id") or "") for t in vals
+                if isinstance(t, dict) and str(t.get("status") or "") in busy]
+    except Exception:
+        return []
+
+
+def _port_pids_win() -> list:
+    """用 netstat 找出监听 127.0.0.1:PORT 的 PID（只读，不杀进程）。"""
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                           capture_output=True, text=True, encoding="gbk",
+                           errors="replace", timeout=8)
+    except Exception:
+        return []
+    out = []
+    needle = "127.0.0.1:%d" % PORT
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[0].upper() == "TCP"
+                and parts[1] == needle and "LISTENING" in line.upper()):
+            try:
+                out.append(int(parts[-1]))
+            except ValueError:
+                pass
+    return out
+
+
+def _pid_cmdline_win(pid: int) -> str:
+    """只读查询进程命令行：确认要停的确实是 BotCabin 自己的桥。"""
+    try:
+        ps = ("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d')"
+              ".CommandLine" % int(pid))
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=15)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _stop_stale_bridge() -> bool:
+    """停掉旧代码的桥。新桥有 /api/bridge/shutdown；老桥没这端点时按端口 PID
+    结束，但仅限命令行里带 configure_token / --bridge 的本机桥进程（不碰其它应用）。"""
+    info = _bridge_http_json("GET", "/api/bridge-info", timeout=1.5)
+    if info is not None:
+        _bridge_http_json("POST", "/api/bridge/shutdown", {}, timeout=3.0)
+    else:
+        for pid in _port_pids_win():
+            cmd = (_pid_cmdline_win(pid) or "").lower()
+            if "configure_token" in cmd or "--bridge" in cmd:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, text=True, shell=False,
+                               timeout=15)
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        if not bridge_alive(timeout=0.3):
+            return True
+        time.sleep(0.25)
+    return not bridge_alive(timeout=0.3)
+
+
+def ensure_fresh_bridge(bridge_state: dict) -> subprocess.Popen | None:
+    """确保 8877 上跑的是与当前代码一致的桥（时序上旧桥反而被新壳复用，
+    新功能全部不生效）。旧桥且空闲时立即替换；有任务在跑时不动它，标记
+    stale_busy 由后台线程等空闲后再换。"""
+    if not bridge_alive():
+        bridge_state["own"] = start_bridge()
+        return bridge_state.get("own")
+    inherited = _inherit_bridge_root()
+    if inherited:
+        bridge_state["inherited_root"] = inherited
+    want = _local_code_stamp()
+    info = _bridge_http_json("GET", "/api/bridge-info", timeout=1.5)
+    if info is None:
+        stale = True  # 没有 bridge-info 的桥一定是旧版本
+    else:
+        stale = bool(want) and str(info.get("stamp") or "") != want
+    if not stale:
+        return None
+    busy = _busy_task_ids()
+    if busy:
+        bridge_state["stale_busy"] = True
+        return None
+    bridge_state["replacing"] = True
+    try:
+        _stop_stale_bridge()
+        bridge_state["own"] = start_bridge()
+        now = _bridge_http_json("GET", "/api/bridge-info", timeout=1.5) or {}
+        if want and str(now.get("stamp") or "") == want:
+            bridge_state["replaced"] = True
+        return bridge_state.get("own")
+    finally:
+        bridge_state["replacing"] = False
+
+
+def _replace_bridge_when_idle(bridge_state: dict, on_done=None,
+                              poll: float = 5.0) -> None:
+    """有任务在跑时不重启桥；任务空了再自动换新桥（避免中途杀任务）。"""
+    def _loop():
+        for _ in range(720):  # 最多等 1 小时
+            time.sleep(poll)
+            if bridge_state.get("quitting"):
+                return
+            if _busy_task_ids():
+                continue
+            want = _local_code_stamp()
+            bridge_state["replacing"] = True
+            try:
+                _stop_stale_bridge()
+                bridge_state["own"] = start_bridge()
+                now = _bridge_http_json("GET", "/api/bridge-info", timeout=1.5) or {}
+                if want and str(now.get("stamp") or "") == want:
+                    bridge_state["replaced"] = True
+                    bridge_state["stale_busy"] = False
+                    try:
+                        if on_done:
+                            on_done()
+                    except Exception:
+                        pass
+                return
+            finally:
+                bridge_state["replacing"] = False
+    threading.Thread(target=_loop, daemon=True, name="bridge-refresh").start()
 
 
 def _pythonw() -> str:
@@ -214,7 +420,14 @@ def main() -> int:
     if not _mutex():
         # 已有壳在跑(多半正缩在托盘): _mutex 已发「唤回窗口」命令, 这里静默退出
         return 0
-    own_bridge = start_bridge()
+    bridge_state: dict = {}
+    own_bridge = ensure_fresh_bridge(bridge_state)
+    if bridge_state.get("replaced"):
+        try:
+            import logging
+            logging.info("stale bridge replaced with fresh code")
+        except Exception:
+            pass
 
     window = None
     quitting = threading.Event()
@@ -225,6 +438,22 @@ def main() -> int:
                                        hidden=tray_mode)
     except Exception:
         window = None
+
+    def _reload_page_after_bridge_refresh():
+        try:
+            if window is not None:
+                window.load_url(URL)
+        except Exception:
+            pass
+
+    if bridge_state.get("stale_busy"):
+        try:
+            import logging
+            logging.info("stale bridge has active tasks; waiting idle to replace")
+        except Exception:
+            pass
+        _replace_bridge_when_idle(bridge_state,
+                                  on_done=_reload_page_after_bridge_refresh)
 
     def _show_window() -> None:
         """把窗口显示并还原到前台(托盘「打开控制台」/ 第二次启动 都走这里)。"""
@@ -288,6 +517,7 @@ def main() -> int:
 
     def quit_app(icon=None):
         quitting.set()
+        bridge_state["quitting"] = True
         try:
             if window is not None:
                 window.destroy()
@@ -298,8 +528,9 @@ def main() -> int:
                 icon.stop()
         except Exception:
             pass
-        if own_bridge is not None:
-            own_bridge.terminate()
+        _own = bridge_state.get("own")
+        if _own is not None:
+            _own.terminate()
 
     # 桥由本壳拉起时, 桥退出(更新替换/异常)后本壳也退出 —— 否则旧壳占着
     # 单实例锁, 更新器拉起的新壳进不来, 控制台会失联(2026-12-15 实测)。
@@ -307,6 +538,10 @@ def main() -> int:
         time.sleep(4)
         misses = 0
         while not quitting.is_set():
+            if bridge_state.get("replacing"):
+                misses = 0
+                time.sleep(0.4)
+                continue
             if bridge_alive(timeout=0.5):
                 misses = 0
             else:
@@ -324,8 +559,9 @@ def main() -> int:
                     except Exception:
                         pass
                     try:
-                        if own_bridge is not None:
-                            own_bridge.terminate()
+                        _own_g = bridge_state.get("own")
+                        if _own_g is not None:
+                            _own_g.terminate()
                     except Exception:
                         pass
                     time.sleep(0.3)
@@ -366,7 +602,7 @@ def main() -> int:
         # 任务完成/失败/需处理: 桥写 data/tray_notify.jsonl, 这里轮询弹托盘气泡
         def _tray_notify_loop(icon):
             import tray_notify
-            q = TRAY_QUEUE_FILE
+            q = _effective_root() / "data" / "tray_notify.jsonl"
             # 启动前积压的旧通知不再弹(避免一开壳爆一串历史)；之后用 (ts,id)
             # 游标读取新记录，队列轮换/截断不会把旧通知整批重放。
             try:

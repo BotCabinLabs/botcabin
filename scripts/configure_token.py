@@ -39,6 +39,8 @@ import task_queue  # noqa: E402
 ROOT = task_queue.ROOT  # 与队列/配置同源:运行时归拢到固定安装目录
 CONFIG_FILE = ROOT / "config.json"
 STATUS_FILE = ROOT / "data" / "status.json"
+# 2027-01-01: 桥启动时刻（/api/bridge-info 返回，桌面壳用来识别旧代码的桥）
+_BRIDGE_STARTED_TS = time.time()
 
 # 「语音设备」是可选入口适配器(2026-12-13 物理拆分): 解析接入点 / 握手探活 /
 # 配对核销 / 商店地址 / 守护启停 全部搬到 scripts/xiaozhi_entry.py。
@@ -1063,6 +1065,25 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False).encode("utf-8"),
                                            "application/json; charset=utf-8")
             return
+        if _p == "/api/bridge-info":
+            # 2027-01-01: 本机桥身份/代码指纹（只读）。桌面壳启动时用来识别
+            # 端口上是否趴着一份旧代码的桥（旧壳/源码桥），旧桥不能复用。
+            try:
+                import build_stamp
+                _stamp = build_stamp.code_stamp()
+            except Exception:
+                _stamp = ""
+            try:
+                self._send(200, json.dumps({
+                    "ok": True, "pid": os.getpid(),
+                    "started_ts": _BRIDGE_STARTED_TS, "stamp": _stamp,
+                    "root": str(ROOT),
+                    "frozen": bool(getattr(sys, "frozen", False)),
+                }, ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8")
+            except Exception:
+                pass
+            return
         if _p == "/api/shell-prefs":
             # 桌面壳偏好：关窗驻留托盘开关（纯本地文件；桌面壳点 × 时读取）
             try:
@@ -1402,6 +1423,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, json.dumps({"ok": False,
                                         "message": "仅允许本机配置页发起的写操作"}).encode("utf-8"),
                        "application/json; charset=utf-8")
+            return
+        if urlparse(self.path).path == "/api/bridge/shutdown":
+            # 2027-01-01: 仅供桌面壳在确认空闲后重启旧桥（本机守卫+令牌头）。
+            try:
+                self._send(200, json.dumps({"ok": True, "pid": os.getpid()}).encode("utf-8"),
+                           "application/json; charset=utf-8")
+            except Exception:
+                pass
+
+            def _stop_bridge():
+                time.sleep(0.2)
+                try:
+                    self.server.shutdown()
+                except Exception:
+                    pass
+                time.sleep(1.0)
+                os._exit(0)
+
+            threading.Thread(target=_stop_bridge, daemon=True,
+                             name="bridge-shutdown").start()
             return
         if urlparse(self.path).path == "/api/shell-prefs":
             # 桌面壳偏好：关窗驻留托盘开关（纯本地文件；桌面壳点 × 时读取）

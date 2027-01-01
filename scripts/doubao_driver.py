@@ -898,13 +898,15 @@ _MODE_PROBE_JS = r"""
   const R = e => e.getBoundingClientRect();
   // 2027-01-01: 工作页空任务时输入区/模型芯片在页面中部(不在底部), 不能
   // 再用底部位置过滤芯片; 芯片在对话页不存在, 是工作页的可靠特征。
+  const inMsg = e => !!e.closest('[data-testid="receive_message"], [data-testid="send_message"], [class*="md-box-root"], [class*="message-list"]');
   const chips = [...document.querySelectorAll('button')].filter(e => {
-    if (!vis(e)) return false;
+    if (!vis(e) || inMsg(e)) return false;
     const t = (e.innerText || '').trim();
     const r = R(e);
     return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
       && t.length < 40 && r.width > 40 && r.width < 400
-      && r.height > 14 && r.height < 80;
+      && r.height > 14 && r.height < 80
+      && r.x > window.innerWidth * 0.2;
   });
   // 对话页输入区有「对话 / 快速 / 专家」按钮(空对话页可能在中部); 工作页
   // 没有这类按钮。只认主区域(x 不落在侧栏)避免误命中侧栏项。
@@ -1073,18 +1075,17 @@ _WIN_METRICS_JS = ("JSON.stringify({sx: window.screenX, sy: window.screenY,"
 _CHIP_TEXT_JS = r"""
 (() => {
   const vis = e => e.offsetParent !== null;
-  // 2026-12-05 修正: 历史消息里也含模型名(如"Kimi K3"), 会污染匹配 ——
-  // 限定输入框区域(视口下方 35%); 且取 width 最大的命中 = 整芯片
-  // (含档位后缀), 最窄命中会丢掉「高」等档位行导致验证永远失败
-  // 只认输入区的模型芯片按钮；面板打开时 div/span 行会污染回读。
+  // 2027-01-01: 不再限定视口下方 35%(豆包工作空任务页的模型芯片在页面中部);
+  // 改为排除消息容器/侧栏, 仍只认输入区的模型芯片按钮(面板行是 div 不是 button)。
+  const inMsg = e => !!e.closest('[data-testid="receive_message"], [data-testid="send_message"], [class*="md-box-root"], [class*="message-list"]');
   const hits = [...document.querySelectorAll('button')].filter(e => {
-    if (!vis(e)) return false;
+    if (!vis(e) || inMsg(e)) return false;
     const t = (e.innerText || '').trim();
     const r = e.getBoundingClientRect();
     return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
         && t.length < 40 && r.width > 40 && r.width < 400
         && r.height > 14 && r.height < 80
-        && r.y > window.innerHeight * 0.65;
+        && r.x > window.innerWidth * 0.2;
   });
   if (!hits.length) return '';
   hits.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
@@ -1095,15 +1096,16 @@ _CHIP_TEXT_JS = r"""
 _CHIP_XY_JS = r"""
 (() => {
   const vis = e => e.offsetParent !== null;
-  // 只认输入区的模型芯片按钮；面板打开时 div/span 行会污染回读。
+  // 2027-01-01: 与 _CHIP_TEXT_JS 同步, 不限定底部, 排除消息容器/侧栏。
+  const inMsg = e => !!e.closest('[data-testid="receive_message"], [data-testid="send_message"], [class*="md-box-root"], [class*="message-list"]');
   const hits = [...document.querySelectorAll('button')].filter(e => {
-    if (!vis(e)) return false;
+    if (!vis(e) || inMsg(e)) return false;
     const t = (e.innerText || '').trim();
     const r = e.getBoundingClientRect();
     return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
         && t.length < 40 && r.width > 40 && r.width < 400
         && r.height > 14 && r.height < 80
-        && r.y > window.innerHeight * 0.65;
+        && r.x > window.innerWidth * 0.2;
   });
   if (!hits.length) return null;
   hits.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
@@ -1168,14 +1170,15 @@ _FIND_ROW_JS = r"""
 _CHIP_CLICK_JS = r"""
 (() => {
   const vis = e => e.offsetParent !== null;
+  const inMsg = e => !!e.closest('[data-testid="receive_message"], [data-testid="send_message"], [class*="md-box-root"], [class*="message-list"]');
   const hits = [...document.querySelectorAll('button')].filter(e => {
-    if (!vis(e)) return false;
+    if (!vis(e) || inMsg(e)) return false;
     const t = (e.innerText || '').trim();
     const r = e.getBoundingClientRect();
     return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
         && t.length < 40 && r.width > 40 && r.width < 400
         && r.height > 14 && r.height < 80
-        && r.y > window.innerHeight * 0.65;
+        && r.x > window.innerWidth * 0.2;
   });
   if (!hits.length) return 'none';
   hits.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
@@ -1956,14 +1959,15 @@ _NEW_CHAT_DIALOGUE_ITEM_JS = r"""
 _CHIP_TEXT_SHORT_JS = r"""
   (() => {
     const vis = e => e.offsetParent !== null;
+    const inMsg = e => !!e.closest('[data-testid="receive_message"], [data-testid="send_message"], [class*="md-box-root"], [class*="message-list"]');
     const hits = [...document.querySelectorAll('button')].filter(e => {
-      if (!vis(e)) return false;
+      if (!vis(e) || inMsg(e)) return false;
       const t = (e.innerText || '').trim();
       const r = e.getBoundingClientRect();
       return /(\u8c46\u5305|DeepSeek|GLM|Kimi|Qwen|MiniMax|Step|MiMo)\s*[A-Za-z]?\s*[\d]/.test(t)
           && t.length < 40 && r.width > 40 && r.width < 400
           && r.height > 14 && r.height < 80
-          && r.y > window.innerHeight * 0.65;
+          && r.x > window.innerWidth * 0.2;
     });
     return hits.length ? (hits[0].innerText || '').trim().replace(/\n/g, ' ') : '';
   })()
