@@ -591,48 +591,56 @@ async def _select_model_inline(call, ev, name_prefix: str) -> str:
           const btn = findBtn();
           if (!btn) return JSON.stringify({err: 'no-selector'});
           btn.click();
-          await sleep(900);
+          const before = btn.getAttribute('aria-label') || '';
+          // 下拉渲染等待(隐藏/后台窗口定时器会被节流, 固定 sleep 不可靠)
+          const pickItems = () => [...document.querySelectorAll(
+            '.cr-model-selector__item, [role="option"], [role="menuitem"], [class*="dropdown"] li, [class*="popover"] li')]
+            .filter(e => e.offsetParent !== null && (e.textContent || '').trim());
+          let items = [];
+          for (let i = 0; i < 8; i++) {
+            await sleep(350);
+            items = pickItems();
+            if (items.some(e => /cr-model-selector__item/.test(String(e.className)))) break;
+          }
+          if (!items.length) items = pickItems();
           const NAME = __NAME__;
           const base = NAME.replace(/free$/i, '');
           // v1.1.3: 当前 WB 版本下拉项 = .cr-model-selector__item(无 role=option);
           // 裸 li 兜底会把会话聊天消息当选项点错(WB 校准任务实测),故精确类优先,
           // 旧结构选择器次之,裸 li 已移除。
-          const items = [...document.querySelectorAll(
-            '.cr-model-selector__item, [role="option"], [role="menuitem"], [class*="dropdown"] li, [class*="popover"] li')]
-            .filter(e => e.offsetParent !== null && (e.textContent || '').trim());
           // 名字后面只认结尾 / 空格后的非字母 / 数字 / 中文: 空格后接字母是别的模型
           const edge = rest => !rest || (/^[\\s\\d\\u4e00-\\u9fff]/.test(rest)
                                          && !/^\\s+[A-Za-z]/.test(rest));
           const wantFree = /free|\\u514d\\u8d39/i.test(NAME);
-          const byName = items.find(e => {
-            const t = e.textContent.trim();
-            return t.startsWith(NAME) && edge(t.slice(NAME.length));
-          });
+          // 2027-01-01: 面板模型名大小写与目录/注册表不一致(DeepSeek↔Deepseek),
+          // 统一小写比较, 边界规则不变。
+          const low = s => String(s || '').toLowerCase();
+          const match = (t, n) => low(t).startsWith(low(n)) && edge(t.slice(n.length));
+          const byName = items.find(e => match(e.textContent.trim(), NAME));
           // 'Hy4Free': 只认 '基础名 … 0.00x' 那一行, 绝不落到付费的同名模型
           const byFree = (wantFree && base !== NAME) ? items.find(e => {
             const t = e.textContent.trim();
-            return t.startsWith(base) && /0\\.00x/.test(t) && edge(t.slice(base.length));
+            return match(t, base) && /0\\.00x/.test(t);
           }) : null;
           const byBase = (base !== NAME && !wantFree) ? items.find(e => {
             const t = e.textContent.trim();
-            return t.startsWith(base) && edge(t.slice(base.length));
+            return match(t, base);
           }) : null;
           const hit = byName || byFree || byBase;
-          if (!hit) return JSON.stringify({err: 'no-option', n: items.length});
+          if (!hit) return JSON.stringify({err: 'no-option', n: items.length,
+                                           seen: items.map(e => (e.textContent || '').trim().slice(0, 24)).slice(0, 12)});
           const label = hit.textContent.trim().slice(0, 40);
           hit.click();
-          // 回读等待:aria-label 更新有延迟,轮询最多 3s(实测 800ms 读到旧值/空)
-          for (let i = 0; i < 6; i++) {
+          // 回读等待:aria-label 更新有延迟; 只等它变化, 是否匹配交给 Python 的
+          // _wb_model_match 判(避免 Hy4Free 误认付费的 Hy4 已选中)
+          let cur = before;
+          for (let i = 0; i < 8; i++) {
             await sleep(500);
             const b2 = findBtn();
-            const cur = b2 ? (b2.getAttribute('aria-label') || '') : '';
-            if (cur.indexOf(NAME) >= 0 || cur.indexOf(base) >= 0) {
-              return JSON.stringify({clicked: label, after: cur});
-            }
+            cur = b2 ? (b2.getAttribute('aria-label') || '') : '';
+            if (cur && cur !== before) break;
           }
-          const b3 = findBtn();
-          return JSON.stringify({clicked: label,
-                                 after: b3 ? b3.getAttribute('aria-label') : ''});
+          return JSON.stringify({clicked: label, after: cur});
         })()
     """.replace("__NAME__", json.dumps(name_prefix))
 
@@ -651,25 +659,37 @@ async def _select_model_inline(call, ev, name_prefix: str) -> str:
         _dbg("model already " + current)
         return "already:" + current
 
+    last = ""
     for attempt in (1, 2):
-        r = await call("Runtime.evaluate",
-                       {"expression": js_click, "returnByValue": True,
-                        "awaitPromise": True})
+        # call 返回的是 CDP 原始响应 {result:{value}}; 这里统一用 ev 取 value,
+        # 并把 JS 异常变成可见的 err(2027-01-01: 之前 json.loads(dict) 永远失败,
+        # 每次切模型都被判成「did not stick」)。
         try:
-            d = json.loads(r or "{}")
+            raw = await ev(js_click)
+        except Exception as exc:
+            _dbg("model js-click err(%d): %s" % (attempt, str(exc)[:120]))
+            last = "模型切换未生效(DOM 点击后 aria-label 未变化): " + name_prefix
+            await asyncio.sleep(1.5)
+            continue
+        try:
+            d = json.loads(raw or "{}")
         except Exception:
             d = {}
         if d.get("err"):
             _dbg("model js-click err(%d): %s" % (attempt, d.get("err")))
+            last = "模型下拉里没有匹配 %s 的选项" % name_prefix
             await asyncio.sleep(1.5)
             continue
         after = str(d.get("after") or "")
         if _wb_model_match(after, name_prefix):
             _dbg("model VERIFIED(in-session): %s" % after)
             return "verified:" + after
-        _dbg("model js-click attempt %d did not stick (after=%s)" % (attempt, after[:40]))
+        _dbg("model js-click attempt %d did not stick (after=%s clicked=%s)"
+             % (attempt, after[:40], str(d.get("clicked") or "")[:40]))
+        last = "模型切换未生效(DOM 点击后 aria-label 未变化): " + name_prefix
         await asyncio.sleep(1.5)
-    raise RuntimeError("模型切换未生效(DOM 点击后 aria-label 未变化): " + name_prefix)
+    raise RuntimeError(last or ("模型切换未生效(DOM 点击后 aria-label 未变化): "
+                                + name_prefix))
 
 
 # WB 工作中检测:代理还在跑任务时(工具执行/生成中),输入区会出现停止按钮或
@@ -1442,22 +1462,24 @@ async def _select_model_async(name_prefix: str) -> str:
               const NAME = __NAME__;
               const base = NAME.replace(/free$/i, '');
               const txt = e => e.textContent.trim();
+              const low = s => String(s || '').toLowerCase();
+              const startsCi = (t, n) => low(t).startsWith(low(n));
               // 名字后面只认结尾 / 空格后的非字母 / 数字 / 中文: 空格后接字母是别的模型
               const boundary = (t, n) => {
                 const rest = t.slice(n.length);
                 return !rest || (/^[\\s\\d\\u4e00-\\u9fff]/.test(rest)
                                  && !/^\\s+[A-Za-z]/.test(rest));
               };
-              const byName = items.find(e => txt(e).startsWith(NAME)
+              const byName = items.find(e => startsCi(txt(e), NAME)
                                         && boundary(txt(e), NAME));
               // 'Hy4Free' 这类免费档名: 面板里是 'Hy4 flash 限免 0.00x' —— 只认带基础名
               // 且 0.00x 的那一行; 免费行不在时宁可不选, 也绝不落到付费的同名模型
               const wantFree = /free|\\u514d\\u8d39|0[.]00/i.test(NAME);
               const byFree = (wantFree && base !== NAME)
-                ? items.find(e => txt(e).startsWith(base) && /0\\.00x/.test(txt(e)))
+                ? items.find(e => startsCi(txt(e), base) && /0\\.00x/.test(txt(e)))
                 : null;
               const byBase = (base !== NAME && !wantFree)
-                ? items.find(e => txt(e).startsWith(base) && boundary(txt(e), base))
+                ? items.find(e => startsCi(txt(e), base) && boundary(txt(e), base))
                 : null;
               const hit = byName || byFree || byBase;
               if (!hit) return null;

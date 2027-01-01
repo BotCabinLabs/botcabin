@@ -1214,46 +1214,103 @@ _CLICK_ROW_JS = r"""
 })()
 """
 
-# 推理强度(2026-12-05): 模型面板底部的「推理强度 低 ›」行, 点开有
-# 低/中/高/极高/最高 五档 —— 模型之外的独立维度(用户点名要求可控)。
-_EFFORT_ROW_JS = r"""
+# 推理强度(2026-12-05, 2027-01-01 改版适配):
+# 豆包/豆包工作改版后, 模型面板不再直接列出「推理强度」行, 而是 hover 模型行
+# 弹「信息卡」, 卡内「推理强度 最高 ›」再 hover 展开二级菜单 低/中/高/极高/最高
+# (部分模型另有一档「自动」) —— 模型之外的独立维度(用户点名要求可控)。
+# 面板里当前模型行(滚动到可见); 名字后只允许价格/活动后缀, 拒绝子模型名后缀。
+_EFFORT_MODEL_ROW_JS = r"""
 (() => {
+  const NAME = __NAME__;
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   const vis = e => e.offsetParent !== null;
-  const rows = [...document.querySelectorAll('div,button,[role=menuitem]')].filter(e => {
+  const rows = [...document.querySelectorAll('[role=menuitem]')].filter(e => {
     if (!vis(e)) return false;
-    const t = (e.innerText || '').trim();
-    const r = e.getBoundingClientRect();
-    return t.startsWith('推理强度') && t.length < 24
-        && r.width > 80 && r.height > 20;
+    const t = norm(e.innerText);
+    if (t === NAME) return true;
+    if (!t.startsWith(NAME)) return false;
+    const rest = t.slice(NAME.length).trim();
+    return /^[\d¥$]/.test(rest)
+        || /^(?:限时|免费|小额|升级|订阅|锁定|带锁|内测|专属|特惠|优惠|默认)/.test(rest);
   });
-  if (!rows.length) return null;
-  rows.sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height);
-  const e = rows[0];
-  const r = e.getBoundingClientRect();
-  return JSON.stringify({vp_x: Math.round(r.x + r.width / 2),
-                         vp_y: Math.round(r.y + r.height / 2),
-                         text: (e.innerText || '').trim().slice(0, 20)});
+  if (!rows.length) return JSON.stringify(null);
+  rows.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
+  const el = rows[0];
+  el.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  const r = el.getBoundingClientRect();
+  return JSON.stringify({text: norm(el.innerText), x: Math.round(r.x), y: Math.round(r.y),
+                         w: Math.round(r.width), h: Math.round(r.height)});
 })()
 """
 
+# hover 模型行后的信息卡: 最小可见「推理强度」行 + 卡片容器矩形。
+_EFFORT_CARD_JS = r"""
+(() => {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = e => e.offsetParent !== null;
+  const rows = [...document.querySelectorAll('[role=menuitem]')].filter(e => {
+    if (!vis(e)) return false;
+    const t = norm(e.innerText);
+    return /^推理强度/.test(t) && t.length < 40;
+  });
+  if (!rows.length) return JSON.stringify(null);
+  rows.sort((a, b) => {
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    return ra.width * ra.height - rb.width * rb.height;
+  });
+  const er = rows[0];
+  let card = er;
+  for (let d = 0; d < 8 && card.parentElement; d++) {
+    card = card.parentElement;
+    const r = card.getBoundingClientRect();
+    const t = norm(card.innerText);
+    if (r.width >= 180 && r.width <= 460 && r.height >= 80 && r.height <= 420
+        && t.includes('推理强度')) break;
+  }
+  const cr = card.getBoundingClientRect();
+  const rr = er.getBoundingClientRect();
+  return JSON.stringify({
+    card: {x: Math.round(cr.x), y: Math.round(cr.y), w: Math.round(cr.width), h: Math.round(cr.height)},
+    effort: {text: norm(er.innerText), x: Math.round(rr.x), y: Math.round(rr.y),
+             w: Math.round(rr.width), h: Math.round(rr.height)}
+  });
+})()
+"""
+
+# 二级菜单档位项: role=menuitem 且宽<220(主面板模型行宽 290、含「自动」行, 不会误命中)。
 _EFFORT_OPT_JS = r"""
 (() => {
-  const vis = e => e.offsetParent !== null;
   const LEVEL = __LEVEL__;
-  const rows = [...document.querySelectorAll('div,[role=menuitem],[role=radio],li')].filter(e => {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = e => e.offsetParent !== null;
+  const items = [...document.querySelectorAll('[role=menuitem]')].filter(e => {
     if (!vis(e)) return false;
-    const t = (e.innerText || '').trim();
     const r = e.getBoundingClientRect();
-    // 精确匹配档位名(单行, 不含子文本), 二级菜单项
-    return t === LEVEL && r.width > 20 && r.width < 400 && r.height > 16;
+    return norm(e.innerText) === LEVEL && r.width > 30 && r.width < 220
+        && r.height > 16 && r.height < 70;
   });
-  if (!rows.length) return null;
-  rows.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
-  const e = rows[0];
-  const r = e.getBoundingClientRect();
-  return JSON.stringify({vp_x: Math.round(r.x + r.width / 2),
-                         vp_y: Math.round(r.y + r.height / 2),
-                         text: (e.innerText || '').trim().slice(0, 20)});
+  if (!items.length) return JSON.stringify(null);
+  const r = items[0].getBoundingClientRect();
+  return JSON.stringify({text: LEVEL, x: Math.round(r.x), y: Math.round(r.y),
+                         w: Math.round(r.width), h: Math.round(r.height)});
+})()
+"""
+
+# 元素级点击档位项(后台生效, 不动真实光标; 子菜单覆盖在主面板上方, 不能用坐标真点击)。
+_EFFORT_OPT_CLICK_JS = r"""
+(() => {
+  const LEVEL = __LEVEL__;
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = e => e.offsetParent !== null;
+  const items = [...document.querySelectorAll('[role=menuitem]')].filter(e => {
+    if (!vis(e)) return false;
+    const r = e.getBoundingClientRect();
+    return norm(e.innerText) === LEVEL && r.width > 30 && r.width < 220
+        && r.height > 16 && r.height < 70;
+  });
+  if (!items.length) return JSON.stringify({ok: false, err: 'no-option'});
+  items[0].click();
+  return JSON.stringify({ok: true, level: LEVEL});
 })()
 """
 
@@ -1648,11 +1705,20 @@ def select_model_chain(text: str, complexity: str = "simple") -> str | None:
     return None
 
 
-# ---------------- 推理强度(2026-12-05, M-7) ----------------
-# 豆包模型面板底部有独立「推理强度 低›」项, 二级菜单 低/中/高/极高/最高
+# ---------------- 推理强度(2026-12-05, M-7; 2027-01-01 信息卡改版) ----------------
+# 信息卡内「推理强度 ›」二级菜单 低/中/高/极高/最高(部分模型多一档 自动)
 # —— 模型之外的独立维度(用户点名要可控)。
-_EFFORT_LEVELS = {"low": "低", "medium": "中", "high": "高",
+_EFFORT_LEVELS = {"auto": "自动", "low": "低", "medium": "中", "high": "高",
                   "ultra": "极高", "max": "最高"}
+_EFFORT_SUFFIXES = ("自动", "低", "中", "高", "极高", "最高")
+
+
+def _effort_chip_parts(chip: str) -> tuple:
+    """芯片文本 → (模型名, 当前档位中文); 档位后缀只认最后一词。"""
+    parts = [p for p in (chip or "").split() if p]
+    if len(parts) >= 2 and parts[-1] in _EFFORT_SUFFIXES:
+        return " ".join(parts[:-1]), parts[-1]
+    return " ".join(parts), None
 
 
 async def _select_effort_async(effort: str) -> str:
@@ -1661,8 +1727,9 @@ async def _select_effort_async(effort: str) -> str:
     import websockets
     level = _EFFORT_LEVELS.get((effort or "").lower())
     if not level:
-        raise RuntimeError("不支持的推理强度档: %s(可选 low/medium/high/ultra/max)"
+        raise RuntimeError("不支持的推理强度档: %s(可选 auto/low/medium/high/ultra/max)"
                            % effort)
+    _t0 = time.monotonic()
     hwnd = _find_main_hwnd()
     url = _chat_url()
     async with websockets.connect(url, open_timeout=10,
@@ -1696,6 +1763,17 @@ async def _select_effort_async(effort: str) -> str:
                            {"type": typ, "x": float(vx), "y": float(vy),
                             "button": "left", "clickCount": 1})
                 await asyncio.sleep(settle)
+
+        async def mouse_move(vx, vy):
+            """CDP 视口鼠标移动(只触发页内 hover, 不移动系统光标/不抢焦点)。"""
+            await call("Input.dispatchMouseEvent",
+                       {"type": "mouseMoved", "x": float(vx), "y": float(vy)})
+
+        async def move_steps(x0, y0, x1, y1, steps=6, dt=0.03):
+            for i in range(1, steps + 1):
+                await mouse_move(x0 + (x1 - x0) * i / steps,
+                                 y0 + (y1 - y0) * i / steps)
+                await asyncio.sleep(dt)
 
         def fg_is_target() -> bool:
             try:
@@ -1761,97 +1839,181 @@ async def _select_effort_async(effort: str) -> str:
         if not opened:
             raise RuntimeError("豆包模型面板未能打开(后台 CDP 重试 3 次; 未抢前台)")
         await asyncio.sleep(0.6)
+        _dbg_doubao("effort[%s] panel ready (%.1fs)"
+                    % (level, time.monotonic() - _t0))
 
-        # 2) 已是目标档 → 直接返回(推理强度行文本形如「推理强度 高 ›」)
-        cur_row = await ev(_EFFORT_ROW_JS)
-        cur_txt = str((json.loads(cur_row) if cur_row else {}).get("text", ""))
-        if level in cur_txt:
+        # 2) 2027-01-01 改版: 「推理强度」在 hover 模型行弹出的信息卡里。
+        #    先读芯片拿当前模型名(去档位后缀), 再在面板里定位该模型行。
+        chip_now = ""
+        for _ in range(3):
+            chip_now = str(await ev(_CHIP_TEXT_JS) or "")
+            if chip_now:
+                break
+            await asyncio.sleep(0.5)
+        model_name, cur_chip = _effort_chip_parts(chip_now)
+        if cur_chip == level:
             await esc_panel()
-            _dbg_doubao("effort already %s" % cur_txt)
-            return "already:%s" % cur_txt
-
-        # 3) 点「推理强度」行 → 二级菜单。
-        #    注意: 二级菜单是 hover 展开 —— win32 真实点击会移动系统光标,
-        #    光标离开父行瞬间菜单关闭(实测教训); 必须用**元素级 PointerEvent
-        #    序列**(不移动真实光标, 菜单保持展开)。
-        er = await ev(_EFFORT_ROW_JS)
-        if not er:
+            _dbg_doubao("effort already %s" % chip_now)
+            return "already:%s" % chip_now
+        if not model_name or model_name == "自动":
             await esc_panel()
-            raise RuntimeError("模型面板里没有「推理强度」项")
-        ed = json.loads(er) if isinstance(er, str) else er
+            raise RuntimeError("当前为自动路由模型, 没有可切换的推理强度档")
 
-        # 4) 点目标档位 —— 一步式元素级点击: hover 父行保持二级菜单展开
-        #    → 点档位(真实光标不动; 二级菜单 hover 前不存在, 不预检)
-        # 元素级点击: 在目标元素上派发完整 pointer 序列(在页面内一步完成
-        # hover 父行 → 子菜单 → 档位, 期间真实光标不动)
-        click_js = r"""
-          (async () => {
-            const sleep = ms => new Promise(r => setTimeout(r, ms));
-            const vis = e => e.offsetParent !== null;
-            const fire = (el, cx, cy) => {
-              const o = {bubbles: true, cancelable: true, view: window,
-                         clientX: cx, clientY: cy, button: 0, isPrimary: true,
-                         pointerId: 1, pointerType: 'mouse', detail: 1};
-              for (const t of ['pointerover','pointerenter','pointermove',
-                               'pointerdown','mousedown','pointerup',
-                               'mouseup','click']) {
-                const C = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-                el.dispatchEvent(new C(t, o));
-              }
-            };
-            // ① hover 父行「推理强度」(保持其展开)
-            const rows = [...document.querySelectorAll('div,button,[role=menuitem]')]
-              .filter(e => { if (!vis(e)) return false;
-                const t = (e.innerText || '').trim();
-                return t.startsWith('推理强度') && t.length < 24
-                    && e.getBoundingClientRect().height > 20; });
-            if (!rows.length) return JSON.stringify({noRow: true});
-            rows.sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height);
-            const parent = rows[0];
-            const pr = parent.getBoundingClientRect();
-            fire(parent, pr.x + pr.width/2, pr.y + pr.height/2);
-            // ② 等二级菜单展开动画
-            await sleep(900);
-            // ③ 点目标档位(最窄内层元素, 避开 h-38 外层容器)
-            const LEVEL = __LEVEL__;
-            const els = [...document.querySelectorAll('div')]
-              .filter(e => { if (!vis(e)) return false;
-                const t = (e.innerText || '').trim();
-                if (t !== LEVEL) return false;
-                const r = e.getBoundingClientRect();
-                return r.width > 40 && r.width < 400 && r.height > 16
-                    && r.height < 60; });
-            if (!els.length) return JSON.stringify({noOpt: true});
-            els.sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
-            const opt = els[0];
-            const or_ = opt.getBoundingClientRect();
-            fire(opt, or_.x + or_.width/2, or_.y + or_.height/2);
-            return JSON.stringify({ok: true, level: LEVEL,
-                                   parentY: Math.round(pr.y)});
-          })()
-        """.replace("__LEVEL__", json.dumps(level))
-        res = await ev(click_js, await_promise=True)
-        res_d = res if isinstance(res, dict) else json.loads(res or "{}")
-        if not res_d.get("ok"):
+        last_err = ""
+        for attempt in range(2):
+            if attempt:
+                # 第二次尝试: 重开面板，从干净状态开始
+                await esc_panel()
+                for _ in range(3):
+                    await esc_panel()
+                    fresh_xy = await ev(_CHIP_XY_JS)
+                    if not fresh_xy:
+                        continue
+                    try:
+                        c0 = json.loads(fresh_xy)
+                    except Exception:
+                        continue
+                    await cdp_click(c0["x"], c0["y"])
+                    await asyncio.sleep(1.8)
+                    if await ev(_PANEL_OPEN_JS) is True:
+                        break
+                    try:
+                        if await ev(_CHIP_CLICK_JS) == "clicked":
+                            await asyncio.sleep(1.8)
+                            if await ev(_PANEL_OPEN_JS) is True:
+                                break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.8)
+                if await ev(_PANEL_OPEN_JS) is not True:
+                    raise RuntimeError("豆包模型面板未能打开(后台 CDP 重试 3 次; 未抢前台)")
+                await asyncio.sleep(0.6)
+
+            # 面板里找当前模型行(必要时滚动到可见)
+            row = None
+            for _ in range(4):
+                raw = await ev(_EFFORT_MODEL_ROW_JS.replace(
+                    "__NAME__", json.dumps(model_name)))
+                if raw:
+                    row = json.loads(raw)
+                    break
+                await asyncio.sleep(0.5)
+            if not row:
+                await esc_panel()
+                last_err = "豆包模型列表里找不到当前模型 %s" % model_name
+                continue
+            await asyncio.sleep(0.25)
+            raw = await ev(_EFFORT_MODEL_ROW_JS.replace(
+                "__NAME__", json.dumps(model_name)))
+            if raw:
+                row = json.loads(raw)
+            rx, ry = row["x"] + row["w"] / 2.0, row["y"] + row["h"] / 2.0
+
+            # 3) hover 当前模型行 → 等信息卡(悬停意图延迟 ~0.8s;
+            #    挪到位后保持静止轮询, 反复微移会重置计时)
+            card = None
+            for _hover in range(3):
+                await mouse_move(rx - 9, ry)
+                await asyncio.sleep(0.12)
+                await mouse_move(rx, ry)
+                for _ in range(12):
+                    await asyncio.sleep(0.3)
+                    raw = await ev(_EFFORT_CARD_JS)
+                    if raw:
+                        card = json.loads(raw)
+                        break
+                if card:
+                    break
+            if not card:
+                await esc_panel()
+                last_err = "模型面板里没有「推理强度」项"
+                continue
+            effort_txt = str((card.get("effort") or {}).get("text") or "")
+            _dbg_doubao("effort[%s] card %s attempt=%d (%.1fs)"
+                        % (level, effort_txt or "-", attempt + 1,
+                           time.monotonic() - _t0))
+            cur_txt = effort_txt.split()[-1] if effort_txt.split() else ""
+            if cur_txt == level:
+                await esc_panel()
+                _dbg_doubao("effort already %s" % effort_txt)
+                return "already:%s" % effort_txt
+
+            # 4) 真实指针(CDP) 沿信息卡右缘移入「推理强度」行 → 展开二级菜单。
+            #    卡在面板左侧紧邻; 先同行水平移出面板, 再沿卡片右缘竖移到该行,
+            #    最后左移入行 —— 不经过其它模型行(否则信息卡会切到别的模型)。
+            c, e = card["card"], card["effort"]
+            ex = e["x"] + e["w"] - 24
+            ey = e["y"] + e["h"] / 2.0
+            if c["x"] + c["w"] <= row["x"] + 8:
+                hinge = min(c["x"] + c["w"] - 2, row["x"] - 4)
+            else:
+                hinge = max(c["x"] + 2, row["x"] + row["w"] + 4)
+            ok_path = False
+            for _path in range(2):
+                # 分步移动(实测: 单次跳跃会直接丢卡/不展开子菜单):
+                # 同一行左移到卡片右缘 → 沿右缘竖移到目标行 → 左移入行。
+                await mouse_move(rx - 9, ry)
+                await asyncio.sleep(0.1)
+                await move_steps(rx - 9, ry, hinge, ry, 5, 0.03)
+                await asyncio.sleep(0.1)
+                if not await ev(_EFFORT_CARD_JS):
+                    _dbg_doubao("effort[%s] card lost at hinge (%.1fs)"
+                                % (level, time.monotonic() - _t0))
+                    await mouse_move(rx, ry)
+                    await asyncio.sleep(1.4)
+                    continue
+                if abs(ey - ry) > 1:
+                    steps = max(3, int(abs(ey - ry) / 12) + 1)
+                    await move_steps(hinge, ry, hinge, ey, steps, 0.02)
+                await move_steps(hinge, ey, ex, ey, 6, 0.03)
+                ok_path = True
+                break
+            if not ok_path:
+                await esc_panel()
+                last_err = "推理强度信息卡未能保持展开"
+                continue
+
+            # 5) 等二级菜单出现 → 元素级点击目标档位(后台生效; 子菜单覆盖在
+            #    主面板上方, 坐标真点击若子菜单已收会误选下面的模型行)。
+            opt = None
+            for _ in range(8):
+                await asyncio.sleep(0.25)
+                raw = await ev(_EFFORT_OPT_JS.replace(
+                    "__LEVEL__", json.dumps(level)))
+                if raw:
+                    opt = json.loads(raw)
+                    break
+            _dbg_doubao("effort[%s] option=%s (%.1fs)"
+                        % (level, bool(opt), time.monotonic() - _t0))
+            if not opt:
+                await esc_panel()
+                last_err = "推理强度里没有「%s」档(菜单未展开或当前模型不支持)" % level
+                continue
+            cr = await ev(_EFFORT_OPT_CLICK_JS.replace(
+                "__LEVEL__", json.dumps(level)))
+            cr_d = cr if isinstance(cr, dict) else json.loads(cr or "{}")
+            _dbg_doubao("effort[%s] clicked %s (%.1fs)"
+                        % (level, cr_d, time.monotonic() - _t0))
+            await asyncio.sleep(1.6)
             await esc_panel()
-            raise RuntimeError("推理强度点击失败: %s" % res_d)
-        await asyncio.sleep(2.2)
+            if await ev(_PANEL_OPEN_JS) is True:
+                await esc_panel()
 
-        # 5) Escape 关面板 + 回读芯片验证(芯片末词 = 档位名)
-        await esc_panel()
-        txt = ""
-        for _ in range(6):
-            chk = await ev(_CHIP_TEXT_JS)
-            txt = str(chk or "")
-            parts = txt.split()
-            if parts and parts[-1] == level:
-                _dbg_doubao("effort VERIFIED: %s (%s)" % (txt, level))
-                return "verified:" + txt
-            await asyncio.sleep(1.2)
-        raise RuntimeError("豆包推理强度切换未生效(芯片仍为 %s)" % (txt or "未知"))
+            # 6) 回读芯片验证(芯片末词 = 档位名)
+            txt = ""
+            for _ in range(6):
+                txt = str(await ev(_CHIP_TEXT_JS) or "")
+                _m, _lv = _effort_chip_parts(txt)
+                if _lv == level:
+                    _dbg_doubao("effort VERIFIED: %s (%s)" % (txt, level))
+                    return "verified:" + txt
+                await asyncio.sleep(1.0)
+            last_err = "豆包推理强度切换未生效(芯片仍为 %s, 点击 %s)" % (
+                txt or "未知", cr_d)
+        raise RuntimeError(last_err or "豆包推理强度切换未生效")
 
 
-_EFFORT_ZH = {"low": "低", "medium": "中", "high": "高",
+_EFFORT_ZH = {"auto": "自动", "low": "低", "medium": "中", "high": "高",
               "ultra": "极高", "max": "最高"}
 _EFFORT_EN = {v: k for k, v in _EFFORT_ZH.items()}
 
